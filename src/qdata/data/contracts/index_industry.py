@@ -183,7 +183,7 @@ TABLES = [
         frequency="none",
         custom_storage=True,
         flatten_enabled=True,
-        flatten_fields=["industry", "industry_code"],
+        flatten_fields=["industry_l1", "industry_l2", "industry_l3"],
         retry=RetrySpec(max_retries=1, backoff=0.5, backoff_factor=1.5),
         provider_method="get_industry_classification",
     ),
