@@ -6,7 +6,12 @@ from typing import Any
 
 
 class IngestionStatus(str, Enum):
-    PLANNED = "PLANNED"; RUNNING = "RUNNING"; SUCCEEDED = "SUCCEEDED"; PARTIAL = "PARTIAL"; FAILED = "FAILED"; CANCELLED = "CANCELLED"
+    PLANNED = "PLANNED"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 @dataclass(frozen=True)

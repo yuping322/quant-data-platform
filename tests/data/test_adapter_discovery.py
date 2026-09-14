@@ -15,7 +15,11 @@ import pytest
 import qdata.data.abstract_data_source as _ads  # 触发 Mixin 注册
 from qdata.data import router
 from qdata.data._registry import AutoRegistry
-from qdata.data.adapter_discovery import discover_adapters
+from qdata.data.adapter_discovery import (
+    discover_adapters,
+    routed_sources,
+    unavailable_adapters,
+)
 
 # legacy operations 由 conftest.py::_register_legacy_operations_once 登记，
 # 整个测试会话只跑一次，避免和 test_mixin_schema_equivalence.py 重复注册冲突。
@@ -45,21 +49,36 @@ def snapshot():
     return AutoRegistry.get().build()
 
 
-def test_all_ten_routed_sources_discovered(snapshot):
-    expected = {
-        "akshare",
-        "baostock",
-        "eastmoney",
-        "efinance",
-        "joinquant",
-        "lixinger",
-        "mootdx",
-        "newsnow",
-        "tickflow",
-        "tushare",
-    }
-    assert set(snapshot.source_specs.keys()) == expected
-    assert set(snapshot.source_factories.keys()) == expected
+_ROUTED_SOURCES = {
+    "akshare",
+    "baostock",
+    "eastmoney",
+    "efinance",
+    "joinquant",
+    "lixinger",
+    "mootdx",
+    "newsnow",
+    "tickflow",
+    "tushare",
+}
+
+
+def test_all_ten_routed_sources_accounted_for(snapshot):
+    """每个来源要么被发现，要么被显式记为"缺可选依赖"，不能凭空消失。
+
+    只装核心依赖的干净环境里 akshare/tushare 等 SDK 不存在，但这不允许表现为
+    "源列表短了一截"——那和真正丢了一个 adapter 无法区分。
+    """
+    assert routed_sources() == _ROUTED_SOURCES
+    assert set(snapshot.source_specs.keys()) == set(snapshot.source_factories.keys())
+    assert set(snapshot.source_specs.keys()) | set(unavailable_adapters()) == _ROUTED_SOURCES
+
+
+def test_unavailable_adapters_explain_themselves():
+    """不可用的 adapter 必须给出原因，而不是一个空占位。"""
+    for source, reason in unavailable_adapters().items():
+        assert source in _ROUTED_SOURCES
+        assert reason.strip(), f"{source} 被标记为不可用但没有说明原因"
 
 
 def _live_sources_for_method(method: str) -> list[str]:
@@ -101,6 +120,11 @@ def test_no_binding_targets_a_known_dead_entry():
     这个测试防止将来有人"顺手"在 adapter 里补上真实实现后，忘记把对应条目
     从死绑定清单里删掉、也忘了给它补一个真正的 SourceBinding。
     """
+    required = {s for _, s in _KNOWN_DEAD_PRIORITY_ENTRIES}
+    blocked = required & set(unavailable_adapters())
+    if blocked:
+        pytest.skip(f"需要可选 provider SDK 才能校验死绑定: {sorted(blocked)}")
+
     from qdata.data.akshare_adapter import AKShareDataSource
     from qdata.data.eastmoney_adapter import EastMoneyDataSource
     from qdata.data.efinance_adapter import EFinanceDataSource

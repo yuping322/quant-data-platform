@@ -1,20 +1,12 @@
-"""Command-line entry point for the extracted data subsystem.
+"""Command-line entry point.
 
-The migration baseline intentionally keeps the command surface identical to the
-existing downloader.  This module is a thin package-level shim so ``qdata`` and
-``python -m qdata.data_download.cli`` execute the same implementation.
+Help, listing and describe paths deliberately avoid importing heavy provider
+SDKs or the legacy schema registry, so ``qdata --help`` works in an environment
+where the data layer itself is broken.
 """
 
 from __future__ import annotations
 
+from .main import EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE, build_parser, main
 
-def main() -> int:
-    """Run the migrated downloader CLI and return its exit status."""
-
-    from qdata.data_download.cli import main as downloader_main
-
-    result = downloader_main()
-    return 0 if result is None else int(result)
-
-
-__all__ = ["main"]
+__all__ = ["EXIT_FAILED", "EXIT_OK", "EXIT_PARTIAL", "EXIT_USAGE", "build_parser", "main"]

@@ -36,11 +36,25 @@ NO_PROVIDER_ALLOWLIST = {"news_raw"}
 
 @pytest.fixture(scope="module")
 def adapter_method_names() -> set[str]:
+    """Adapter 方法名集合。
+
+    缺少可选 provider SDK 时不能把"没装 akshare"伪装成"这批表没有实现"——
+    那样断言会指向错误的原因。此时显式 skip，并由
+    test_adapter_discovery.py::test_all_ten_routed_sources_accounted_for
+    负责保证缺失本身是可见的。
+    """
     names: set[str] = set()
+    unavailable: list[str] = []
     for mod_name, cls_name in MAIN_ADAPTERS:
-        mod = importlib.import_module(mod_name)
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            unavailable.append(f"{mod_name} ({exc})")
+            continue
         cls = getattr(mod, cls_name)
         names |= {n for n, _ in inspect.getmembers(cls, inspect.isfunction)}
+    if unavailable:
+        pytest.skip("需要可选 provider SDK: " + ", ".join(sorted(unavailable)))
     return names
 
 

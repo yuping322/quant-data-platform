@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from typing import Protocol
 
-import pandas as pd
+from .canonical import ReadResult
 
 
 class StorageBackend(Protocol):
-    def read_paths(self, paths: list[str]) -> pd.DataFrame: ...
+    """Minimum surface a storage implementation must offer the read path."""
+
+    def read_paths(self, paths: list[str], *, columns: tuple[str, ...] | None = None) -> ReadResult: ...
+
+    def is_complete(self, version_dir: str) -> bool: ...
 
 
 __all__ = ["StorageBackend"]

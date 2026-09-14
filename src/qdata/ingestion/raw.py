@@ -39,9 +39,15 @@ class RawArtifactStore:
             schema = ",".join(f"{c}:{response[c].dtype}" for c in response.columns)
         else:
             payload = base / f"attempt={attempt_id}.bin.gz"
-            raw = response if isinstance(response, bytes) else json.dumps(response, default=str).encode("utf-8")
-            with gzip.open(payload, "wb") as fh: fh.write(raw)
-            row_count = None; schema = "bytes"
+            raw = (
+                response
+                if isinstance(response, bytes)
+                else json.dumps(response, default=str).encode("utf-8")
+            )
+            with gzip.open(payload, "wb") as fh:
+                fh.write(raw)
+            row_count = None
+            schema = "bytes"
         digest = hashlib.sha256(payload.read_bytes()).hexdigest()
         manifest = {"artifact_id": uuid.uuid4().hex, "request_id": request_id, "attempt_id": attempt_id, "source_id": source_id, "dataset": dataset, "endpoint": endpoint, "request_params": redact(request_params or {}), "path": str(payload), "row_count": row_count, "byte_size": payload.stat().st_size, "sha256": digest, "schema_fingerprint": hashlib.sha256(schema.encode()).hexdigest(), "sdk_version": sdk_version, "started_at": datetime.now(timezone.utc).isoformat(), "observed_at": datetime.now(timezone.utc).isoformat(), "error": error}
         (base / f"attempt={attempt_id}.manifest.json").write_text(json.dumps(manifest, default=str, sort_keys=True), encoding="utf-8")
@@ -55,17 +61,20 @@ class RawArtifactStore:
             try:
                 payload = json.loads(manifest_path.read_text(encoding="utf-8"))
                 observed = datetime.fromisoformat(payload["observed_at"])
-                if observed.tzinfo is None: observed = observed.replace(tzinfo=timezone.utc)
-                if observed >= cutoff: continue
+                if observed.tzinfo is None:
+                    observed = observed.replace(tzinfo=timezone.utc)
+                if observed >= cutoff:
+                    continue
                 artifact_id = payload.get("artifact_id")
-                pinned = False
-                if catalog and catalog.path.exists():
-                    with catalog._connect(read_only=True) as conn:
-                        pinned = bool(conn.execute("SELECT count(*) FROM retention_refs WHERE artifact_id=?", [artifact_id]).fetchone()[0])
-                if pinned: continue
+                # An artifact a published snapshot still points at is evidence,
+                # not garbage: without it that snapshot stops being rebuildable.
+                if catalog is not None and catalog.is_raw_pinned(artifact_id):
+                    continue
                 data_path = Path(payload["path"])
                 for path in (manifest_path, data_path):
-                    if path.exists(): path.unlink(); removed.append(str(path))
+                    if path.exists():
+                        path.unlink()
+                        removed.append(str(path))
             except (OSError, KeyError, ValueError, TypeError):
                 continue
         return removed

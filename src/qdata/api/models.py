@@ -48,6 +48,9 @@ class DataQuery:
     adjustment: Literal["none", "qfq", "hfq"] = "none"
     order_by: tuple[str, ...] = ()
     limit: int | None = None
+    # PIT datasets refuse to answer without a knowledge_time unless the caller
+    # explicitly asks for every revision; see DataClient.query.
+    all_revisions: bool = False
 
     def __post_init__(self) -> None:
         if not self.dataset or self.dataset.strip() != self.dataset:
@@ -74,6 +77,11 @@ class Coverage:
     missing_partitions: tuple[str, ...] = ()
     missing_instruments: tuple[str, ...] = ()
     missing_fields: tuple[str, ...] = ()
+    expected_partitions: int | None = None
+    present_partitions: int = 0
+    # How the gap check was made: "calendar" and "boundary" are proofs,
+    # "unverified" means the snapshot carried no calendar to check against.
+    method: str = "unverified"
 
     @property
     def ratio(self) -> float | None:
