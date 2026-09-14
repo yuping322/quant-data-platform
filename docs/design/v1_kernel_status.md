@@ -90,6 +90,7 @@ plan -> provider fetch -> raw artifact -> raw gate -> normalize
 | 每写一行台账都重开 DuckDB | `Catalog.batch()` 按任务持有一次连接；实测 10 个集成用例 60s → 16s |
 | 干净环境 2 failed + 1 error | `unavailable_adapters()` 把"缺可选 SDK"变成显式状态，测试据此断言而非静默变短 |
 | 无 CI | `.github/workflows/ci.yml`：核心依赖矩阵（3.10/3.11/3.12）+ provider SDK 作业 + ruff/mypy |
+| `requests`/`urllib3` 未声明 | 干净 venv 里 `pip install -e .` 后 import 就失败；已补进依赖，并加 `tests/test_packaging.py` 锁住"模块级 import 必须在 pyproject 里声明" |
 
 DuckDB 的写句柄会独占文件锁，**同进程和跨进程的读都会被挡住**（已实测）。因此
 catalog 的写句柄按任务而不是按对象生命周期持有：读者被挡住的时间是一个任务，
@@ -98,7 +99,7 @@ catalog 的写句柄按任务而不是按对象生命周期持有：读者被挡
 ## 3. 验证证据
 
 ```text
-干净环境（只装核心依赖）：170 passed, 2 skipped
+干净 venv（只装核心依赖）：171 passed, 2 skipped
   之前：79 passed, 2 failed, 1 error
   跳过的 2 个显式说明"需要可选 provider SDK"
 
