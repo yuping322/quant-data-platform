@@ -1,6 +1,7 @@
 """Read-only qdata client. It never invokes a provider or mutates canonical data."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,58 @@ class DataClient:
                 pass
         provenance = ProvenanceRef(snapshot_id=sid, dataset=query.dataset, partition_versions=tuple(p["version_id"] for p in partitions), source_ids=tuple(sorted(set(source_ids))), metadata={"adjustment_algorithm": adjustment_algorithm} if adjustment_algorithm else {})
         return DataResult(data=frame, status=(ResultStatus.PARTIAL if adjustment_warning and status is ResultStatus.COMPLETE else status), coverage=Coverage(returned_rows=len(frame)), snapshot_id=sid, contract_version=contract.version, provenance=provenance, warnings=warnings, request_id=request_id)
+
+    def panel(
+        self,
+        dataset: str,
+        fields: Sequence[str],
+        *,
+        start: date | datetime | str | None = None,
+        end: date | datetime | str | None = None,
+        instruments: Sequence[str] = (),
+        adjustment: str = "none",
+        snapshot_id: str = "latest",
+    ) -> dict[str, pd.DataFrame]:
+        """Read ``dataset`` and pivot it into date x symbol wide panels, one per field.
+
+        Business-generic (not factor-specific): any consumer needing a wide
+        panel instead of ``query()``'s long frame can use this. Raises
+        ``ValueError`` rather than silently keeping a "last wins" row when the
+        dataset does not resolve to one row per (business_time, symbol) after
+        filtering — that would hide a data-quality bug rather than surface it.
+        """
+        contract = self.contracts.get_or_none(dataset)
+        if contract is None:
+            raise UnknownDatasetError(dataset)
+        time_field = contract.time_semantics.business_time_field
+        if not time_field:
+            raise InvalidQueryError(f"{dataset} has no business_time_field; cannot build a panel")
+        columns = tuple(dict.fromkeys((time_field, "symbol", *fields)))
+        result = self.query(
+            DataQuery(
+                dataset=dataset, instruments=tuple(instruments), start=start, end=end,
+                columns=columns, adjustment=adjustment, snapshot_id=snapshot_id,
+            )
+        )
+        frame = result.data
+        if frame.empty:
+            empty_index = pd.DatetimeIndex([], name="date")
+            return {field: pd.DataFrame(index=empty_index) for field in fields}
+        frame = frame.copy()
+        frame[time_field] = pd.to_datetime(frame[time_field])
+        dupes = int(frame.duplicated([time_field, "symbol"]).sum())
+        if dupes:
+            raise ValueError(
+                f"{dataset} has {dupes} duplicate ({time_field}, symbol) rows; "
+                "cannot build an unambiguous panel"
+            )
+        panels: dict[str, pd.DataFrame] = {}
+        for field in fields:
+            wide = frame.pivot(index=time_field, columns="symbol", values=field)
+            wide = wide.sort_index()
+            wide.index.name = "date"
+            panels[field] = wide
+        return panels
 
     def _apply_query(self, frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
         out = frame
