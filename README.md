@@ -1,22 +1,19 @@
 # Quant Data Platform
 
-`quant-data-platform` is the standalone home for the data subsystem currently embedded in
-`analysis_v2`. The first release is intentionally compatibility-oriented: it migrates the
-existing schemas, adapters, router, local Parquet/DuckDB store, download plans, and quality
-checks before changing their public behavior.
+`quant-data-platform` is the standalone, local trusted-data foundation extracted from
+`analysis_v2`. Version 1 keeps Provider SDKs behind ingestion and makes immutable Canonical
+partitions, DuckDB Catalog/Snapshots, contracts, quality records and a provider-independent
+`DataQuery -> DataResult` API the stable boundary.
 
 ## Migration status
 
 This repository is the first extraction baseline. The package layout mirrors the current
 `analysis_v2` data packages so that imports and behavior can be compared mechanically.
 
-The following upgrades are deliberately deferred until the equivalent migration is verified:
-
-- Dataset/Query as the new primary read API;
-- immutable Raw Artifacts and Snapshot Catalog;
-- field-level provenance and deterministic multi-source merge;
-- PIT-aware temporal queries;
-- Arrow/HTTP service interfaces.
+The v1 kernel now includes Dataset/Query/Result, immutable Raw Artifacts, Snapshot Catalog,
+field-state multi-source merge, PIT and adjustment helpers, deterministic instrument IDs, and
+legacy migration tooling. HTTP, object storage, Arrow Flight and multi-machine writers remain
+explicitly outside the local v1 scope.
 
 See [`docs/design/migration_first_extraction_design_20260911.md`](docs/design/migration_first_extraction_design_20260911.md)
 for the migration plan and [`docs/design/standalone_quant_data_platform_final_design_20260911.md`](docs/design/standalone_quant_data_platform_final_design_20260911.md)
@@ -28,8 +25,21 @@ The concrete implementation checklist and test evidence are recorded in
 
 ```bash
 pip install -e '.[dev]'
-python -c 'import qdata; import qdata.data; print(qdata.__version__)'
+python -c 'import qdata; print(qdata.__version__)'
 pytest
+```
+
+Read data only from a committed Snapshot (the default `latest` is resolved once per query):
+
+```python
+from qdata import DataQuery, open_client
+
+client = open_client("/path/to/QDATA_HOME", snapshot="latest")
+result = client.query(DataQuery(
+    dataset="stock_daily", instruments=("600000.SH",),
+    start="2025-01-01", end="2025-12-31", adjustment="qfq",
+))
+result.require_complete().to_pandas()
 ```
 
 Provider SDKs are optional. Install only the sources required by the current run, for example:

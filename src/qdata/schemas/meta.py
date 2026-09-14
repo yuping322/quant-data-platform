@@ -43,7 +43,9 @@ INDUSTRY = CacheTable(
     custom_storage=True,
     flatten_enabled=True,
     flatten_max_lag=0,
-    flatten_fields=["industry", "industry_code"],
+    # Keep flatten configuration aligned with the canonical schema.  The old names
+    # (industry/industry_code) were never columns and made Contract validation fail.
+    flatten_fields=["industry_l1", "industry_l2", "industry_l3"],
 )
 
 TRADING_CALENDAR = CacheTable(

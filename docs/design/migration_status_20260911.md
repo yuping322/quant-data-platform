@@ -30,7 +30,7 @@ pytest -o addopts='' -q tests/data/test_qdata_extraction_bridge.py
 
 当前代码采用“先等价搬迁、后职责收敛”。`qdata/data` 中仍有少量策略池、概念映射和新闻 NLP 等边界模块副本，目的是先保证原 import 和测试可运行；它们不是最终的数据底座职责，后续健康评估完成后应移回 `analysis_v2` 研究层或改为调用 qdata。
 
-本阶段没有改变字段语义、来源优先级、缓存目录、Parquet 格式或复权规则，也没有自动迁移正式数据文件。当前版本仍是 `0.1.0.dev0` 迁移基线，不应宣称已经完成统一 Dataset API、Snapshot/PIT 或 HTTP 服务升级。
+旧 `qdata/data` Router、缓存和下载实现仍作为迁移期间的 Provider/Writer 兼容层保留；新的 v1 读路径已经切换到 Dataset/Query、不可变 Canonical 和 Snapshot。正式数据全量切换仍需按迁移工具生成 parity 报告后执行，HTTP 服务明确不属于本机 v1。
 
 ## 下一步（独立评估阶段）
 
@@ -68,3 +68,16 @@ PYTHONPATH=src python -m pytest -q src/qdata/data_download/tests/test_fetcher_da
 ```
 
 当前结果为 `78 passed`，日期归一化专项为 `17 passed`。
+## qdata v1 kernel implementation (2026-09-14)
+
+本轮已将设计中的稳定内核落成代码，而不是继续停留在 Router 方案：
+
+- `qdata.api` 提供冻结的 `DataQuery`、六态 `DataResult`、类型化异常及 Pandas/Arrow/Polars 转换。
+- `qdata.contracts` 从现有 107 张表自动生成完整 `DatasetContract`，包含主键、分区、时间语义、PIT 和复权策略。
+- `qdata.catalog` 使用 DuckDB + FileLock 管理 Contract、endpoint、Canonical 版本、Snapshot、运行和质量台账。
+- `qdata.storage.CanonicalStore` 以 checksum 版本目录写 Parquet，禁止原地覆盖；`qdata.ingestion` 提供 Raw 脱敏 Manifest、Materializer、Plan/Task 状态。
+- `qdata.reference` 提供 UUIDv5 Instrument Master/alias；`qdata.transforms` 提供 PIT 选择及 qfq/hfq 查询时复权。
+- `qdata.providers` 提供 endpoint 级 Binding、authoritative/supplement/verification/emergency 策略和确定性字段合并；`qdata.migration` 提供旧 Parquet → v1 Snapshot 导入和 UNKNOWN_LEGACY 标记。
+- `analysis_v2` 增加 `open_qdata_for_run`，正式任务解析并固定 Snapshot，写入 RunContext manifest 的 `data_snapshot_id`。
+
+验证结果：qdata 本地测试 `82 passed`；analysis_v2 的 qdata extraction bridge `1 passed`。HTTP、对象存储、Arrow Flight 和多机 Writer 仍按冻结决策不在本机 v1 范围内。
