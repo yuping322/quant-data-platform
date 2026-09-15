@@ -10,8 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 # Exit codes are part of the interface: a scheduler distinguishes "the data has
 # a gap" from "the command itself blew up".

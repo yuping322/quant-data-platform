@@ -125,7 +125,7 @@ def merge_sources(
                 continue
             disagree = _differs(merged[col], merged[other], tolerance)
             if disagree.any():
-                rows = merged.loc[disagree, list(primary_key) + [col, other]].head(MAX_RECORDED_CONFLICTS)
+                rows = merged.loc[disagree, [*primary_key, col, other]].head(MAX_RECORDED_CONFLICTS)
                 for record in rows.to_dict("records"):
                     conflicts.append(
                         {
@@ -194,10 +194,10 @@ def _empty_state(primary_key: tuple[str, ...]) -> pd.DataFrame:
 
 __all__ = [
     "DEFAULT_TOLERANCE",
-    "FieldState",
     "MAX_RECORDED_CONFLICTS",
-    "MergeResult",
     "ROLE_ORDER",
+    "FieldState",
+    "MergeResult",
     "SourcePolicy",
     "merge_sources",
 ]

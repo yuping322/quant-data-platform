@@ -93,7 +93,8 @@ class DatasetContract:
         opposite of what point-in-time exists for.
         """
         available = self.time_semantics.available_at_field
-        if available and self.time_semantics.pit_policy != "not_applicable" and available not in self.primary_key:
+        pit = self.time_semantics.pit_policy != "not_applicable"
+        if available and pit and available not in self.primary_key:
             return (*self.primary_key, available)
         return self.primary_key
 
@@ -128,12 +129,24 @@ def contract_from_cache_table(table: Any) -> DatasetContract:
         )
         for name, dtype in table.schema.items()
     )
-    business = next((x for x in ("date", "report_date", "announce_date", "effective_date", "event_time", "fetch_date") if x in names), None)
-    available = next((x for x in ("available_at", "published_at", "pub_date", "announce_date") if x in names), None)
+    business = next(
+        (
+            x
+            for x in ("date", "report_date", "announce_date", "effective_date", "event_time", "fetch_date")
+            if x in names
+        ),
+        None,
+    )
+    available = next(
+        (x for x in ("available_at", "published_at", "pub_date", "announce_date") if x in names),
+        None,
+    )
     time = TimeSemantics(
         business_time_field=business,
         event_time_field=("event_time" if "event_time" in names else business),
-        published_at_field=(next((x for x in ("published_at", "pub_date", "announce_date") if x in names), None)),
+        published_at_field=next(
+            (x for x in ("published_at", "pub_date", "announce_date") if x in names), None
+        ),
         available_at_field=("available_at" if "available_at" in names else (available if pit else None)),
         observed_at_field=("observed_at" if "observed_at" in names else None),
         committed_at_field=("committed_at" if "committed_at" in names else None),
@@ -163,4 +176,13 @@ def contract_from_cache_table(table: Any) -> DatasetContract:
     )
 
 
-__all__ = ["AdjustmentPolicy", "CompatibilityPolicy", "DatasetContract", "FieldContract", "QualityPolicy", "RetentionPolicy", "TimeSemantics", "contract_from_cache_table"]
+__all__ = [
+    "AdjustmentPolicy",
+    "CompatibilityPolicy",
+    "DatasetContract",
+    "FieldContract",
+    "QualityPolicy",
+    "RetentionPolicy",
+    "TimeSemantics",
+    "contract_from_cache_table",
+]

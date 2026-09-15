@@ -21,10 +21,40 @@ LEGACY_DATE_SENTINEL = "0000-00-00"
 ALIAS_EPOCH = date(1900, 1, 1)
 
 REFERENCE_DDL = """
-CREATE TABLE IF NOT EXISTS instrument_master (instrument_id VARCHAR PRIMARY KEY, mic VARCHAR, asset_type VARCHAR, initial_local_code VARCHAR, listing_date DATE, identity_confidence VARCHAR, metadata_json JSON);
-CREATE TABLE IF NOT EXISTS instrument_alias (alias VARCHAR, instrument_id VARCHAR, provider VARCHAR, valid_from DATE, valid_to DATE, PRIMARY KEY(alias, provider, valid_from));
-CREATE TABLE IF NOT EXISTS universe_membership (universe VARCHAR, instrument_id VARCHAR, valid_from DATE, valid_to DATE, PRIMARY KEY(universe, instrument_id, valid_from));
-CREATE TABLE IF NOT EXISTS corporate_action (instrument_id VARCHAR, action_type VARCHAR, ex_date DATE, ratio DOUBLE, metadata_json JSON);
+CREATE TABLE IF NOT EXISTS instrument_master (
+    instrument_id VARCHAR PRIMARY KEY,
+    mic VARCHAR,
+    asset_type VARCHAR,
+    initial_local_code VARCHAR,
+    listing_date DATE,
+    identity_confidence VARCHAR,
+    metadata_json JSON
+);
+
+CREATE TABLE IF NOT EXISTS instrument_alias (
+    alias VARCHAR,
+    instrument_id VARCHAR,
+    provider VARCHAR,
+    valid_from DATE,
+    valid_to DATE,
+    PRIMARY KEY (alias, provider, valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS universe_membership (
+    universe VARCHAR,
+    instrument_id VARCHAR,
+    valid_from DATE,
+    valid_to DATE,
+    PRIMARY KEY (universe, instrument_id, valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS corporate_action (
+    instrument_id VARCHAR,
+    action_type VARCHAR,
+    ex_date DATE,
+    ratio DOUBLE,
+    metadata_json JSON
+);
 """
 
 
@@ -50,11 +80,11 @@ class InstrumentMaster:
                 c.execute(REFERENCE_DDL)
 
     @classmethod
-    def create(cls, catalog: Any) -> "InstrumentMaster":
+    def create(cls, catalog: Any) -> InstrumentMaster:
         return cls(catalog, ensure_schema=True)
 
     @classmethod
-    def attach(cls, catalog: Any) -> "InstrumentMaster":
+    def attach(cls, catalog: Any) -> InstrumentMaster:
         """Read-only view; raises when the reference tables were never created."""
         if not catalog.path.exists():
             raise FileNotFoundError(str(catalog.path))
@@ -126,8 +156,8 @@ class InstrumentMaster:
 
 __all__ = [
     "ALIAS_EPOCH",
-    "InstrumentMaster",
     "LEGACY_DATE_SENTINEL",
     "REFERENCE_DDL",
+    "InstrumentMaster",
     "deterministic_instrument_id",
 ]

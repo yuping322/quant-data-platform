@@ -5,15 +5,16 @@ import gzip
 import hashlib
 import json
 import uuid
-from datetime import timedelta
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-
-_SECRET_KEYS = {"token", "access_token", "api_key", "apikey", "password", "cookie", "authorization", "headers"}
+_SECRET_KEYS = {
+    "token", "access_token", "api_key", "apikey",
+    "password", "cookie", "authorization", "headers",
+}
 
 
 def redact(value: Any) -> Any:
@@ -28,7 +29,19 @@ class RawArtifactStore:
     def __init__(self, root: str | Path):
         self.root = Path(root) / "raw"
 
-    def capture(self, *, source_id: str, dataset: str, request_id: str, attempt_id: str | None = None, request_params: dict[str, Any] | None = None, response: Any = None, error: str | None = None, endpoint: str | None = None, sdk_version: str | None = None) -> dict[str, Any]:
+    def capture(
+        self,
+        *,
+        source_id: str,
+        dataset: str,
+        request_id: str,
+        attempt_id: str | None = None,
+        request_params: dict[str, Any] | None = None,
+        response: Any = None,
+        error: str | None = None,
+        endpoint: str | None = None,
+        sdk_version: str | None = None,
+    ) -> dict[str, Any]:
         attempt_id = attempt_id or uuid.uuid4().hex
         base = self.root / f"source={source_id}" / f"dataset={dataset}" / f"request_id={request_id}"
         base.mkdir(parents=True, exist_ok=True)
@@ -49,8 +62,28 @@ class RawArtifactStore:
             row_count = None
             schema = "bytes"
         digest = hashlib.sha256(payload.read_bytes()).hexdigest()
-        manifest = {"artifact_id": uuid.uuid4().hex, "request_id": request_id, "attempt_id": attempt_id, "source_id": source_id, "dataset": dataset, "endpoint": endpoint, "request_params": redact(request_params or {}), "path": str(payload), "row_count": row_count, "byte_size": payload.stat().st_size, "sha256": digest, "schema_fingerprint": hashlib.sha256(schema.encode()).hexdigest(), "sdk_version": sdk_version, "started_at": datetime.now(timezone.utc).isoformat(), "observed_at": datetime.now(timezone.utc).isoformat(), "error": error}
-        (base / f"attempt={attempt_id}.manifest.json").write_text(json.dumps(manifest, default=str, sort_keys=True), encoding="utf-8")
+        observed_at = datetime.now(timezone.utc).isoformat()
+        manifest = {
+            "artifact_id": uuid.uuid4().hex,
+            "request_id": request_id,
+            "attempt_id": attempt_id,
+            "source_id": source_id,
+            "dataset": dataset,
+            "endpoint": endpoint,
+            "request_params": redact(request_params or {}),
+            "path": str(payload),
+            "row_count": row_count,
+            "byte_size": payload.stat().st_size,
+            "sha256": digest,
+            "schema_fingerprint": hashlib.sha256(schema.encode()).hexdigest(),
+            "sdk_version": sdk_version,
+            "started_at": observed_at,
+            "observed_at": observed_at,
+            "error": error,
+        }
+        (base / f"attempt={attempt_id}.manifest.json").write_text(
+            json.dumps(manifest, default=str, sort_keys=True), encoding="utf-8"
+        )
         return manifest
 
     def gc(self, *, catalog=None, now: datetime | None = None, retention_days: int = 90) -> list[str]:

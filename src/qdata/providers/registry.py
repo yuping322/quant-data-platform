@@ -8,7 +8,8 @@ somewhere deep inside a fetch.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from .spi import Provider, ProviderBinding
 
@@ -31,8 +32,9 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
      "upstream": "tushare", "endpoint": "cashflow", "role": "authoritative", "priority": 10},
     {"dataset": "trading_calendar", "source_id": "tushare.trade_cal", "provider_family": "tushare",
      "upstream": "tushare", "endpoint": "trade_cal", "role": "authoritative", "priority": 10},
-    {"dataset": "trading_calendar", "source_id": "akshare.sse.tool_trade_date_hist_sina", "provider_family": "akshare",
-     "upstream": "sina", "endpoint": "tool_trade_date_hist_sina", "role": "verification", "priority": 30},
+    {"dataset": "trading_calendar", "source_id": "akshare.sse.tool_trade_date_hist_sina",
+     "provider_family": "akshare", "upstream": "sina",
+     "endpoint": "tool_trade_date_hist_sina", "role": "verification", "priority": 30},
 )
 
 
@@ -75,7 +77,8 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
         by_key[(spec["dataset"], spec["source_id"])] = binding
         # A curated authoritative source demotes the generic legacy route to a
         # fallback rather than leaving two sources claiming authority.
-        legacy_key = (spec["dataset"], f"legacy.router.{contract.metadata.get('provider_method') or f'get_{contract.name}'}")
+        legacy_endpoint = contract.metadata.get("provider_method") or f"get_{contract.name}"
+        legacy_key = (spec["dataset"], f"legacy.router.{legacy_endpoint}")
         if spec["role"] == "authoritative" and legacy_key in by_key:
             old = by_key[legacy_key]
             by_key[legacy_key] = ProviderBinding(

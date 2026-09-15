@@ -50,8 +50,14 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "ps_ratio": {"unit": "ratio", "description": "Price / sales"},
         "pcf_ratio": {"unit": "ratio", "description": "Price / cash flow"},
         "peg_ratio": {"unit": "ratio", "description": "PE divided by earnings growth"},
-        "market_cap": {"unit": "currency", "currency": CNY, "description": "Total market capitalisation in yuan"},
-        "circulating_market_cap": {"unit": "currency", "currency": CNY, "description": "Free-float capitalisation in yuan"},
+        "market_cap": {
+            "unit": "currency", "currency": CNY,
+            "description": "Total market capitalisation in yuan",
+        },
+        "circulating_market_cap": {
+            "unit": "currency", "currency": CNY,
+            "description": "Free-float capitalisation in yuan",
+        },
         "total_shares": {"unit": "shares", "description": "Total shares outstanding"},
         "circulating_shares": {"unit": "shares", "description": "Free-float shares"},
         "dv_ratio": {"unit": "percent", "description": "Dividend yield, static, in percent"},
@@ -77,9 +83,15 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "total_revenue": {"unit": "currency", "currency": CNY, "description": "Total revenue for the period"},
         "operating_revenue": {"unit": "currency", "currency": CNY, "description": "Revenue from operations"},
         "net_profit": {"unit": "currency", "currency": CNY, "description": "Net profit for the period"},
-        "net_profit_parent": {"unit": "currency", "currency": CNY, "description": "Net profit attributable to the parent"},
+        "net_profit_parent": {
+            "unit": "currency", "currency": CNY,
+            "description": "Net profit attributable to the parent",
+        },
         "eps": {"unit": "currency_per_share", "currency": CNY, "description": "Basic earnings per share"},
-        "diluted_eps": {"unit": "currency_per_share", "currency": CNY, "description": "Diluted earnings per share"},
+        "diluted_eps": {
+            "unit": "currency_per_share", "currency": CNY,
+            "description": "Diluted earnings per share",
+        },
     },
 }
 

@@ -6,9 +6,10 @@ an explicit list of rows that exist on one side only.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -132,7 +133,8 @@ def compare_frames(
         count = int(bad.sum())
         if count:
             diff.field_mismatches[col] = count
-            for record in both.loc[bad, keys + [f"{col}__legacy", f"{col}__qdata"]].head(3).to_dict("records"):
+            worst = both.loc[bad, [*keys, f"{col}__legacy", f"{col}__qdata"]].head(3)
+            for record in worst.to_dict("records"):
                 samples.append({"field": col, **record})
     diff.sample = samples
     return diff

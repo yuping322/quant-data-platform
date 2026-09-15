@@ -14,8 +14,22 @@ class GateResult:
     reasons: tuple[str, ...] = ()
 
 
-def raw_gate(*, row_count: int | None, sha256: str | None, schema_fingerprint: str | None, error: str | None = None) -> GateResult:
-    reasons = tuple(x for x, bad in (("missing checksum", not sha256), ("missing schema fingerprint", not schema_fingerprint), ("provider error", bool(error))) if bad)
+def raw_gate(
+    *,
+    row_count: int | None,
+    sha256: str | None,
+    schema_fingerprint: str | None,
+    error: str | None = None,
+) -> GateResult:
+    reasons = tuple(
+        reason
+        for reason, bad in (
+            ("missing checksum", not sha256),
+            ("missing schema fingerprint", not schema_fingerprint),
+            ("provider error", bool(error)),
+        )
+        if bad
+    )
     return GateResult("raw", not reasons, {"row_count": row_count, "sha256": sha256}, reasons)
 
 
@@ -64,11 +78,25 @@ def dataset_gate(frame: pd.DataFrame, *, partition_field: str | None = None) -> 
     return GateResult("dataset", not reasons, {"rows": len(frame)}, tuple(reasons))
 
 
-def publish_gate(current: pd.DataFrame, previous: pd.DataFrame | None = None, *, max_row_change: float = 1.0) -> GateResult:
+def publish_gate(
+    current: pd.DataFrame,
+    previous: pd.DataFrame | None = None,
+    *,
+    max_row_change: float = 1.0,
+) -> GateResult:
     old = len(previous) if previous is not None else 0
     change = abs(len(current) - old) / old if old else 0.0
-    reasons = ("row count change exceeds threshold",) if previous is not None and change > max_row_change else ()
-    return GateResult("publish", not reasons, {"rows": len(current), "previous_rows": old, "row_change_ratio": change}, reasons)
+    reasons = (
+        ("row count change exceeds threshold",)
+        if previous is not None and change > max_row_change
+        else ()
+    )
+    return GateResult(
+        "publish",
+        not reasons,
+        {"rows": len(current), "previous_rows": old, "row_change_ratio": change},
+        reasons,
+    )
 
 
 __all__ = ["GateResult", "contract_gate", "dataset_gate", "publish_gate", "raw_gate"]

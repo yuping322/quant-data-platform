@@ -35,17 +35,12 @@ jobs:
                     if importlib.util.find_spec(m) is not None]
           assert not leaked, f"core job must not have provider SDKs installed: {leaked}"
           PY
-      - run: python -m pytest -q --junitxml=junit-core.xml
+      - run: python -m pytest -q
       - name: CLI works without any data
         run: |
           python -m qdata --help
           python -m qdata datasets --pattern stock_daily
           python -m qdata describe stock_daily > /dev/null
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: junit-core-${{ matrix.python }}
-          path: junit-core.xml
 
   with-sources:
     # The provider-dependent tests skip in the core job; this is where they run.
@@ -72,6 +67,9 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -e '.[dev]'
+      # Rule set and line length are pinned in pyproject.toml; without that, a
+      # different ruff build selects a different rule set and CI reddens on code
+      # that lints clean locally.
       - run: ruff check src/qdata/api src/qdata/catalog src/qdata/contracts src/qdata/ingestion src/qdata/providers src/qdata/quality src/qdata/reference src/qdata/storage src/qdata/transforms src/qdata/migration src/qdata/cli
       - name: Type-check the v1 kernel
         # follow-imports=silent keeps the report to the v1 kernel; the migrated

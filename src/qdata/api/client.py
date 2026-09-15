@@ -15,15 +15,23 @@ from uuid import uuid4
 import pandas as pd
 
 from qdata.catalog import Catalog, is_date_partition
-from qdata.contracts import ContractRegistry, DEFAULT_CONTRACTS
+from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.storage import CanonicalStore
 from qdata.transforms import apply_adjustment, as_of, factor_anchor
 
 from .coverage import CoverageResolver, missing_fields, missing_instruments
 from .models import (
-    AmbiguousInstrumentError, Coverage, DataQuery, DataResult, DataWarning,
-    InvalidQueryError, ProvenanceRef, ResultStatus, SnapshotNotFoundError,
-    UnknownDatasetError, UnknownFieldError,
+    AmbiguousInstrumentError,
+    Coverage,
+    DataQuery,
+    DataResult,
+    DataWarning,
+    InvalidQueryError,
+    ProvenanceRef,
+    ResultStatus,
+    SnapshotNotFoundError,
+    UnknownDatasetError,
+    UnknownFieldError,
 )
 
 # Columns that may carry an instrument identifier, most canonical first.
@@ -53,7 +61,7 @@ class DataClient:
     def resolved_snapshot_id(self) -> str | None:
         return self.catalog.resolve_snapshot(self.default_snapshot)
 
-    def snapshot(self, snapshot_id: str) -> "DataClient":
+    def snapshot(self, snapshot_id: str) -> DataClient:
         """Pin every subsequent read to one snapshot."""
         if snapshot_id != "latest" and not self.catalog.snapshot_exists(snapshot_id):
             raise SnapshotNotFoundError(snapshot_id)
@@ -106,7 +114,12 @@ class DataClient:
         if not all_values:
             return self._empty(
                 query, contract, sid, request_id, requested_columns, ResultStatus.MISSING,
-                warnings=(DataWarning("DATASET_NOT_PUBLISHED", f"{query.dataset} has no partition in {sid}"),),
+                warnings=(
+                    DataWarning(
+                        "DATASET_NOT_PUBLISHED",
+                        f"{query.dataset} has no partition in {sid}",
+                    ),
+                ),
             )
 
         # Prune before reading: only date partitions have an order we can trust.
@@ -178,7 +191,7 @@ class DataClient:
             return None
         needed = set(requested)
         needed |= {c.field for c in query.filters}
-        needed |= {x for x in _INSTRUMENT_COLUMNS}
+        needed |= set(_INSTRUMENT_COLUMNS)
         for attr in ("business_time_field", "available_at_field", "published_at_field"):
             value = getattr(contract.time_semantics, attr, None)
             if value:
@@ -300,7 +313,11 @@ class DataClient:
 
     @staticmethod
     def _order_and_limit(frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
-        order = list(query.order_by) if query.order_by else [k for k in contract.storage_key if k in frame.columns]
+        order = (
+            list(query.order_by)
+            if query.order_by
+            else [k for k in contract.storage_key if k in frame.columns]
+        )
         out = frame
         if order and not out.empty:
             out = out.sort_values(order, kind="mergesort").reset_index(drop=True)
@@ -330,7 +347,9 @@ class DataClient:
         )
 
     @staticmethod
-    def _status(frame: pd.DataFrame, coverage: Coverage, *, warnings: tuple[DataWarning, ...]) -> ResultStatus:
+    def _status(
+        frame: pd.DataFrame, coverage: Coverage, *, warnings: tuple[DataWarning, ...]
+    ) -> ResultStatus:
         gaps = (
             bool(coverage.missing_partitions)
             or bool(coverage.missing_instruments)
@@ -376,7 +395,7 @@ class DataClient:
     # ------------------------------------------------------------- thin facades
 
     class _Domain:
-        def __init__(self, client: "DataClient", mapping: dict[str, str]):
+        def __init__(self, client: DataClient, mapping: dict[str, str]):
             self._client, self._mapping = client, mapping
 
         def __getattr__(self, name: str):
@@ -390,11 +409,14 @@ class DataClient:
             return call
 
     @property
-    def market(self) -> "DataClient._Domain":
-        return self._Domain(self, {"daily": "stock_daily", "valuation": "stock_valuation", "adj_factor": "adj_factor"})
+    def market(self) -> DataClient._Domain:
+        return self._Domain(
+            self,
+            {"daily": "stock_daily", "valuation": "stock_valuation", "adj_factor": "adj_factor"},
+        )
 
     @property
-    def financial(self) -> "DataClient._Domain":
+    def financial(self) -> DataClient._Domain:
         return self._Domain(
             self,
             {"income": "financial_income", "balance": "financial_balance",
@@ -402,7 +424,7 @@ class DataClient:
         )
 
     @property
-    def reference(self) -> "DataClient._Domain":
+    def reference(self) -> DataClient._Domain:
         return self._Domain(self, {"calendar": "trading_calendar", "instruments": "stock_list"})
 
 

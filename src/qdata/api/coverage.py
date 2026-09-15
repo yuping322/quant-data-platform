@@ -108,10 +108,17 @@ class CoverageResolver:
             missing_edges.append(f"<{present_sorted[0]}")
         if hi > present_sorted[-1]:
             missing_edges.append(f">{present_sorted[-1]}")
-        return PartitionCoverage("boundary" if missing_edges else "unverified", (), present_sorted, tuple(missing_edges))
+        return PartitionCoverage(
+            "boundary" if missing_edges else "unverified",
+            (),
+            present_sorted,
+            tuple(missing_edges),
+        )
 
 
-def missing_instruments(frame: pd.DataFrame, requested: tuple[str, ...], columns: tuple[str, ...]) -> tuple[str, ...]:
+def missing_instruments(
+    frame: pd.DataFrame, requested: tuple[str, ...], columns: tuple[str, ...]
+) -> tuple[str, ...]:
     """Requested instruments that produced no row at all."""
     if not requested:
         return ()

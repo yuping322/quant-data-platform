@@ -11,7 +11,7 @@ class ContractRegistry:
         self._contracts = {c.name: c for c in contracts}
 
     @classmethod
-    def from_legacy_tables(cls) -> "ContractRegistry":
+    def from_legacy_tables(cls) -> ContractRegistry:
         # Importing schemas is intentionally allowed; it has no provider/network side effects.
         from qdata.schemas import TABLES
 
@@ -38,4 +38,4 @@ class ContractRegistry:
 
 
 DEFAULT_CONTRACTS = ContractRegistry.from_legacy_tables()
-__all__ = ["ContractRegistry", "DEFAULT_CONTRACTS"]
+__all__ = ["DEFAULT_CONTRACTS", "ContractRegistry"]

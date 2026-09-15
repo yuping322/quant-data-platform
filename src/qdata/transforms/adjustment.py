@@ -46,7 +46,11 @@ def apply_adjustment(
         return prices.copy(), None
 
     key = next(
-        (c for c in (instrument_col, "symbol", "code", "ts_code") if c in prices.columns and c in factors.columns),
+        (
+            c
+            for c in (instrument_col, "symbol", "code", "ts_code")
+            if c in prices.columns and c in factors.columns
+        ),
         None,
     )
     if key is None or date_col not in prices.columns or date_col not in factors.columns:

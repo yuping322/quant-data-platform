@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import duckdb
 
@@ -57,7 +58,7 @@ class Catalog:
         return duckdb.connect(str(self.path), read_only=read_only)
 
     @contextmanager
-    def batch(self) -> Iterator["Catalog"]:
+    def batch(self) -> Iterator[Catalog]:
         """Hold one write handle across many ledger writes.
 
         Without this, a run of a few hundred partitions spends most of its time
@@ -178,8 +179,12 @@ class Catalog:
     ) -> None:
         with self.write() as c:
             c.execute(
-                "INSERT OR REPLACE INTO canonical_versions VALUES (?, ?, ?, ?, ?, ?, ?, current_timestamp, ?)",
-                [version_id, dataset, partition_value, path, checksum, materialization_id, contract_version, _json(metadata or {})],
+                "INSERT OR REPLACE INTO canonical_versions"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, current_timestamp, ?)",
+                [
+                    version_id, dataset, partition_value, path, checksum,
+                    materialization_id, contract_version, _json(metadata or {}),
+                ],
             )
             c.execute(
                 "INSERT OR REPLACE INTO canonical_partitions VALUES (?, ?, ?, TRUE)",
@@ -214,7 +219,8 @@ class Catalog:
         ``publish=False`` records the snapshot without moving the current
         pointer, which is what a verification or double-run needs.
         """
-        sid = snapshot_id or f"snap_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:10]}"
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')
+        sid = snapshot_id or f"snap_{stamp}_{uuid.uuid4().hex[:10]}"
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         if inherit_from:
             for part in self.snapshot_partitions(inherit_from):
@@ -222,7 +228,10 @@ class Catalog:
         for part in partitions:
             merged[(part["dataset"], str(part["partition_value"]))] = part
         with self.write() as c:
-            c.execute("INSERT INTO snapshots VALUES (?, current_timestamp, 'COMMITTED', ?)", [sid, _json(metadata or {})])
+            c.execute(
+                "INSERT INTO snapshots VALUES (?, current_timestamp, 'COMMITTED', ?)",
+                [sid, _json(metadata or {})],
+            )
             for p in merged.values():
                 c.execute(
                     "INSERT INTO snapshot_partitions VALUES (?, ?, ?, ?, ?)",
@@ -230,7 +239,8 @@ class Catalog:
                 )
             if publish:
                 c.execute(
-                    "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp WHERE singleton=TRUE",
+                    "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
+                    " WHERE singleton=TRUE",
                     [sid],
                 )
         (self.root / "snapshots").mkdir(parents=True, exist_ok=True)
@@ -245,7 +255,8 @@ class Catalog:
             raise KeyError(snapshot_id)
         with self.write() as c:
             c.execute(
-                "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp WHERE singleton=TRUE",
+                "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
+                " WHERE singleton=TRUE",
                 [snapshot_id],
             )
 
@@ -300,10 +311,16 @@ class Catalog:
             sql += " AND dataset=?"
             params.append(dataset)
         if partition_min is not None:
-            sql += " AND (NOT regexp_matches(partition_value, '^\\d{4}-\\d{2}-\\d{2}$') OR partition_value >= ?)"
+            sql += (
+                " AND (NOT regexp_matches(partition_value, '^\\d{4}-\\d{2}-\\d{2}$')"
+                " OR partition_value >= ?)"
+            )
             params.append(partition_min)
         if partition_max is not None:
-            sql += " AND (NOT regexp_matches(partition_value, '^\\d{4}-\\d{2}-\\d{2}$') OR partition_value <= ?)"
+            sql += (
+                " AND (NOT regexp_matches(partition_value, '^\\d{4}-\\d{2}-\\d{2}$')"
+                " OR partition_value <= ?)"
+            )
             params.append(partition_max)
         sql += " ORDER BY dataset, partition_value"
         rows = self._rows(sql, params)
@@ -331,7 +348,8 @@ class Catalog:
             c.execute(
                 "INSERT OR REPLACE INTO ingestion_runs VALUES (?, ?,"
                 " COALESCE((SELECT started_at FROM ingestion_runs WHERE run_id=?), current_timestamp),"
-                " CASE WHEN ? IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED') THEN current_timestamp ELSE NULL END, ?)",
+                " CASE WHEN ? IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED')"
+                " THEN current_timestamp ELSE NULL END, ?)",
                 [run_id, status, run_id, status, _json(metadata or {})],
             )
 
@@ -362,12 +380,18 @@ class Catalog:
     ) -> None:
         with self.write() as c:
             c.execute(
-                "INSERT OR REPLACE INTO source_attempts VALUES (?, ?, ?, ?, current_timestamp, current_timestamp, ?)",
+                "INSERT OR REPLACE INTO source_attempts"
+                " VALUES (?, ?, ?, ?, current_timestamp, current_timestamp, ?)",
                 [attempt_id, task_id, source_id, status, _json(metadata or {})],
             )
 
     def record_conflict(
-        self, *, dataset: str, partition_value: str | None, primary_key: dict[str, Any], fields: dict[str, Any]
+        self,
+        *,
+        dataset: str,
+        partition_value: str | None,
+        primary_key: dict[str, Any],
+        fields: dict[str, Any],
     ) -> str:
         cid = uuid.uuid4().hex
         with self.write() as c:
@@ -378,7 +402,14 @@ class Catalog:
         return cid
 
     def record_quality(
-        self, *, run_id: str, dataset: str, partition_value: str | None, layer: str, status: str, metrics: dict[str, Any]
+        self,
+        *,
+        run_id: str,
+        dataset: str,
+        partition_value: str | None,
+        layer: str,
+        status: str,
+        metrics: dict[str, Any],
     ) -> str:
         qid = uuid.uuid4().hex
         with self.write() as c:
@@ -402,7 +433,10 @@ class Catalog:
 
     def pin_raw(self, artifact_id: str, ref_type: str, ref_id: str) -> None:
         with self.write() as c:
-            c.execute("INSERT OR REPLACE INTO retention_refs VALUES (?, ?, ?, TRUE)", [artifact_id, ref_type, ref_id])
+            c.execute(
+                "INSERT OR REPLACE INTO retention_refs VALUES (?, ?, ?, TRUE)",
+                [artifact_id, ref_type, ref_id],
+            )
 
     def is_raw_pinned(self, artifact_id: str) -> bool:
         rows = self._rows("SELECT count(*) FROM retention_refs WHERE artifact_id=?", [artifact_id])

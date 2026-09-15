@@ -12,18 +12,24 @@ whether it was retried" is answerable from the catalog rather than from logs.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import pandas as pd
 
 from qdata.api.coverage import CALENDAR_DATASET, CoverageResolver
 from qdata.catalog import Catalog
-from qdata.contracts import ContractRegistry, DEFAULT_CONTRACTS
+from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.providers import (
-    Provider, ProviderBinding, ProviderRegistry, ProviderRequest, SourcePolicy, merge_sources,
+    Provider,
+    ProviderBinding,
+    ProviderRegistry,
+    ProviderRequest,
+    SourcePolicy,
+    merge_sources,
 )
 from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
 from qdata.storage import CanonicalStore
@@ -140,7 +146,11 @@ class IngestionService:
                         checkpoint={"mode": mode},
                     )
                 )
-        return IngestionPlan(run_id=rid, tasks=tuple(tasks), metadata={"mode": mode, "start": str(start), "end": str(end)})
+        return IngestionPlan(
+            run_id=rid,
+            tasks=tuple(tasks),
+            metadata={"mode": mode, "start": str(start), "end": str(end)},
+        )
 
     def _partitions_for(self, contract: Any, start: Any, end: Any) -> list[str]:
         """Partitions a run should attempt for a date range.
@@ -325,7 +335,11 @@ class IngestionService:
             self.catalog.record_task(
                 task_id=task.task_id, run_id=run_id, dataset=task.dataset,
                 status=outcome.status.value,
-                checkpoint={"version_id": outcome.version_id, "rows": outcome.rows, "raw": sorted(raw_hashes)},
+                checkpoint={
+                    "version_id": outcome.version_id,
+                    "rows": outcome.rows,
+                    "raw": sorted(raw_hashes),
+                },
             )
             return outcome
         except Exception as exc:  # a task failure must never abort the run
@@ -377,7 +391,8 @@ class IngestionService:
             manifest = self.raw.capture(
                 source_id=binding.source_id, dataset=task.dataset,
                 request_id=request.request_id, attempt_id=attempt_id,
-                request_params=request.parameters, response=response.data if response.data is not None else response.raw,
+                request_params=request.parameters,
+                response=response.data if response.data is not None else response.raw,
                 error=response.error, endpoint=binding.endpoint, sdk_version=binding.version,
             )
             self.catalog.register_raw_artifact(manifest)
@@ -385,11 +400,18 @@ class IngestionService:
                 row_count=manifest.get("row_count"), sha256=manifest.get("sha256"),
                 schema_fingerprint=manifest.get("schema_fingerprint"), error=response.error,
             )
-            self._record_gate(run_id, task.dataset, task.partition_value, gate, artifact=manifest["artifact_id"])
+            self._record_gate(
+                run_id, task.dataset, task.partition_value, gate,
+                artifact=manifest["artifact_id"],
+            )
             if not gate.passed:
                 self.catalog.record_attempt(
                     attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
-                    status="FAILED", metadata={"artifact_id": manifest["artifact_id"], "reasons": list(gate.reasons)},
+                    status="FAILED",
+                    metadata={
+                        "artifact_id": manifest["artifact_id"],
+                        "reasons": list(gate.reasons),
+                    },
                 )
                 errors.append(f"{binding.source_id}: raw gate {gate.reasons}")
                 continue
