@@ -9,7 +9,11 @@ from __future__ import annotations
 import ast
 import pathlib
 import sys
-import tomllib
+
+try:  # tomllib is stdlib from 3.11; the project supports 3.10
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - exercised on 3.10 only
+    import tomli as tomllib
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "qdata"
 PYPROJECT = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
@@ -27,9 +31,18 @@ def _declared() -> set[str]:
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     project = data["project"]
     names = set()
-    for spec in [*project["dependencies"], *(v for g in project["optional-dependencies"].values() for v in g)]:
-        dist = spec.split(">=")[0].split("==")[0].split("[")[0].strip().lower()
-        names.add(_IMPORT_NAMES.get(dist, dist.replace("-", "_")))
+    specs = [
+        *project["dependencies"],
+        *(v for group in project["optional-dependencies"].values() for v in group),
+    ]
+    for spec in specs:
+        # Strip the environment marker before the version, or a marker-only spec
+        # such as `foo; python_version < "3.11"` would be read as a package named
+        # `foo; python_version < "3.11"`.
+        dist = spec.split(";")[0]
+        for separator in (">=", "==", "~=", ">", "<", "["):
+            dist = dist.split(separator)[0]
+        names.add(_IMPORT_NAMES.get(dist.strip().lower(), dist.strip().lower().replace("-", "_")))
     return names
 
 
