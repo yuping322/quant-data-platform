@@ -48,6 +48,9 @@ class DataQuery:
     adjustment: Literal["none", "qfq", "hfq"] = "none"
     order_by: tuple[str, ...] = ()
     limit: int | None = None
+    # PIT datasets refuse to answer without a knowledge_time unless the caller
+    # explicitly asks for every revision; see DataClient.query.
+    all_revisions: bool = False
 
     def __post_init__(self) -> None:
         if not self.dataset or self.dataset.strip() != self.dataset:
@@ -60,9 +63,12 @@ class DataQuery:
             raise ValueError(f"Unsupported adjustment: {self.adjustment}")
         if self.limit is not None and self.limit < 0:
             raise ValueError("limit must be >= 0")
-        if self.start is not None and self.end is not None:
-            if _as_datetime(self.start) > _as_datetime(self.end):
-                raise ValueError("start must not be after end")
+        if (
+            self.start is not None
+            and self.end is not None
+            and _as_datetime(self.start) > _as_datetime(self.end)
+        ):
+            raise ValueError("start must not be after end")
 
 
 @dataclass(frozen=True)
@@ -74,6 +80,11 @@ class Coverage:
     missing_partitions: tuple[str, ...] = ()
     missing_instruments: tuple[str, ...] = ()
     missing_fields: tuple[str, ...] = ()
+    expected_partitions: int | None = None
+    present_partitions: int = 0
+    # How the gap check was made: "calendar" and "boundary" are proofs,
+    # "unverified" means the snapshot carried no calendar to check against.
+    method: str = "unverified"
 
     @property
     def ratio(self) -> float | None:
@@ -175,12 +186,12 @@ class DataResult(Generic[T]):
             raise ImportError("to_polars() requires the optional 'polars' package") from exc
         return pl.from_pandas(self.to_pandas())
 
-    def require_complete(self) -> "DataResult[T]":
+    def require_complete(self) -> DataResult[T]:
         if self.status is not ResultStatus.COMPLETE:
             raise IncompleteDataError(f"Dataset result is {self.status.value}; expected COMPLETE")
         return self
 
-    def raise_for_failure(self) -> "DataResult[T]":
+    def raise_for_failure(self) -> DataResult[T]:
         if self.status in {ResultStatus.FAILED, ResultStatus.UNSUPPORTED}:
             detail = "; ".join(error.message for error in self.errors) or self.status.value
             raise DataFailureError(detail)
@@ -196,8 +207,20 @@ def _as_datetime(value: date | datetime | str) -> datetime:
 
 
 __all__ = [
-    "AmbiguousInstrumentError", "Coverage", "DataError", "DataFailureError",
-    "DataQuery", "DataResult", "DataWarning", "Filter", "IncompleteDataError",
-    "InvalidQueryError", "ProvenanceRef", "QDataError", "ResultStatus",
-    "UnknownDatasetError", "UnknownFieldError", "SnapshotNotFoundError",
+    "AmbiguousInstrumentError",
+    "Coverage",
+    "DataError",
+    "DataFailureError",
+    "DataQuery",
+    "DataResult",
+    "DataWarning",
+    "Filter",
+    "IncompleteDataError",
+    "InvalidQueryError",
+    "ProvenanceRef",
+    "QDataError",
+    "ResultStatus",
+    "SnapshotNotFoundError",
+    "UnknownDatasetError",
+    "UnknownFieldError",
 ]

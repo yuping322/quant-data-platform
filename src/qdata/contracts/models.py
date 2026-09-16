@@ -37,6 +37,9 @@ class QualityPolicy:
     max_missing_required: float = 0.0
     allow_duplicates: bool = False
     publish_on_partial: bool = False
+    # Row-count swing versus the previous published version that trips the
+    # publish gate; 1.0 means "a 100% change is still acceptable".
+    max_row_change: float = 1.0
     value_rules: tuple[dict[str, Any], ...] = ()
 
 
@@ -78,6 +81,28 @@ class DatasetContract:
     def field_names(self) -> tuple[str, ...]:
         return tuple(f.name for f in self.fields)
 
+    @property
+    def storage_key(self) -> tuple[str, ...]:
+        """Key that makes a row unique *on disk*.
+
+        For a point-in-time dataset this is the business key plus the disclosure
+        time.  ``financial_income`` is keyed on (symbol, report_date,
+        report_type), but a restated report is a second, equally real row for
+        that same key -- storing it under the business key alone would make the
+        two revisions collide and force one of them to be dropped, which is the
+        opposite of what point-in-time exists for.
+        """
+        available = self.time_semantics.available_at_field
+        pit = self.time_semantics.pit_policy != "not_applicable"
+        if available and pit and available not in self.primary_key:
+            return (*self.primary_key, available)
+        return self.primary_key
+
+    @property
+    def business_key(self) -> tuple[str, ...]:
+        """Key that identifies one observation regardless of revision."""
+        return self.primary_key
+
     def field(self, name: str) -> FieldContract | None:
         return next((f for f in self.fields if f.name == name), None)
 
@@ -104,12 +129,24 @@ def contract_from_cache_table(table: Any) -> DatasetContract:
         )
         for name, dtype in table.schema.items()
     )
-    business = next((x for x in ("date", "report_date", "announce_date", "effective_date", "event_time", "fetch_date") if x in names), None)
-    available = next((x for x in ("available_at", "published_at", "pub_date", "announce_date") if x in names), None)
+    business = next(
+        (
+            x
+            for x in ("date", "report_date", "announce_date", "effective_date", "event_time", "fetch_date")
+            if x in names
+        ),
+        None,
+    )
+    available = next(
+        (x for x in ("available_at", "published_at", "pub_date", "announce_date") if x in names),
+        None,
+    )
     time = TimeSemantics(
         business_time_field=business,
         event_time_field=("event_time" if "event_time" in names else business),
-        published_at_field=(next((x for x in ("published_at", "pub_date", "announce_date") if x in names), None)),
+        published_at_field=next(
+            (x for x in ("published_at", "pub_date", "announce_date") if x in names), None
+        ),
         available_at_field=("available_at" if "available_at" in names else (available if pit else None)),
         observed_at_field=("observed_at" if "observed_at" in names else None),
         committed_at_field=("committed_at" if "committed_at" in names else None),
@@ -129,8 +166,23 @@ def contract_from_cache_table(table: Any) -> DatasetContract:
         time_semantics=time,
         adjustment_policy=adjustment,
         compatibility_policy=CompatibilityPolicy(),
-        metadata={"legacy_priority": table.priority, "storage_layer": table.storage_layer, "frequency": table.frequency, "universe": table.universe},
+        metadata={
+            "legacy_priority": table.priority,
+            "storage_layer": table.storage_layer,
+            "frequency": table.frequency,
+            "universe": table.universe,
+            "provider_method": table.provider_method,
+        },
     )
 
 
-__all__ = ["AdjustmentPolicy", "CompatibilityPolicy", "DatasetContract", "FieldContract", "QualityPolicy", "RetentionPolicy", "TimeSemantics", "contract_from_cache_table"]
+__all__ = [
+    "AdjustmentPolicy",
+    "CompatibilityPolicy",
+    "DatasetContract",
+    "FieldContract",
+    "QualityPolicy",
+    "RetentionPolicy",
+    "TimeSemantics",
+    "contract_from_cache_table",
+]

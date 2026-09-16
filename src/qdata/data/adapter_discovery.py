@@ -22,6 +22,10 @@ from ._registry import AutoRegistry
 logger = logging.getLogger(__name__)
 
 _DISCOVERED = False
+# adapter module -> why it could not be imported.  A missing optional SDK is a
+# legitimate state, but it must be visible: a silently shorter source list looks
+# exactly like a healthy one.
+_UNAVAILABLE: dict[str, str] = {}
 
 
 def discover_adapters(package: str = "qdata.data") -> None:
@@ -35,6 +39,7 @@ def discover_adapters(package: str = "qdata.data") -> None:
     if _DISCOVERED:
         return
     _DISCOVERED = True
+    _UNAVAILABLE.clear()
 
     pkg = importlib.import_module(package)
     registry = AutoRegistry.get()
@@ -45,7 +50,11 @@ def discover_adapters(package: str = "qdata.data") -> None:
         try:
             module = importlib.import_module(f"{package}.{name}")
         except ImportError as e:
-            logger.debug("adapter_discovery: 跳过 %s（导入失败）: %s", name, e)
+            source = name[: -len("_adapter")]
+            _UNAVAILABLE[source] = str(e)
+            logger.info(
+                "adapter_discovery: %s 不可用（缺少可选依赖）: %s", source, e
+            )
             continue
 
         spec = getattr(module, "SOURCE_SPEC", None)
@@ -54,3 +63,24 @@ def discover_adapters(package: str = "qdata.data") -> None:
             continue  # 未声明发现契约的 adapter，保持旧路径接入
 
         registry.register_source(spec, factory)
+
+
+def unavailable_adapters() -> dict[str, str]:
+    """Adapters that declare the discovery contract but could not be imported.
+
+    Callers use this to tell "this source does not exist" apart from "this source
+    exists but its SDK is not installed here".
+    """
+    discover_adapters()
+    return dict(_UNAVAILABLE)
+
+
+def routed_sources() -> set[str]:
+    """Every source the router can route to in a fully provisioned environment."""
+    from ._registry import AutoRegistry
+
+    discover_adapters()
+    return set(AutoRegistry.get().build().source_specs) | set(_UNAVAILABLE)
+
+
+__all__ = ["discover_adapters", "routed_sources", "unavailable_adapters"]

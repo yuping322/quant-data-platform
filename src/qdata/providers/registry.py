@@ -1,29 +1,125 @@
+"""Provider registration and the declared binding set.
+
+A binding declares *identity*: which endpoint, behind which upstream, supplies
+which dataset in which role.  Registering a binding does not make a provider
+available -- that is :class:`ProviderRegistry`'s job -- so a dataset with a
+declared but unimplemented source reports ``UNSUPPORTED`` instead of failing
+somewhere deep inside a fetch.
+"""
 from __future__ import annotations
 
-from .spi import ProviderBinding
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from .spi import Provider, ProviderBinding
+
+# AKShare is an SDK brand, not an upstream.  Where the real upstream is known it
+# is named, so provenance does not claim a source that never served the bytes.
+_CORE_BINDINGS: tuple[dict[str, Any], ...] = (
+    {"dataset": "stock_daily", "source_id": "tushare.daily", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "daily", "role": "authoritative", "priority": 10},
+    {"dataset": "stock_daily", "source_id": "akshare.eastmoney.stock_zh_a_hist", "provider_family": "akshare",
+     "upstream": "eastmoney", "endpoint": "stock_zh_a_hist", "role": "supplement", "priority": 20},
+    {"dataset": "stock_valuation", "source_id": "tushare.daily_basic", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "daily_basic", "role": "authoritative", "priority": 10},
+    {"dataset": "adj_factor", "source_id": "tushare.adj_factor", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "adj_factor", "role": "authoritative", "priority": 10},
+    {"dataset": "financial_income", "source_id": "tushare.income", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "income", "role": "authoritative", "priority": 10},
+    {"dataset": "financial_balance", "source_id": "tushare.balancesheet", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "balancesheet", "role": "authoritative", "priority": 10},
+    {"dataset": "financial_cashflow", "source_id": "tushare.cashflow", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "cashflow", "role": "authoritative", "priority": 10},
+    {"dataset": "trading_calendar", "source_id": "tushare.trade_cal", "provider_family": "tushare",
+     "upstream": "tushare", "endpoint": "trade_cal", "role": "authoritative", "priority": 10},
+    {"dataset": "trading_calendar", "source_id": "akshare.sse.tool_trade_date_hist_sina",
+     "provider_family": "akshare", "upstream": "sina",
+     "endpoint": "tool_trade_date_hist_sina", "role": "verification", "priority": 30},
+)
 
 
 def legacy_bindings() -> tuple[ProviderBinding, ...]:
-    """Declare endpoint identity for every legacy table without importing SDKs."""
+    """Declare endpoint identity for every dataset without importing any SDK.
+
+    Datasets outside the curated core still get a binding so ingestion can name
+    them, but they are marked ``upstream="unknown"`` rather than pretending the
+    real upstream has been established.
+    """
     from qdata.contracts import DEFAULT_CONTRACTS
 
-    bindings = []
+    by_key: dict[tuple[str, str], ProviderBinding] = {}
     for contract in DEFAULT_CONTRACTS.list():
-        endpoint = f"get_{contract.name}"
-        bindings.append(ProviderBinding(source_id=f"akshare.legacy.{endpoint}", provider_family="akshare", upstream="unknown", endpoint=endpoint, dataset=contract.name, role="authoritative", supported_fields=contract.field_names))
-    # Explicit, higher-quality bindings for the initial vertical slice.
-    overrides = {
-        "stock_daily": ("tushare.daily", "tushare", "tushare", "daily"),
-        "stock_valuation": ("tushare.daily_basic", "tushare", "tushare", "daily_basic"),
-        "adj_factor": ("tushare.adj_factor", "tushare", "tushare", "adj_factor"),
-        "financial_income": ("tushare.income", "tushare", "tushare", "income"),
-    }
-    by_dataset = {b.dataset: b for b in bindings}
-    for dataset, (source_id, family, upstream, endpoint) in overrides.items():
-        if dataset in by_dataset:
-            old = by_dataset[dataset]
-            by_dataset[dataset] = ProviderBinding(source_id=source_id, provider_family=family, upstream=upstream, endpoint=endpoint, dataset=dataset, role="authoritative", priority=10, supported_fields=old.supported_fields)
-    return tuple(by_dataset[name] for name in sorted(by_dataset))
+        endpoint = contract.metadata.get("provider_method") or f"get_{contract.name}"
+        binding = ProviderBinding(
+            source_id=f"legacy.router.{endpoint}",
+            provider_family="legacy",
+            upstream="unknown",
+            endpoint=endpoint,
+            dataset=contract.name,
+            role="authoritative",
+            priority=100,
+            supported_fields=contract.field_names,
+        )
+        by_key[(contract.name, binding.source_id)] = binding
+
+    for spec in _CORE_BINDINGS:
+        from qdata.contracts import DEFAULT_CONTRACTS as registry
+
+        contract = registry.get_or_none(spec["dataset"])
+        if contract is None:
+            continue
+        binding = ProviderBinding(
+            dataset=spec["dataset"], source_id=spec["source_id"],
+            provider_family=spec["provider_family"], upstream=spec["upstream"],
+            endpoint=spec["endpoint"], role=spec["role"], priority=spec["priority"],
+            supported_fields=contract.field_names,
+        )
+        by_key[(spec["dataset"], spec["source_id"])] = binding
+        # A curated authoritative source demotes the generic legacy route to a
+        # fallback rather than leaving two sources claiming authority.
+        legacy_endpoint = contract.metadata.get("provider_method") or f"get_{contract.name}"
+        legacy_key = (spec["dataset"], f"legacy.router.{legacy_endpoint}")
+        if spec["role"] == "authoritative" and legacy_key in by_key:
+            old = by_key[legacy_key]
+            by_key[legacy_key] = ProviderBinding(
+                **{**old.__dict__, "role": "emergency", "priority": 200}
+            )
+    return tuple(by_key[key] for key in sorted(by_key))
 
 
-__all__ = ["legacy_bindings"]
+class ProviderRegistry:
+    """Maps a ``source_id`` onto something that can actually fetch it."""
+
+    def __init__(self, providers: dict[str, Provider] | None = None):
+        self._providers: dict[str, Provider] = dict(providers or {})
+        self._factories: dict[str, Callable[[], Provider]] = {}
+
+    def register(self, source_id: str, provider: Provider) -> None:
+        self._providers[source_id] = provider
+
+    def register_factory(self, source_id: str, factory: Callable[[], Provider]) -> None:
+        """Defer construction so an SDK is imported only if the source is used."""
+        self._factories[source_id] = factory
+
+    def get(self, source_id: str) -> Provider | None:
+        if source_id in self._providers:
+            return self._providers[source_id]
+        factory = self._factories.get(source_id)
+        if factory is None:
+            return None
+        provider = factory()
+        self._providers[source_id] = provider
+        return provider
+
+    def available(self) -> tuple[str, ...]:
+        return tuple(sorted(set(self._providers) | set(self._factories)))
+
+    def register_all(self, providers: Iterable[tuple[str, Provider]]) -> None:
+        for source_id, provider in providers:
+            self.register(source_id, provider)
+
+    def __contains__(self, source_id: object) -> bool:
+        return isinstance(source_id, str) and self.get(source_id) is not None
+
+
+__all__ = ["ProviderRegistry", "legacy_bindings"]

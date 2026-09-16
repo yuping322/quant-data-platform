@@ -1,0 +1,490 @@
+"""The write path.
+
+Every published byte travels this route and no other:
+
+    plan -> provider fetch -> raw artifact -> raw gate -> normalize
+         -> deterministic merge -> contract gate -> dataset gate
+         -> materialize -> publish gate -> atomic snapshot commit
+
+Each step writes to the persistent ledger, so "which day is missing, why, and
+whether it was retried" is answerable from the catalog rather than from logs.
+"""
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from qdata.api.coverage import CALENDAR_DATASET, CoverageResolver
+from qdata.catalog import Catalog
+from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
+from qdata.providers import (
+    Provider,
+    ProviderBinding,
+    ProviderRegistry,
+    ProviderRequest,
+    SourcePolicy,
+    merge_sources,
+)
+from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
+from qdata.storage import CanonicalStore
+
+from .materializer import Materializer
+from .plan import IngestionPlan, IngestionStatus, IngestionTask
+from .raw import RawArtifactStore
+
+
+@dataclass
+class TaskOutcome:
+    task_id: str
+    dataset: str
+    partition_value: str
+    status: IngestionStatus
+    rows: int = 0
+    version_id: str | None = None
+    path: str | None = None
+    source_ids: tuple[str, ...] = ()
+    conflicts: int = 0
+    gates: list[GateResult] = field(default_factory=list)
+    error: str | None = None
+
+
+@dataclass
+class IngestionReceipt:
+    run_id: str
+    status: IngestionStatus
+    snapshot_id: str | None = None
+    outcomes: list[TaskOutcome] = field(default_factory=list)
+    published_partitions: int = 0
+
+    @property
+    def failed(self) -> list[TaskOutcome]:
+        return [o for o in self.outcomes if o.status is IngestionStatus.FAILED]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "status": self.status.value,
+            "snapshot_id": self.snapshot_id,
+            "tasks": len(self.outcomes),
+            "published_partitions": self.published_partitions,
+            "failed": [
+                {"dataset": o.dataset, "partition": o.partition_value, "error": o.error}
+                for o in self.failed
+            ],
+            "rows": sum(o.rows for o in self.outcomes),
+            "conflicts": sum(o.conflicts for o in self.outcomes),
+        }
+
+
+class IngestionService:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        contracts: ContractRegistry | None = None,
+        providers: ProviderRegistry | None = None,
+        catalog: Catalog | None = None,
+    ):
+        self.root = Path(root)
+        self.contracts = contracts or DEFAULT_CONTRACTS
+        self.providers = providers or ProviderRegistry()
+        self.catalog = catalog or Catalog(self.root)
+        self.store = CanonicalStore(self.root)
+        self.raw = RawArtifactStore(self.root)
+        self.materializer = Materializer(self.root, self.catalog)
+        self.ledger = QualityLedger(self.catalog)
+        # raw artifacts to pin once the run's snapshot is committed
+        self._pin_candidates: dict[str, list[str]] = {}
+
+    # ------------------------------------------------------------------ planning
+
+    def register_bindings(self, bindings: Iterable[ProviderBinding]) -> None:
+        with self.catalog.batch():
+            for binding in bindings:
+                self.catalog.register_source(binding)
+
+    def register_contracts(self) -> None:
+        with self.catalog.batch():
+            for contract in self.contracts.list():
+                self.catalog.register_contract(contract)
+
+    def plan(
+        self,
+        datasets: Sequence[str],
+        *,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        mode: str = "incremental",
+        run_id: str | None = None,
+    ) -> IngestionPlan:
+        """Expand datasets and a date range into one task per partition."""
+        rid = run_id or f"run_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        current = self.catalog.current_snapshot()
+        tasks: list[IngestionTask] = []
+        for name in datasets:
+            contract = self.contracts.get_or_none(name)
+            if contract is None:
+                raise KeyError(f"Unknown dataset: {name}")
+            bindings = [b.source_id for b in self._policy(name).bindings]
+            partitions = self._partitions_for(contract, start, end)
+            existing = set(self.catalog.snapshot_partition_values(current, name)) if current else set()
+            for value in partitions:
+                if mode == "incremental" and value in existing:
+                    continue
+                tasks.append(
+                    IngestionTask(
+                        task_id=f"{rid}:{name}:{value}",
+                        dataset=name,
+                        partition_value=value,
+                        source_ids=tuple(bindings),
+                        checkpoint={"mode": mode},
+                    )
+                )
+        return IngestionPlan(
+            run_id=rid,
+            tasks=tuple(tasks),
+            metadata={"mode": mode, "start": str(start), "end": str(end)},
+        )
+
+    def _partitions_for(self, contract: Any, start: Any, end: Any) -> list[str]:
+        """Partitions a run should attempt for a date range.
+
+        Daily market datasets are planned against the published trading calendar
+        when one exists.  Planning every calendar day instead would schedule
+        weekends, fail on them, and report a healthy run as PARTIAL forever.
+        """
+        if not contract.partition_spec:
+            return ["all"]
+        if start is None or end is None:
+            raise ValueError(
+                f"{contract.name} is partitioned by {contract.partition_spec}; start and end are required"
+            )
+        lo, hi = pd.Timestamp(start), pd.Timestamp(end)
+        calendar = self._trading_days()
+        if calendar and contract.name != CALENDAR_DATASET:
+            days = [d for d in calendar if lo <= pd.Timestamp(d) <= hi]
+            if days:
+                return days
+        return [d.strftime("%Y-%m-%d") for d in pd.date_range(lo, hi, freq="D")]
+
+    def _trading_days(self) -> tuple[str, ...]:
+        current = self.catalog.current_snapshot()
+        if not current:
+            return ()
+        return CoverageResolver(self.catalog, self.store).trading_days(current) or ()
+
+    def _policy(self, dataset: str) -> SourcePolicy:
+        declared = self.catalog.bindings_for(dataset)
+        bindings = []
+        for row in declared:
+            payload = dict(row["binding"])
+            payload.pop("valid_from", None)
+            payload.pop("valid_to", None)
+            for key in ("field_map", "converters"):
+                payload[key] = dict(payload.get(key) or {})
+            for key in ("supported_markets", "supported_fields"):
+                payload[key] = tuple(payload.get(key) or ())
+            bindings.append(ProviderBinding(**payload))
+        return SourcePolicy(tuple(bindings))
+
+    # ------------------------------------------------------------------- running
+
+    def run(self, plan: IngestionPlan, *, publish: bool = True, dry_run: bool = False) -> IngestionReceipt:
+        if dry_run:
+            return IngestionReceipt(
+                run_id=plan.run_id,
+                status=IngestionStatus.PLANNED,
+                outcomes=[
+                    TaskOutcome(t.task_id, t.dataset, t.partition_value or "all", IngestionStatus.PLANNED)
+                    for t in plan.tasks
+                ],
+            )
+        self.catalog.record_run(plan.run_id, IngestionStatus.RUNNING.value, plan.metadata)
+        outcomes: list[TaskOutcome] = []
+        published: list[dict[str, Any]] = []
+        for task in plan.tasks:
+            # One batch per task: ledger writes share a handle, and readers are
+            # locked out for a task rather than for the whole run.
+            with self.catalog.batch():
+                outcome = self._run_task(plan.run_id, task)
+            outcomes.append(outcome)
+            if outcome.version_id and outcome.path:
+                published.append(
+                    {
+                        "dataset": outcome.dataset,
+                        "partition_value": outcome.partition_value,
+                        "version_id": outcome.version_id,
+                        "path": outcome.path,
+                    }
+                )
+
+        status = self._roll_up(outcomes)
+        snapshot_id = None
+        if published:
+            snapshot_id = self.catalog.create_snapshot(
+                published,
+                metadata={"run_id": plan.run_id, "status": status.value, **plan.metadata},
+                publish=publish,
+                inherit_from=self.catalog.current_snapshot(),
+            )
+            for outcome in outcomes:
+                if outcome.version_id:
+                    self._pin_raw(outcome, snapshot_id)
+        self.catalog.record_run(plan.run_id, status.value, {"snapshot_id": snapshot_id, **plan.metadata})
+        return IngestionReceipt(plan.run_id, status, snapshot_id, outcomes, len(published))
+
+    @staticmethod
+    def _roll_up(outcomes: list[TaskOutcome]) -> IngestionStatus:
+        if not outcomes:
+            return IngestionStatus.SUCCEEDED
+        if all(o.status is IngestionStatus.SUCCEEDED for o in outcomes):
+            return IngestionStatus.SUCCEEDED
+        if any(o.status is IngestionStatus.SUCCEEDED for o in outcomes):
+            return IngestionStatus.PARTIAL
+        return IngestionStatus.FAILED
+
+    def _run_task(self, run_id: str, task: IngestionTask) -> TaskOutcome:
+        partition = task.partition_value or "all"
+        contract = self.contracts.get(task.dataset)
+        outcome = TaskOutcome(task.task_id, task.dataset, partition, IngestionStatus.RUNNING)
+        self.catalog.record_task(
+            task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+            status=IngestionStatus.RUNNING.value, checkpoint=task.checkpoint,
+        )
+        try:
+            frames, raw_hashes, source_ids = self._collect(run_id, task, contract, outcome)
+            if not frames:
+                outcome.status = IngestionStatus.FAILED
+                outcome.error = outcome.error or "no source produced usable data"
+                self.catalog.record_task(
+                    task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                    status=outcome.status.value, error={"message": outcome.error},
+                )
+                return outcome
+
+            # Keyed on the storage key so a PIT dataset can hold every revision.
+            merged = merge_sources(frames, tuple(contract.storage_key))
+            for conflict in merged.conflicts:
+                self.catalog.record_conflict(
+                    dataset=task.dataset, partition_value=partition,
+                    primary_key=conflict.get("keys", {}), fields=conflict,
+                )
+            outcome.conflicts = len(merged.conflicts)
+
+            required = tuple(
+                sorted({f.name for f in contract.fields if f.required} | set(contract.storage_key))
+            )
+            gate = contract_gate(
+                merged.data, required=required, primary_key=tuple(contract.storage_key),
+                source_duplicates=merged.duplicates,
+            )
+            outcome.gates.append(gate)
+            self._record_gate(run_id, task.dataset, partition, gate)
+            if not gate.passed:
+                outcome.status = IngestionStatus.FAILED
+                outcome.error = "; ".join(gate.reasons)
+                self.catalog.record_task(
+                    task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                    status=outcome.status.value, error={"gate": "contract", "reasons": list(gate.reasons)},
+                )
+                return outcome
+
+            gate = dataset_gate(merged.data, partition_field=contract.partition_spec)
+            outcome.gates.append(gate)
+            self._record_gate(run_id, task.dataset, partition, gate)
+            if not gate.passed:
+                outcome.status = IngestionStatus.FAILED
+                outcome.error = "; ".join(gate.reasons)
+                self.catalog.record_task(
+                    task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                    status=outcome.status.value, error={"gate": "dataset", "reasons": list(gate.reasons)},
+                )
+                return outcome
+
+            previous = self._previous_frame(task.dataset, partition)
+            gate = publish_gate(merged.data, previous, max_row_change=contract.quality_policy.max_row_change)
+            outcome.gates.append(gate)
+            self._record_gate(run_id, task.dataset, partition, gate)
+            if not gate.passed and not contract.quality_policy.publish_on_partial:
+                outcome.status = IngestionStatus.FAILED
+                outcome.error = "; ".join(gate.reasons)
+                self.catalog.record_task(
+                    task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                    status=outcome.status.value, error={"gate": "publish", "reasons": list(gate.reasons)},
+                )
+                return outcome
+
+            result = self.materializer.materialize(
+                task.dataset, partition, merged.data,
+                contract_version=contract.version,
+                raw_hashes=tuple(sorted(raw_hashes)),
+                provenance={"run_id": run_id, "source_ids": sorted(source_ids), "task_id": task.task_id},
+                field_state=merged.field_state,
+            )
+            outcome.status = IngestionStatus.SUCCEEDED
+            outcome.rows = len(merged.data)
+            outcome.version_id = result["version_id"]
+            outcome.path = result["path"]
+            outcome.source_ids = tuple(sorted(source_ids))
+            self.catalog.record_task(
+                task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                status=outcome.status.value,
+                checkpoint={
+                    "version_id": outcome.version_id,
+                    "rows": outcome.rows,
+                    "raw": sorted(raw_hashes),
+                },
+            )
+            return outcome
+        except Exception as exc:  # a task failure must never abort the run
+            outcome.status = IngestionStatus.FAILED
+            outcome.error = f"{type(exc).__name__}: {exc}"
+            self.catalog.record_task(
+                task_id=task.task_id, run_id=run_id, dataset=task.dataset,
+                status=outcome.status.value, error={"message": outcome.error},
+            )
+            return outcome
+
+    def _collect(
+        self, run_id: str, task: IngestionTask, contract: Any, outcome: TaskOutcome
+    ) -> tuple[list[tuple[ProviderBinding, pd.DataFrame]], set[str], set[str]]:
+        """Fetch from every configured source; capture raw before interpreting it."""
+        policy = self._policy(task.dataset)
+        frames: list[tuple[ProviderBinding, pd.DataFrame]] = []
+        raw_hashes: set[str] = set()
+        source_ids: set[str] = set()
+        errors: list[str] = []
+        for binding in policy.ordered():
+            if binding.role == "verification":
+                continue  # verification sources are compared, never published
+            provider: Provider | None = self.providers.get(binding.source_id)
+            attempt_id = uuid.uuid4().hex
+            if provider is None:
+                self.catalog.record_attempt(
+                    attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
+                    status="UNSUPPORTED", metadata={"reason": "no provider registered"},
+                )
+                continue
+            request = ProviderRequest(
+                dataset=task.dataset,
+                start=task.partition_value,
+                end=task.partition_value,
+                parameters={"partition_value": task.partition_value},
+                request_id=f"{task.task_id}:{binding.source_id}",
+            )
+            try:
+                response = provider.fetch(request)
+            except Exception as exc:
+                self.catalog.record_attempt(
+                    attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
+                    status="FAILED", metadata={"error": f"{type(exc).__name__}: {exc}"},
+                )
+                errors.append(f"{binding.source_id}: {exc}")
+                continue
+
+            manifest = self.raw.capture(
+                source_id=binding.source_id, dataset=task.dataset,
+                request_id=request.request_id, attempt_id=attempt_id,
+                request_params=request.parameters,
+                response=response.data if response.data is not None else response.raw,
+                error=response.error, endpoint=binding.endpoint, sdk_version=binding.version,
+            )
+            self.catalog.register_raw_artifact(manifest)
+            gate = raw_gate(
+                row_count=manifest.get("row_count"), sha256=manifest.get("sha256"),
+                schema_fingerprint=manifest.get("schema_fingerprint"), error=response.error,
+            )
+            self._record_gate(
+                run_id, task.dataset, task.partition_value, gate,
+                artifact=manifest["artifact_id"],
+            )
+            if not gate.passed:
+                self.catalog.record_attempt(
+                    attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
+                    status="FAILED",
+                    metadata={
+                        "artifact_id": manifest["artifact_id"],
+                        "reasons": list(gate.reasons),
+                    },
+                )
+                errors.append(f"{binding.source_id}: raw gate {gate.reasons}")
+                continue
+
+            frame = normalize_response(response.data, binding, contract)
+            if frame is None or frame.empty:
+                self.catalog.record_attempt(
+                    attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
+                    status="EMPTY", metadata={"artifact_id": manifest["artifact_id"]},
+                )
+                continue
+            self.catalog.record_attempt(
+                attempt_id=attempt_id, task_id=task.task_id, source_id=binding.source_id,
+                status="SUCCEEDED", metadata={"artifact_id": manifest["artifact_id"], "rows": len(frame)},
+            )
+            frames.append((binding, frame))
+            raw_hashes.add(manifest["sha256"])
+            source_ids.add(binding.source_id)
+            self._pin_candidates.setdefault(task.task_id, []).append(manifest["artifact_id"])
+        if errors and not frames:
+            outcome.error = "; ".join(errors[:3])
+        return frames, raw_hashes, source_ids
+
+    def _pin_raw(self, outcome: TaskOutcome, snapshot_id: str) -> None:
+        for artifact_id in self._pin_candidates.pop(outcome.task_id, []):
+            self.catalog.pin_raw(artifact_id, "snapshot", snapshot_id)
+
+    def _previous_frame(self, dataset: str, partition: str) -> pd.DataFrame | None:
+        current = self.catalog.current_snapshot()
+        if not current:
+            return None
+        parts = [
+            p for p in self.catalog.snapshot_partitions(current, dataset)
+            if str(p["partition_value"]) == str(partition)
+        ]
+        if not parts:
+            return None
+        read = self.store.read_paths([p["path"] for p in parts])
+        return read.frame if not read.frame.empty else None
+
+    def _record_gate(
+        self, run_id: str, dataset: str, partition: str | None, gate: GateResult, artifact: str | None = None
+    ) -> None:
+        metrics = dict(gate.metrics)
+        if artifact:
+            metrics["artifact_id"] = artifact
+        if gate.reasons:
+            metrics["reasons"] = list(gate.reasons)
+        self.ledger.record(
+            run_id=run_id, dataset=dataset, partition_value=partition,
+            layer=gate.layer, status="PASSED" if gate.passed else "FAILED", metrics=metrics,
+        )
+
+
+def normalize_response(data: Any, binding: ProviderBinding, contract: Any) -> pd.DataFrame | None:
+    """Apply one binding's field map and drop anything the contract does not define.
+
+    Field mapping lives here and nowhere else: a source-native name becomes a
+    canonical name exactly once, so there is a single place to fix a mapping bug.
+    """
+    if data is None:
+        return None
+    frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    if frame.empty:
+        return frame
+    if binding.field_map:
+        frame = frame.rename(columns={k: v for k, v in binding.field_map.items() if k in frame.columns})
+    known = [c for c in frame.columns if c in set(contract.field_names)]
+    return frame[known].copy() if known else frame.iloc[0:0]
+
+
+def open_ingestion(root: str | Path, **kwargs: Any) -> IngestionService:
+    return IngestionService(root, **kwargs)
+
+
+__all__ = ["IngestionReceipt", "IngestionService", "TaskOutcome", "normalize_response", "open_ingestion"]

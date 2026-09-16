@@ -1,4 +1,10 @@
-from .canonical import CanonicalStore
 from .backend import StorageBackend
+from .canonical import COMMIT_MARKER, CanonicalStore, IncompleteVersionError, ReadResult
 
-__all__ = ["CanonicalStore", "StorageBackend"]
+__all__ = [
+    "COMMIT_MARKER",
+    "CanonicalStore",
+    "IncompleteVersionError",
+    "ReadResult",
+    "StorageBackend",
+]

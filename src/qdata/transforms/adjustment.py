@@ -1,35 +1,99 @@
-"""Deterministic query-time qfq/hfq adjustment."""
+"""Deterministic query-time qfq/hfq adjustment.
+
+The anchor is a property of the *snapshot*, not of the query window.  Anchoring
+to the last row a query happened to return would mean the same trading day gets
+different adjusted prices depending on the range asked for, which makes a
+backtest irreproducible for no good reason.
+"""
 from __future__ import annotations
 
 import pandas as pd
 
+DEFAULT_FIELDS = ("open", "high", "low", "close", "pre_close")
 
-def apply_adjustment(prices: pd.DataFrame, factors: pd.DataFrame, mode: str, *, date_col: str = "date", instrument_col: str = "instrument_id", fields: tuple[str, ...] = ("open", "high", "low", "close", "pre_close")) -> tuple[pd.DataFrame, str | None]:
+
+def factor_anchor(factors: pd.DataFrame, mode: str, *, date_col: str = "date") -> str | None:
+    """The snapshot-wide anchor date for an adjustment mode."""
+    if factors.empty or date_col not in factors.columns:
+        return None
+    dates = pd.to_datetime(factors[date_col], errors="coerce").dropna()
+    if dates.empty:
+        return None
+    anchor = dates.max() if mode == "qfq" else dates.min()
+    return anchor.strftime("%Y-%m-%d")
+
+
+def apply_adjustment(
+    prices: pd.DataFrame,
+    factors: pd.DataFrame,
+    mode: str,
+    *,
+    date_col: str = "date",
+    instrument_col: str = "instrument_id",
+    fields: tuple[str, ...] = DEFAULT_FIELDS,
+    anchor_date: str | None = None,
+) -> tuple[pd.DataFrame, str | None]:
+    """Return adjusted prices and the anchor date actually used.
+
+    An anchor of ``None`` means no adjustment was applied; the caller must
+    surface that rather than presenting raw prices as adjusted ones.
+    """
     if mode == "none" or prices.empty:
         return prices.copy(), None
     if mode not in {"qfq", "hfq"}:
         raise ValueError(f"unsupported adjustment mode: {mode}")
-    left_key = instrument_col if instrument_col in prices.columns and instrument_col in factors.columns else "symbol"
-    if left_key not in prices.columns or left_key not in factors.columns:
+    if factors is None or factors.empty:
         return prices.copy(), None
-    f = factors.copy()
+
+    key = next(
+        (
+            c
+            for c in (instrument_col, "symbol", "code", "ts_code")
+            if c in prices.columns and c in factors.columns
+        ),
+        None,
+    )
+    if key is None or date_col not in prices.columns or date_col not in factors.columns:
+        return prices.copy(), None
+    factor_col = next((c for c in ("adj_factor", "factor") if c in factors.columns), None)
+    if factor_col is None:
+        return prices.copy(), None
+
+    anchor = anchor_date or factor_anchor(factors, mode, date_col=date_col)
+    if anchor is None:
+        return prices.copy(), None
+
+    f = factors[[key, date_col, factor_col]].copy()
     f[date_col] = pd.to_datetime(f[date_col], errors="coerce")
-    p = prices.copy(); p[date_col] = pd.to_datetime(p[date_col], errors="coerce")
-    factor_col = "adj_factor" if "adj_factor" in f.columns else "factor"
-    if factor_col not in f.columns:
-        return prices.copy(), None
-    f = f[[left_key, date_col, factor_col]].drop_duplicates([left_key, date_col]).sort_values([left_key, date_col])
-    merged = p.merge(f, on=[left_key, date_col], how="left")
-    merged[factor_col] = merged.groupby(left_key)[factor_col].ffill().bfill()
-    anchor = merged[date_col].max() if mode == "qfq" else merged[date_col].min()
-    anchor_values = merged.loc[merged[date_col] == anchor].set_index(left_key)[factor_col].to_dict()
-    ratios = merged.apply(lambda r: r[factor_col] / anchor_values.get(r[left_key], r[factor_col]) if pd.notna(r[factor_col]) else 1.0, axis=1)
+    f = f.dropna(subset=[date_col]).drop_duplicates([key, date_col]).sort_values([key, date_col])
+
+    out = prices.copy()
+    original_dates = out[date_col]
+    out[date_col] = pd.to_datetime(out[date_col], errors="coerce")
+
+    merged = out.merge(f, on=[key, date_col], how="left")
+    # A price day with no factor row inherits the nearest known factor; the
+    # series is piecewise constant between corporate actions.
+    merged[factor_col] = merged.groupby(key, dropna=False)[factor_col].ffill().bfill()
+
+    anchor_ts = pd.Timestamp(anchor)
+    anchor_map = (
+        f.loc[f[date_col] == anchor_ts].set_index(key)[factor_col].to_dict()
+        if (f[date_col] == anchor_ts).any()
+        else f.sort_values(date_col).groupby(key)[factor_col].last().to_dict()
+    )
+    anchor_series = merged[key].map(anchor_map)
+    # Instruments absent from the anchor day fall back to their own factor,
+    # which makes the ratio 1.0 instead of silently producing NaN prices.
+    anchor_series = anchor_series.fillna(merged[factor_col])
+    ratio = (merged[factor_col] / anchor_series).fillna(1.0)
+
     for col in fields:
         if col in merged.columns:
-            merged[col] = merged[col] * ratios
+            merged[col] = pd.to_numeric(merged[col], errors="coerce") * ratio
     merged = merged.drop(columns=[factor_col])
-    merged[date_col] = p[date_col].values
-    return merged, str(anchor.date()) if pd.notna(anchor) else None
+    merged[date_col] = original_dates.to_numpy()
+    return merged, anchor
 
 
-__all__ = ["apply_adjustment"]
+__all__ = ["DEFAULT_FIELDS", "apply_adjustment", "factor_anchor"]
