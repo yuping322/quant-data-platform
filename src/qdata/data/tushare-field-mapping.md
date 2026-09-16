@@ -127,12 +127,12 @@
 
 | Tushare 字段 | 标准字段 |
 |-------------|----------|
-| `end_date` | `date` |
-| `net_operate_cash_flow` / `operate_cash_flow` | `net_operate_cash_flow` |
+| `end_date` | `report_date` |
+| `net_operate_cash_flow` / `operate_cash_flow` | `operating_cf` |
 | `goods_sale_cash` / `sales_goods_cash` | `goods_service_cash` |
-| `net_invest_cash_flow` | `net_invest_cash_flow` |
-| `net_finance_cash_flow` | `net_finance_cash_flow` |
-| `change_in_cash` | `change_in_cash` |
+| `net_invest_cash_flow` | `investing_cf` |
+| `net_finance_cash_flow` | `financing_cf` |
+| `change_in_cash` | `net_increase_cash` |
 
 ## `pro.fina_indicator()` — 财务指标
 

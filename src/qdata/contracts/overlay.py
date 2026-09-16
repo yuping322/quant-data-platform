@@ -34,7 +34,10 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "amplitude": {"unit": "percent", "description": "(high - low) / pre_close in percent"},
         "volume": {"unit": "shares", "description": "Traded shares, not lots"},
         "amount": {"unit": "currency", "currency": CNY, "description": "Traded turnover in yuan"},
-        "turnover_rate": {"unit": "percent", "description": "Turnover against free float, in percent"},
+        "turnover_rate": {
+            "unit": "ratio",
+            "description": "Turnover against free float, as a fraction (0.05 means 5%)",
+        },
         "adjust": {
             "enum": ("none", "qfq", "hfq"),
             "description": "Physical adjustment of the stored row; canonical rows are 'none'",
@@ -62,7 +65,10 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "circulating_shares": {"unit": "shares", "description": "Free-float shares"},
         "dv_ratio": {"unit": "percent", "description": "Dividend yield, static, in percent"},
         "dv_ttm": {"unit": "percent", "description": "Dividend yield, trailing twelve months, in percent"},
-        "turnover_ratio": {"unit": "percent", "description": "Turnover ratio in percent"},
+        "turnover_ratio": {
+            "unit": "ratio",
+            "description": "Turnover ratio as a fraction (0.05 means 5%)",
+        },
     },
     "adj_factor": {
         "symbol": {"description": "Exchange-local instrument code as published by the source"},

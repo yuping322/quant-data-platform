@@ -68,6 +68,12 @@ FIELD_ALIASES: dict[str, str] = {
     "net_inflow_large": "large_net_inflow",
     "net_inflow_medium": "medium_net_inflow",
     "net_inflow_small": "small_net_inflow",
+    # 财务现金流旧列名 -> financial_cashflow Canonical 列名。
+    # 这些别名必须在写入边界收敛，否则同一 Dataset 会同时出现两套字段。
+    "net_operate_cash_flow": "operating_cf",
+    "net_invest_cash_flow": "investing_cf",
+    "net_finance_cash_flow": "financing_cf",
+    "change_in_cash": "net_increase_cash",
     # 财务报表
     "end_date": "report_date",
     # 通用别名

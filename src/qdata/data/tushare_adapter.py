@@ -489,6 +489,10 @@ class TushareDataSource(AbstractDataSource):
                             for col in ("market_cap", "circulating_market_cap"):
                                 if col in batch.columns:
                                     batch[col] = batch[col] * 10000  # 万→元
+                            if "turnover_ratio" in batch.columns:
+                                # daily_basic returns percentage points; the
+                                # canonical valuation contract stores a ratio.
+                                batch["turnover_ratio"] = batch["turnover_ratio"] / 100.0
                             if "pe_ratio" in batch.columns:
                                 # tushare 的 pe_ttm 就是 TTM 市盈率，pe_ratio 已经是
                                 # 该值；pe_ttm 是 schema 独立列，两者取值理应相同。
@@ -540,6 +544,7 @@ class TushareDataSource(AbstractDataSource):
                     "ps_ttm": "ps_ratio",
                     "total_mv": "market_cap",
                     "circ_mv": "circulating_market_cap",
+                    "turnover_rate": "turnover_ratio",
                     "dv_ratio": "dv_ratio",
                     "dv_ttm": "dv_ttm",
                 }
@@ -548,6 +553,10 @@ class TushareDataSource(AbstractDataSource):
                 df["market_cap"] = df["market_cap"] * 10000
             if "circulating_market_cap" in df.columns:
                 df["circulating_market_cap"] = df["circulating_market_cap"] * 10000
+            if "turnover_ratio" in df.columns:
+                # daily_basic returns percentage points; the canonical
+                # valuation contract stores a ratio.
+                df["turnover_ratio"] = df["turnover_ratio"] / 100.0
             if "pe_ratio" in df.columns:
                 # tushare pe_ttm 就是 TTM 市盈率，pe_ratio 已经是该值；
                 # pe_ttm 是 schema 独立列，两者取值理应相同。
@@ -642,11 +651,11 @@ class TushareDataSource(AbstractDataSource):
 
     # 标准列名映射 - cashflow 表
     _CASHFLOW_COL_MAP = {
-        "n_cashflow_act": "net_operate_cash_flow",
+        "n_cashflow_act": "operating_cf",
         "c_fr_sale_sg": "goods_service_cash",
-        "n_cashflow_inv_act": "net_invest_cash_flow",
-        "n_cash_flows_fnc_act": "net_finance_cash_flow",
-        "n_incr_cash_cash_equ": "change_in_cash",
+        "n_cashflow_inv_act": "investing_cf",
+        "n_cash_flows_fnc_act": "financing_cf",
+        "n_incr_cash_cash_equ": "net_increase_cash",
     }
 
     # 财务指标列名映射 - fina_indicator 表
