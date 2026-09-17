@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-
 from kernel_fixtures import daily_frame
 
 from qdata.api import DataQuery, open_client
@@ -95,3 +94,51 @@ def test_compare_counts_rows_present_on_only_one_side():
 def test_read_legacy_finds_the_dataset_tree(legacy_tree):
     frame = read_legacy(legacy_tree, "stock_daily")
     assert len(frame) == 4 and set(frame["date"].astype(str)) == {"2025-01-02", "2025-01-03"}
+
+
+def test_migration_restores_partition_column_from_legacy_path(tmp_path):
+    root = tmp_path / "legacy" / "market_data"
+    target = root / "daily" / "stock_valuation" / "date=2025-01-02"
+    target.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["000001.SZ"],
+            "pub_date": [None],
+            "pe_ratio": [10.0],
+        }
+    ).to_parquet(target / "part-0.parquet", index=False)
+
+    report = migrate_legacy(root, tmp_path / "qdata")
+
+    assert report.datasets["stock_valuation"]["partitions"] == 1
+    result = open_client(tmp_path / "qdata").query(
+        DataQuery(
+            "stock_valuation",
+            columns=("symbol", "date", "pub_date", "pe_ratio"),
+            all_revisions=True,
+        )
+    )
+    assert result.data["date"].astype(str).tolist() == ["2025-01-02"]
+    assert result.data["pub_date"].astype(str).tolist() == ["2025-01-02"]
+
+
+def test_migration_keeps_canonical_none_adjusted_rows(tmp_path):
+    root = tmp_path / "legacy" / "market_data"
+    target = root / "daily" / "stock_daily" / "date=2025-01-02"
+    target.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["000001.SZ", "000001.SZ"],
+            "adjust": ["none", "qfq"],
+            "close": [10.0, 11.0],
+        }
+    ).to_parquet(target / "part-0.parquet", index=False)
+
+    migrate_legacy(root, tmp_path / "qdata")
+    result = open_client(tmp_path / "qdata").query(
+        DataQuery("stock_daily", columns=("symbol", "date", "adjust", "close"))
+    )
+
+    assert len(result.data) == 1
+    assert result.data["adjust"].tolist() == ["none"]
+    assert result.data["close"].tolist() == [10.0]

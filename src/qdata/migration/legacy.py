@@ -58,6 +58,24 @@ def _dataset_of(path: Path, registry: ContractRegistry) -> str | None:
     return None
 
 
+def _partition_from_path(path: Path, partition_field: str | None) -> str | None:
+    """Read a Hive-style partition value when legacy files omit the column.
+
+    The original cache wrote the partition into the directory name for some
+    tables (for example ``stock_valuation/date=2026-08-13``), while newer
+    exports also include it in the parquet rows.  The directory is the only
+    reliable value for the former shape, so use it to restore the canonical
+    partition column before contract validation.
+    """
+    if not partition_field:
+        return None
+    marker = f"{partition_field}="
+    for part in reversed(path.parts[:-1]):
+        if part.startswith(marker):
+            return part[len(marker):]
+    return None
+
+
 def migrate_legacy(
     source_root: str | Path,
     destination_root: str | Path,
@@ -105,13 +123,37 @@ def migrate_legacy(
             report.quarantine.append(f"{path}: unreadable ({exc})")
             continue
 
+        part_col = contract.partition_spec
+        path_partition = _partition_from_path(path, part_col)
+        if dataset == "stock_daily" and "adjust" in frame.columns:
+            # qdata stores canonical (unadjusted) prices and applies qfq/hfq
+            # at read time from adj_factor.  Legacy caches may contain all
+            # three physical variants in one partition; retain the canonical
+            # none-adjusted rows so they do not become duplicate observations.
+            adjust = frame["adjust"].astype("string").str.lower()
+            if (adjust == "none").any():
+                frame = frame.loc[adjust == "none"].copy()
+        if "pub_date" in {f.name for f in contract.fields} and (
+            "pub_date" not in frame.columns or frame["pub_date"].isna().all()
+        ):
+            # Some legacy daily valuation exports have no publication column.
+            # Their partition is the observation/fetch date, which is the
+            # conservative publication boundary available during migration.
+            if "announce_date" in frame.columns and frame["announce_date"].notna().any():
+                frame["pub_date"] = frame["announce_date"]
+            elif dataset == "stock_valuation" and path_partition:
+                frame["pub_date"] = path_partition
+
         known = [c for c in frame.columns if c in set(contract.field_names)]
         if not known:
             report.quarantine.append(f"{path}: no column matches contract {dataset}")
             continue
         frame = frame[known]
+        if path_partition and (
+            part_col not in frame.columns or frame[part_col].isna().all()
+        ):
+            frame[part_col] = path_partition
 
-        part_col = contract.partition_spec
         if part_col and part_col in frame.columns:
             groups = list(frame.groupby(part_col, dropna=False))
         else:
