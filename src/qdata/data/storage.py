@@ -9,13 +9,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import glob
 import logging
 import os
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 from qdata.core.store import StoreManager
 
 from .abstract_data_source import (
@@ -150,7 +152,7 @@ def _set_date_index(df: pd.DataFrame, col: str = "date") -> pd.DataFrame:
 
 class StorageDataSource(AbstractDataSource):
     def __init__(self, base_dir: str | None = None, table_registry=None):
-        base_dir = base_dir or str(CACHE_DIR / "market_data")
+        base_dir = base_dir or str(MARKET_DATA_DIR)
         if table_registry is None:
             from qdata.schemas import TABLES as _T
 
@@ -1786,21 +1788,28 @@ def _pd_read(table_name: str, date_col: str, where: dict) -> pd.DataFrame:
     import glob
     import os
 
-    from qdata.core.config import CACHE_DIR
+    from qdata.core.config import MARKET_DATA_DIR
     from qdata.schemas import TABLES
 
     t = TABLES.get(table_name)
     if t is None:
         return pd.DataFrame()
-    base = CACHE_DIR / "market_data" / t.storage_layer / table_name
+    base = MARKET_DATA_DIR / t.storage_layer / table_name
     if not base.exists():
         return pd.DataFrame()
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     parts = []
-    for d in sorted(os.listdir(str(base))):
-        part_dir = os.path.join(str(base), d)
-        if not os.path.isdir(part_dir):
-            continue
-        parq = sorted(glob.glob(os.path.join(part_dir, "*.parquet")))
+    coarse_files = sorted(
+        str(fp) for fp in base.glob("*.parquet") if is_valid_parquet_file(fp)
+    )
+    dir_entries = [
+        (d, sorted(glob.glob(os.path.join(str(base), d, "*.parquet"))))
+        for d in sorted(os.listdir(str(base)))
+        if os.path.isdir(os.path.join(str(base), d))
+    ]
+    all_groups = [("", coarse_files)] + dir_entries if coarse_files else dir_entries
+    for d, parq in all_groups:
         for pf in parq:
             try:
                 df = pd.read_parquet(pf)

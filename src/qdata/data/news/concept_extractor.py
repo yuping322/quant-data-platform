@@ -14,11 +14,11 @@ from datetime import datetime
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
-CONCEPTS_FILE = CACHE_DIR / "market_data" / "concepts.json"
+CONCEPTS_FILE = MARKET_DATA_DIR / "concepts.json"
 
 
 # ── 概念管理 ─────────────────────────────────────────────────────

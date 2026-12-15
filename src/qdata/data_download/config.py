@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from ..core.config import (
-    CACHE_DIR,
     DEFAULT_ADJUST_TYPE,
     INDICES,
+    MARKET_DATA_DIR,
 )
 
 # 默认存储路径
-DEFAULT_BASE_DIR = str(CACHE_DIR / "market_data")
+DEFAULT_BASE_DIR = str(MARKET_DATA_DIR)
 
 # 默认标的（备选，正常通过外部参数传入）
 DEFAULT_SYMBOLS = ["002001.SZ", "002415.SZ", "002594.SZ"]

@@ -17,7 +17,7 @@ import duckdb
 import pandas as pd
 
 from .normalize import compat_after_read
-from .parquet import PartitionManager
+from .parquet import PartitionManager, is_valid_parquet_file
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,13 @@ def _infer_schema_from_path(path: "Path") -> dict[str, str] | None:
     第一段的子目录名。回退返回 None，不强求。
     """
     try:
-        # parquet is at .../<table>/... → parent.parent.name = <table>
+        # Coarse layout: .../<layer>/<table>/2025.parquet → parent.name = <table>
+        direct = path.parent.name
+        if direct and "=" not in direct:
+            schema = _resolve_table_schema(direct)
+            if schema is not None:
+                return schema
+        # Legacy Hive layout: .../<layer>/<table>/date=YYYY-MM-DD/data.parquet → parent.parent.name = <table>
         table = path.parent.parent.name
     except AttributeError:
         return None
@@ -149,23 +155,34 @@ class DuckDBEngine:
             if raw_paths:
                 return self.query_by_paths(raw_paths, where, columns, order_by, limit)
             return pd.DataFrame()
+        effective_where = dict(where) if where else None
         if partition_by is not None and partition_value is not None:
+            norm_val = self._partition._normalize_partition_value(
+                partition_by, str(partition_value)
+            )
             raw_dir = self._partition.raw_partition_path(
                 table, storage_layer, partition_by, partition_value
             )
-            raw_paths = sorted(raw_dir.glob("*.parquet")) if raw_dir.exists() else []
+            legacy_paths = sorted(raw_dir.glob("*.parquet")) if raw_dir.exists() else []
+            coarse_paths = self._partition.list_coarse_partition_files(
+                table, storage_layer, partition_by, partition_value
+            )
+            raw_paths = legacy_paths + coarse_paths
+            if coarse_paths:
+                if effective_where is None:
+                    effective_where = {}
+                if partition_by not in effective_where:
+                    effective_where[partition_by] = norm_val
         elif partition_by is not None:
+            # Dual-layout: read both coarse (<raw_base>/*.parquet) and legacy Hive (<raw_base>/<k>=*/*.parquet)
             raw_paths = sorted(raw_base.rglob("*.parquet"))
-            raw_paths = [p for p in raw_paths if p.parent != raw_base]
         else:
             raw_paths = sorted(raw_base.glob("*.parquet"))
-        raw_paths = [
-            p
-            for p in raw_paths
-            if p.suffix == ".parquet" and not p.name.endswith(".tmp")
-        ]
+        raw_paths = [p for p in raw_paths if is_valid_parquet_file(p)]
         if raw_paths:
-            return self.query_by_paths(raw_paths, where, columns, order_by, limit)
+            return self.query_by_paths(
+                raw_paths, effective_where, columns, order_by, limit
+            )
 
         return pd.DataFrame()
 

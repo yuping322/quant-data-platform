@@ -22,11 +22,11 @@ MIN_OVERLAP = 3
 def _get_manager():
     global _manager
     if _manager is None:
-        from qdata.core.config import CACHE_DIR
+        from qdata.core.config import MARKET_DATA_DIR
         from qdata.schemas import TABLES
         from qdata.core.store import StoreManager
 
-        _manager = StoreManager(str(CACHE_DIR / "market_data"), table_registry=TABLES)
+        _manager = StoreManager(str(MARKET_DATA_DIR), table_registry=TABLES)
     return _manager
 
 

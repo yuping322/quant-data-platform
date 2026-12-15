@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 from qdata.schemas import TABLES
 from qdata.core.store import StoreManager
 
@@ -62,7 +62,7 @@ class RawNewsCollector:
         self.ak_sources = ak_sources or ["cls", "em", "sina", "futu", "ths"]
         self.use_tushare = use_tushare
         self._manager = StoreManager(
-            str(CACHE_DIR / "market_data"), table_registry=TABLES
+            str(MARKET_DATA_DIR), table_registry=TABLES
         )
 
     # ── 各源拉取，统一为公共列形态 ────────────────────────────────

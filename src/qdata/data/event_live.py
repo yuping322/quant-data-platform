@@ -22,15 +22,19 @@
 
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 from qdata.data.router import AutoDataSource
 
 # A 股交易时区 (UTC+8)
+logger = logging.getLogger(__name__)
+
 _SH_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 
@@ -69,9 +73,23 @@ def _write_to_cache(table: str, date: str, df: pd.DataFrame) -> None:
     opt-in 路径，不是给因子批量计算并发场景设计的（那条路径已改为
     write_cache=False，见 factors/defense_panel_base.py）。
     """
-    from qdata.core.store.parquet import write_atomic_parquet  # noqa: PLC0415
+    from qdata.core.store.parquet import PartitionManager, write_atomic_parquet  # noqa: PLC0415
 
-    target = CACHE_DIR / "market_data" / "daily" / table / f"date={date}"
+    pm = PartitionManager(MARKET_DATA_DIR)
+    if pm.has_coarse_layout(table, "daily"):
+        bucket = pm.resolve_coarse_bucket_path(table, "daily", "date", date)
+        bucket.parent.mkdir(parents=True, exist_ok=True)
+        out_df = df.copy()
+        if "date" not in out_df.columns:
+            out_df["date"] = date
+        if bucket.exists():
+            existing = pd.read_parquet(bucket)
+            if "date" in existing.columns:
+                existing = existing[existing["date"].astype(str).str[:10] != date[:10]]
+            out_df = pd.concat([existing, out_df], ignore_index=True)
+        write_atomic_parquet(out_df, bucket)
+        return
+    target = MARKET_DATA_DIR / "daily" / table / f"date={date}"
     target.mkdir(parents=True, exist_ok=True)
     write_atomic_parquet(df, target / "data.parquet")
 
@@ -139,7 +157,7 @@ def load_event_panel(  # noqa: C901
     Returns:
         DataFrame 包含 date, symbol, <columns>；无可读数据时返回 None
     """
-    base = CACHE_DIR / "market_data" / "daily" / subdir
+    base = MARKET_DATA_DIR / "daily" / subdir
     if not base.exists():
         return None
 

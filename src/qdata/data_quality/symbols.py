@@ -31,9 +31,15 @@ def get_all_stock_symbols() -> list[str]:
     try:
         from qdata.core.config import MARKET_DATA_DIR
 
+        from qdata.core.store.parquet import is_valid_parquet_file
+
         daily_dir = Path(MARKET_DATA_DIR) / "daily" / "stock_daily"
         if daily_dir.exists():
-            for p in daily_dir.glob("date=*/*.parquet"):
+            coarse = sorted(f for f in daily_dir.glob("*.parquet") if is_valid_parquet_file(f))
+            files = coarse if coarse else sorted(
+                f for f in daily_dir.glob("date=*/*.parquet") if is_valid_parquet_file(f)
+            )
+            for p in files:
                 df = pd.read_parquet(p, columns=["symbol"])
                 symbols.update(df["symbol"].dropna().unique().tolist())
     except Exception:

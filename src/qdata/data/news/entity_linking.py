@@ -629,9 +629,9 @@ def load_stock_dict_from_cache(
     """
     try:
         if cache_dir is None:
-            from ...core.config import CACHE_DIR
+            from ...core.config import MARKET_DATA_DIR
 
-            cache_dir = str(CACHE_DIR / "market_data")
+            cache_dir = str(MARKET_DATA_DIR)
         from pathlib import Path
 
         import pyarrow.parquet as pq

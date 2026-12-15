@@ -54,7 +54,7 @@ class _SafeMiniRacer:
         if self._impl is not None and _orig_MiniRacer is not None:
             try:
                 _orig_MiniRacer.__del__(self._impl)
-            except API_EXCEPTIONS:
+            except API_EXCEPTIONS as e:
                 if isinstance(e, _MUST_RERAISE):
                     raise
                 pass

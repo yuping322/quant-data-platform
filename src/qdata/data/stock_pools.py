@@ -212,7 +212,7 @@ def resolve_symbol_scope(scope: str) -> list[str]:
     if scope == "all":
         return [
             s["symbol"]
-            for s in _get_symbols_with_data(str(CACHE_DIR / "market_data"), min_days=60)
+            for s in _get_symbols_with_data(str(MARKET_DATA_DIR), min_days=60)
         ]
 
     logger.warning("Unknown scope '%s', falling back to commercial", scope)

@@ -4222,6 +4222,7 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
                         df["new_rmb_loans"] = df_old["new_rmb_loans"].reindex(df.index)
                 except Exception as e:
                     logger.debug("get_social_financing: reindex failed: %s", e)
+                schema_cols = ["total_amount", "total_yoy", "new_rmb_loans"]
                 for c in schema_cols:
                     if c not in df.columns:
                         df[c] = pd.NA

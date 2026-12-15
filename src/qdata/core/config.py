@@ -113,8 +113,15 @@ if not TRUST_ENV:
 
 CACHE_DIR = PROJECT_ROOT / "data_cache"
 FACTOR_CACHE_DIR = CACHE_DIR / "factors"
-MARKET_DATA_DIR = CACHE_DIR / "market_data"
-INDEX_DATA_DIR = CACHE_DIR / "market_data" / "daily" / "index_daily"
+_MARKET_DATA_OVERRIDE = os.getenv(
+    "QDATA_MARKET_DATA_DIR", os.getenv("ANALYSIS_V2_MARKET_DATA_DIR", "")
+).strip()
+MARKET_DATA_DIR = (
+    Path(_MARKET_DATA_OVERRIDE).expanduser().resolve()
+    if _MARKET_DATA_OVERRIDE
+    else CACHE_DIR / "market_data"
+)
+INDEX_DATA_DIR = MARKET_DATA_DIR / "daily" / "index_daily"
 FAMILY_MAP_PATH = CACHE_DIR / "config" / "family_map.json"
 
 # Champion registry — single source of truth.

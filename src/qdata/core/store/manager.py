@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +26,6 @@ logger = logging.getLogger(__name__)
 CACHE_KEY_VERSION = "sv2"
 
 
-
 _DTYPE_MAP: dict[str, type | str] = {
     "string": str,
     "float64": np.float64,
@@ -32,6 +33,37 @@ _DTYPE_MAP: dict[str, type | str] = {
     "date": "datetime64[ns]",
     "bool": bool,
 }
+
+
+def _align_pk_dtypes(
+    existing: pd.DataFrame,
+    data: pd.DataFrame,
+    pk: str | list[str] | None,
+    schema: dict[str, str],
+) -> None:
+    """就地对齐主键列在 existing / data 两侧的 dtype。
+
+    merge 要求连接键两侧类型一致。fetcher 普遍把日期列写成
+    `.strftime("%Y-%m-%d")` 字符串，而从 parquet 读回来是 datetime64——
+    第二次往同一分区写就会
+    ``ValueError: You are trying to merge on datetime64[us] and str columns``。
+
+    schema 里声明为 date 的列统一转 datetime，其余统一转 str。
+    """
+    if pk is None:
+        return
+    pk_cols = [pk] if isinstance(pk, str) else list(pk)
+    for col in pk_cols:
+        if col not in existing.columns or col not in data.columns:
+            continue
+        if existing[col].dtype == data[col].dtype:
+            continue
+        if _DTYPE_MAP.get(schema.get(col, "")) == "datetime64[ns]":
+            existing[col] = pd.to_datetime(existing[col], errors="coerce")
+            data[col] = pd.to_datetime(data[col], errors="coerce")
+        else:
+            existing[col] = existing[col].astype(str)
+            data[col] = data[col].astype(str)
 
 
 def _coalesce_merge(
@@ -86,10 +118,16 @@ def _cast_column(series: pd.Series, dtype_str: str) -> pd.Series:
 
 
 class StoreManager:
-    def __init__(self, base_dir: str | Path, table_registry=None):
+    def __init__(
+        self,
+        base_dir: str | Path,
+        table_registry=None,
+        layout: str | None = None,
+    ):
         self.base_dir = Path(base_dir)
         self._table_registry = table_registry
-        self._partition = PartitionManager(self.base_dir)
+        self._partition = PartitionManager(self.base_dir, layout=layout)
+        self._layout = self._partition.layout
         self._writer = AtomicWriter(self.base_dir, strict_level="error")
         self._engine = DuckDBEngine(self.base_dir)
         self._cache = DataCache(max_items=200, ttl_seconds=300)
@@ -115,11 +153,26 @@ class StoreManager:
             partition=partition_value,
         )
 
-        lock_key = f"{table}_{partition_value or 'all'}"
+        if (
+            self._layout == "coarse"
+            and schema_def.partition_by is not None
+            and partition_value is not None
+        ):
+            bucket_fname = self._partition.coarse_bucket_filename(
+                schema_def.storage_layer,
+                schema_def.partition_by,
+                partition_value,
+                table=table,
+            )
+            lock_key = f"{table}_{Path(bucket_fname).stem}"
+        else:
+            lock_key = f"{table}_{partition_value or 'all'}"
         lock_path = self._partition.lock_path(lock_key)
         with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
             file_path = self._staging_commit(
-                table, data, schema_def,
+                table,
+                data,
+                schema_def,
                 partition_value=partition_value,
             )
 
@@ -139,7 +192,10 @@ class StoreManager:
                     if null_count > 0:
                         logger.error(
                             "Post-write: PK column '%s' has %d nulls in table=%s partition=%s",
-                            col, null_count, table, partition_value,
+                            col,
+                            null_count,
+                            table,
+                            partition_value,
                         )
 
         self._invalidate_cache(table)
@@ -163,10 +219,53 @@ class StoreManager:
                 )
             else:
                 file_path = self._staging_commit(
-                    table, data, schema_def, is_meta=True,
+                    table,
+                    data,
+                    schema_def,
+                    is_meta=True,
                 )
         self._invalidate_cache(table)
         return file_path
+
+
+    def _is_external_mount(self) -> bool:
+        """Return True if base_dir is an externally mounted MARKET_DATA_DIR outside CACHE_DIR."""
+        try:
+            from qdata.core.config import CACHE_DIR, get_env
+
+            override = (
+                os.getenv("QDATA_MARKET_DATA_DIR", "").strip()
+                or os.getenv("ANALYSIS_V2_MARKET_DATA_DIR", "").strip()
+                or str(get_env("MARKET_DATA_DIR", "")).strip()
+            )
+            if not override:
+                return False
+            base_res = self.base_dir.resolve()
+            if base_res != Path(override).expanduser().resolve():
+                return False
+            try:
+                base_res.relative_to(CACHE_DIR.resolve())
+                return False
+            except ValueError:
+                return True
+        except Exception:
+            return False
+
+    def _runtime_lock_base(self) -> Path:
+        """Keep file locks on local filesystem when base_dir points to an external/cloud mount."""
+        if self._is_external_mount():
+            from qdata.core.config import CACHE_DIR
+
+            return CACHE_DIR / "temp"
+        return self.base_dir
+
+    def _runtime_audit_dir(self) -> Path:
+        """Keep audit baselines on local filesystem when base_dir points to an external/cloud mount."""
+        if self._is_external_mount():
+            from qdata.core.config import CACHE_DIR
+
+            return CACHE_DIR / "temp" / "audit"
+        return self.base_dir.parent / "temp" / "audit"
 
     def upsert_write(
         self,
@@ -211,12 +310,24 @@ class StoreManager:
             if col not in data.columns:
                 data[col] = None
 
-        lock_key = f"{table}_{partition_value}"
-        lock_path = self._partition.lock_path(lock_key)
+        if self._layout == "coarse" and partition_col is not None:
+            bucket_path = self._partition.resolve_coarse_bucket_path(
+                table,
+                schema_def.storage_layer,
+                partition_col,
+                partition_value,
+            )
+            lock_key = f"{table}_{bucket_path.stem}"
+        else:
+            lock_key = f"{table}_{partition_value}"
+        lock_base = self._runtime_lock_base()
+        lock_path = lock_base / "_locks" / f"{lock_key}.lock"
         total = 0
-        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
+        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=lock_base):
             existing = self.read(
-                table, where={partition_col: partition_value}, partition_value=partition_value
+                table,
+                where={partition_col: partition_value},
+                partition_value=partition_value,
             )
             for col in schema_def.schema:
                 if col not in existing.columns:
@@ -244,26 +355,41 @@ class StoreManager:
             if extra_cols_new:
                 logger.warning(
                     "Table %s partition %s: data has %d extra column(s) not in schema: %s",
-                    table, partition_value, len(extra_cols_new), extra_cols_new[:10],
+                    table,
+                    partition_value,
+                    len(extra_cols_new),
+                    extra_cols_new[:10],
                 )
             extra_cols_existing = [c for c in existing.columns if c not in schema_cols]
             if extra_cols_existing:
                 logger.info(
                     "Table %s partition %s: existing data has %d extra column(s) not in schema: %s",
-                    table, partition_value, len(extra_cols_existing), extra_cols_existing[:10],
+                    table,
+                    partition_value,
+                    len(extra_cols_existing),
+                    extra_cols_existing[:10],
                 )
             # 不裁剪到 schema 列，保留所有列进行 merge，由 normalize_for_storage(preserve_extra=True) 处理
 
-            # Fix: align date column type before concat to prevent parquet schema corruption
-            if "date" in existing.columns and "date" in data.columns:
-                if existing["date"].dtype != data["date"].dtype:
-                    if pd.api.types.is_string_dtype(data["date"].dtype):
-                        data["date"] = pd.to_datetime(data["date"])
-                    elif pd.api.types.is_string_dtype(existing["date"].dtype):
-                        existing["date"] = pd.to_datetime(existing["date"])
+            # 对齐**每一个主键列**的 dtype，不只是名叫 "date" 的那一列。
+            #
+            # 这里原来只特判了 `date`（注释写的是 "prevent parquet schema
+            # corruption"），但同一类问题对任何 date 型主键列都成立：fetcher
+            # 普遍用 `.strftime("%Y-%m-%d")` 写字符串，落盘之后读回来是
+            # datetime64，第二次往同一分区写就炸在 merge 上。
+            #
+            # 实测（2026-08-14）：`trading_calendar` 主键是
+            # ["date", "fetch_date"]，同一天重跑一次 sync ——
+            #   ValueError: You are trying to merge on datetime64[us] and str
+            #   columns for key 'fetch_date'
+            # `date` 被上面那行救了，`fetch_date` 没人管。**同一天重复同步任何
+            # 以 date 型列做分区键的表都会踩到**，不是日历独有。
+            _align_pk_dtypes(existing, data, pk, schema_def.schema)
 
             use_coalesce = (
-                merge_policy == "column_coalesce" and pk is not None and not existing.empty
+                merge_policy == "column_coalesce"
+                and pk is not None
+                and not existing.empty
             )
             if use_coalesce:
                 pk_cols = [pk] if isinstance(pk, str) else list(pk)
@@ -281,6 +407,15 @@ class StoreManager:
                     use_coalesce = False
 
             if not use_coalesce:
+                # Align date column dtype before concat to prevent parquet schema drift
+                if "date" in existing.columns and "date" in data.columns:
+                    if existing["date"].dtype != data["date"].dtype:
+                        if pd.api.types.is_string_dtype(data["date"].dtype):
+                            data = data.copy()
+                            data["date"] = pd.to_datetime(data["date"])
+                        elif pd.api.types.is_string_dtype(existing["date"].dtype):
+                            existing = existing.copy()
+                            existing["date"] = pd.to_datetime(existing["date"])
                 merged = pd.concat([existing, data], ignore_index=True)
 
                 # 去重前：兼容旧的 __NULL__ 哨兵并清理 NaN PK
@@ -307,11 +442,13 @@ class StoreManager:
                 len(merged),
                 table,
                 partition=partition_value,
-                baseline_path=self.base_dir.parent / "temp" / "audit" / "row_count_baselines.json",
+                baseline_path=self._runtime_audit_dir() / "row_count_baselines.json",
             )
 
             self._staging_commit(
-                table, merged, schema_def,
+                table,
+                merged,
+                schema_def,
                 partition_value=partition_value,
             )
             total = len(merged)
@@ -328,30 +465,51 @@ class StoreManager:
                     if col in merged.columns and merged[col].isna().sum() > 0:
                         logger.error(
                             "Post-upsert: PK column '%s' has %d nulls in table=%s partition=%s",
-                            col, merged[col].isna().sum(), table, partition_value,
+                            col,
+                            merged[col].isna().sum(),
+                            table,
+                            partition_value,
                         )
 
             # 2. Symbol count vs expected (warn if <50% of all symbols)
             if "symbol" in merged.columns and schema_def2 is not None:
                 schema_freq = getattr(schema_def2, "frequency", "daily")
                 if schema_freq == "daily":
-                    actual_count = merged["symbol"].nunique() if "symbol" in merged.columns else total
+                    actual_count = (
+                        merged["symbol"].nunique()
+                        if "symbol" in merged.columns
+                        else total
+                    )
                     try:
                         from qdata.core.config import ALL_SYMBOLS_FILE
+
                         if ALL_SYMBOLS_FILE.exists():
-                            expected = len(ALL_SYMBOLS_FILE.read_text().strip().splitlines())
+                            expected = len(
+                                ALL_SYMBOLS_FILE.read_text().strip().splitlines()
+                            )
                             if actual_count < expected * 0.5:
                                 logger.warning(
                                     "Post-upsert: table=%s partition=%s has %d unique symbols "
                                     "(expected ~%d, only %.0f%% coverage)",
-                                    table, partition_value, actual_count, expected,
+                                    table,
+                                    partition_value,
+                                    actual_count,
+                                    expected,
                                     actual_count / expected * 100,
                                 )
                     except Exception:
                         pass
 
             # 3. Critical column null ratio check
-            _CRITICAL_COLS = {"close", "volume", "amount", "pe_ratio", "pb_ratio", "turnover_rate", "market_cap"}
+            _CRITICAL_COLS = {
+                "close",
+                "volume",
+                "amount",
+                "pe_ratio",
+                "pb_ratio",
+                "turnover_rate",
+                "market_cap",
+            }
             for col in _CRITICAL_COLS:
                 if col in merged.columns:
                     null_ratio = merged[col].isna().sum() / max(len(merged), 1)
@@ -359,7 +517,10 @@ class StoreManager:
                         logger.warning(
                             "Post-upsert: column '%s' is %.0f%% null in table=%s partition=%s "
                             "(threshold: 80%%)",
-                            col, null_ratio * 100, table, partition_value,
+                            col,
+                            null_ratio * 100,
+                            table,
+                            partition_value,
                         )
 
             # 4. Date consistency check for daily tables
@@ -378,7 +539,9 @@ class StoreManager:
                                 logger.warning(
                                     "Post-upsert: table=%s partition=%s contains rows "
                                     "with mismatched dates: %s",
-                                    table, partition_value, sorted(stray)[:5],
+                                    table,
+                                    partition_value,
+                                    sorted(stray)[:5],
                                 )
                         except (ValueError, TypeError):
                             pass  # non-coercible date values; skip check
@@ -425,13 +588,17 @@ class StoreManager:
             if extra_cols_new:
                 logger.warning(
                     "Table %s: data has %d extra column(s) not in schema: %s",
-                    table, len(extra_cols_new), extra_cols_new[:10],
+                    table,
+                    len(extra_cols_new),
+                    extra_cols_new[:10],
                 )
             extra_cols_existing = [c for c in existing.columns if c not in schema_cols]
             if extra_cols_existing:
                 logger.info(
                     "Table %s: existing data has %d extra column(s) not in schema: %s",
-                    table, len(extra_cols_existing), extra_cols_existing[:10],
+                    table,
+                    len(extra_cols_existing),
+                    extra_cols_existing[:10],
                 )
             # 不裁剪到 schema 列，保留所有列进行 merge
 
@@ -463,7 +630,9 @@ class StoreManager:
                 merged = merged.drop_duplicates(subset=pk_cols_present, keep="last")
 
             self._staging_commit(
-                table, merged, schema_def,
+                table,
+                merged,
+                schema_def,
                 is_meta=True,
             )
             total = len(merged)
@@ -502,22 +671,116 @@ class StoreManager:
         if schema_def is None:
             raise ValueError(f"Unknown table: {table}")
 
+        use_coarse = (
+            not is_meta
+            and self._layout == "coarse"
+            and schema_def.partition_by is not None
+            and partition_value is not None
+        )
+        partition_col = schema_def.partition_by
+        norm_pv = (
+            self._partition._normalize_partition_value(
+                partition_col, str(partition_value)
+            )
+            if use_coarse
+            else partition_value
+        )
+
+        commit_df = data
+        bucket_filename = "data.parquet"
+        if use_coarse:
+            resolved_bucket = self._partition.resolve_coarse_bucket_path(
+                table, schema_def.storage_layer, partition_col, norm_pv
+            )
+            bucket_filename = resolved_bucket.name
+            commit_df = data.copy()
+            # Ensure partition column is embedded with normalized value
+            col_dtype = (schema_def.schema or {}).get(partition_col, "")
+            if col_dtype in ("date", "datetime", "timestamp"):
+                commit_df[partition_col] = pd.to_datetime(norm_pv)
+            else:
+                commit_df[partition_col] = str(norm_pv)
+
+            # Merge with other dates already stored in the same coarse bucket file
+            existing_bucket = (
+                self.base_dir / schema_def.storage_layer / table / bucket_filename
+            )
+            if existing_bucket.exists():
+                try:
+                    prev_df = pd.read_parquet(existing_bucket)
+                    if not prev_df.empty and partition_col in prev_df.columns:
+                        prev_vals = prev_df[partition_col].map(
+                            lambda v: (
+                                v.strftime("%Y-%m-%d")
+                                if hasattr(v, "strftime")
+                                else self._partition._normalize_partition_value(
+                                    partition_col, str(v)
+                                )
+                            )
+                            if pd.notna(v)
+                            else None
+                        )
+                        keep_prev = prev_df[prev_vals != norm_pv]
+                        if not keep_prev.empty:
+                            # Align partition_col dtype before concat
+                            if pd.api.types.is_datetime64_any_dtype(
+                                keep_prev[partition_col]
+                            ) and not pd.api.types.is_datetime64_any_dtype(
+                                commit_df[partition_col]
+                            ):
+                                commit_df[partition_col] = pd.to_datetime(
+                                    commit_df[partition_col], errors="coerce"
+                                )
+                            elif not pd.api.types.is_datetime64_any_dtype(
+                                keep_prev[partition_col]
+                            ) and pd.api.types.is_datetime64_any_dtype(
+                                commit_df[partition_col]
+                            ):
+                                keep_prev = keep_prev.copy()
+                                keep_prev[partition_col] = pd.to_datetime(
+                                    keep_prev[partition_col], errors="coerce"
+                                )
+                            # Drop all-NA columns from empty frames to avoid pandas concat FutureWarning
+                            frames_to_cat = [
+                                f for f in (keep_prev, commit_df) if not f.empty
+                            ]
+                            commit_df = pd.concat(frames_to_cat, ignore_index=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to read existing coarse bucket %s; overwriting bucket: %s",
+                        existing_bucket,
+                        exc,
+                    )
+
         # 1. Write to staging temp directory
         staging_writer = AtomicWriter(TEMP_STAGING_DIR, strict_level="none")
         if is_meta:
             staging_path = staging_writer.write_meta(
                 table=table,
-                data=data,
+                data=commit_df,
                 schema=schema_def.schema,
                 primary_key=schema_def.primary_key,
                 storage_layer=schema_def.storage_layer,
+            )
+        elif use_coarse:
+            staging_path = staging_writer.write(
+                table=table,
+                storage_layer=schema_def.storage_layer,
+                data=commit_df,
+                partition_by=partition_col,
+                partition_value=norm_pv,
+                schema=schema_def.schema,
+                primary_key=schema_def.primary_key,
+                preserve_extra=True,
+                keep_partition_col=True,
+                target_filename=f".stage_{os.getpid()}_{bucket_filename}",
             )
         else:
             staging_path = staging_writer.write(
                 table=table,
                 storage_layer=schema_def.storage_layer,
-                data=data,
-                partition_by=schema_def.partition_by,
+                data=commit_df,
+                partition_by=partition_col,
                 partition_value=partition_value,
                 schema=schema_def.schema,
                 primary_key=schema_def.primary_key,
@@ -534,37 +797,69 @@ class StoreManager:
                 f"is corrupt/unreadable: {e}"
             ) from e
 
+        staged_pk = schema_def.primary_key
+        if staged_pk is not None and partition_col and not use_coarse:
+            _pk_cols = [staged_pk] if isinstance(staged_pk, str) else list(staged_pk)
+            _kept = [c for c in _pk_cols if c != partition_col]
+            staged_pk = _kept or None
+
         enforce_quality_gate(
             staged_df,
             table,
             schema=schema_def.schema,
-            primary_key=schema_def.primary_key,
+            primary_key=staged_pk,
             partition=partition_value,
         )
 
-        # 3. Commit to final location: clean old files → atomic rename
+        # 3. Commit to final location: atomic rename
         if is_meta:
             final_dir = self.base_dir / (schema_def.storage_layer or "meta") / table
+            final_name = "data.parquet"
+        elif use_coarse:
+            final_dir = self.base_dir / schema_def.storage_layer / table
+            final_name = bucket_filename
         else:
             final_dir = self._partition.raw_partition_path(
                 table,
                 schema_def.storage_layer,
-                schema_def.partition_by,
+                partition_col,
                 partition_value,
             )
+            final_name = "data.parquet"
 
         self._partition.ensure_dir(final_dir)
 
-        # Remove old .parquet files in final directory (preserve other files)
-        for old_file in final_dir.glob("*.parquet"):
-            old_file.unlink(missing_ok=True)
+        # Remove old .parquet files in final directory ONLY for non-coarse directories
+        if not use_coarse:
+            for old_file in final_dir.glob("*.parquet"):
+                old_file.unlink(missing_ok=True)
 
-        # Atomic rename: staging → final (same filesystem, rename is atomic)
-        final_path = final_dir / "data.parquet"
-        os.replace(str(staging_path), str(final_path))
+        # Atomic rename: staging → final (fallback to same-dir temp copy on EXDEV)
+        final_path = final_dir / final_name
+        try:
+            os.replace(str(staging_path), str(final_path))
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            tmp_final = final_dir / f".tmp.{os.getpid()}.{final_name}"
+            shutil.copy2(str(staging_path), str(tmp_final))
+            os.replace(str(tmp_final), str(final_path))
+            staging_path.unlink(missing_ok=True)
+
+        # Clean up legacy Hive directory for the same partition_value if we wrote coarse
+        if use_coarse:
+            legacy_dir = self._partition.raw_partition_path(
+                table, schema_def.storage_layer, partition_col, norm_pv
+            )
+            if legacy_dir.exists() and legacy_dir != final_dir:
+                self._partition.remove_dir(legacy_dir)
+
         logger.debug(
-            "Committed staging → final: table=%s partition=%s meta=%s",
-            table, partition_value, is_meta,
+            "Committed staging → final: table=%s partition=%s meta=%s coarse=%s",
+            table,
+            partition_value,
+            is_meta,
+            use_coarse,
         )
 
         return final_path
@@ -584,7 +879,12 @@ class StoreManager:
         if schema_def is None:
             raise ValueError(f"Unknown table: {table}")
 
-        cache_key = self._make_cache_key(table, where, columns, order_by, limit)
+        cache_where = dict(where) if where else {}
+        if partition_value is not None and schema_def.partition_by:
+            cache_where.setdefault(schema_def.partition_by, str(partition_value))
+        cache_key = self._make_cache_key(
+            table, cache_where or None, columns, order_by, limit
+        )
         cached = self._cache.get(cache_key)
         if cached is not None:
             logger.debug("Cache hit for table=%s", table)
@@ -645,10 +945,34 @@ class StoreManager:
         schema_def = self._get_table_meta(table)
         if schema_def is None:
             return False
-        files = self._partition.list_partition_files(
+        # Fast path: legacy Hive directory
+        legacy_dir = self._partition.raw_partition_path(
             table, schema_def.storage_layer, schema_def.partition_by, partition_value
         )
-        return len(files) > 0
+        if legacy_dir.exists() and any(
+            f for f in legacy_dir.glob("*.parquet") if not f.name.endswith(".tmp")
+        ):
+            return True
+        if schema_def.partition_by is None:
+            return False
+        # Coarse path: check bucket file and verify partition_value exists inside
+        bucket = self._partition.coarse_bucket_path(
+            table, schema_def.storage_layer, schema_def.partition_by, partition_value
+        )
+        fallback = (
+            self.base_dir / schema_def.storage_layer / table / "data.parquet"
+        )
+        if not bucket.exists() and not fallback.exists():
+            return False
+        norm_val = self._partition._normalize_partition_value(
+            schema_def.partition_by, str(partition_value)
+        )
+        return self._engine.exists(
+            table,
+            schema_def.storage_layer,
+            partition_by=schema_def.partition_by,
+            where={schema_def.partition_by: norm_val},
+        )
 
     def exists(self, table: str, where: dict[str, Any] | None = None) -> bool:
         schema_def = self._get_table_meta(table)
@@ -706,14 +1030,16 @@ class StoreManager:
         partitions = self._partition.list_all_partitions(
             table, schema_def.storage_layer, schema_def.partition_by
         )
-        total_files = 0
-        total_size = 0
+        unique_files: dict[Path, int] = {}
         for pv in partitions:
             files = self._partition.list_partition_files(
                 table, schema_def.storage_layer, schema_def.partition_by, pv
             )
-            total_files += len(files)
-            total_size += sum(f.stat().st_size for f in files)
+            for f in files:
+                if f not in unique_files and f.exists():
+                    unique_files[f] = f.stat().st_size
+        total_files = len(unique_files)
+        total_size = sum(unique_files.values())
         return {
             "name": table,
             "partitions": len(partitions),
@@ -721,6 +1047,150 @@ class StoreManager:
             "size_bytes": total_size,
             "size_mb": round(total_size / (1024 * 1024), 2),
         }
+
+    def compact_table(
+        self,
+        table: str,
+        *,
+        compression: str = "zstd",
+        remove_legacy: bool = True,
+    ) -> dict[str, Any]:
+        """Compact legacy Hive daily/event/quarterly/meta partitions into coarse Parquet files.
+
+        Reads all existing rows (legacy + coarse), writes coarse yearly/table Parquet files
+        atomically with `compression`, verifies exact row-count parity, and only then removes
+        legacy `partition_by=*` subdirectories.
+        """
+        schema_def = self._get_table_meta(table)
+        if schema_def is None:
+            raise ValueError(f"Unknown table: {table}")
+
+        table_dir = self.base_dir / schema_def.storage_layer / table
+        if not table_dir.exists():
+            return {"table": table, "skipped": True, "reason": "not_found"}
+
+        before_files = [
+            f for f in table_dir.rglob("*.parquet") if not f.name.endswith(".tmp")
+        ]
+        if not before_files:
+            return {"table": table, "skipped": True, "reason": "empty"}
+
+        before_bytes = sum(f.stat().st_size for f in before_files)
+        partition_col = schema_def.partition_by
+
+        legacy_dirs = (
+            [
+                d
+                for d in table_dir.iterdir()
+                if d.is_dir() and d.name.startswith(f"{partition_col}=")
+            ]
+            if partition_col
+            else []
+        )
+
+        # Read full table via DuckDB (merges legacy Hive + any existing coarse files)
+        df = self.read(table)
+        rows_before = len(df)
+        if rows_before == 0:
+            return {
+                "table": table,
+                "before_files": len(before_files),
+                "after_files": len(before_files),
+                "rows_before": 0,
+                "rows_after": 0,
+                "skipped": True,
+                "reason": "zero_rows",
+            }
+
+        # Group into coarse buckets
+        if partition_col and partition_col in df.columns:
+            bucket_keys = df[partition_col].map(
+                lambda v: self._partition.coarse_bucket_filename(
+                    schema_def.storage_layer,
+                    partition_col,
+                    v.strftime("%Y-%m-%d") if hasattr(v, "strftime") else str(v),
+                    table=table,
+                )
+                if pd.notna(v)
+                else "data.parquet"
+            )
+        else:
+            bucket_keys = pd.Series("data.parquet", index=df.index)
+
+        written_paths: list[Path] = []
+        for bucket_fname, grp in df.groupby(bucket_keys, sort=True):
+            target_path = table_dir / str(bucket_fname)
+            from .parquet import write_atomic_parquet
+
+            write_atomic_parquet(
+                grp.reset_index(drop=True),
+                target_path,
+                schema=schema_def.schema,
+                compression=compression,
+            )
+            written_paths.append(target_path)
+
+        # Verify written coarse files sum to exact rows_before BEFORE removing old files
+        import pyarrow.parquet as pq
+
+        rows_written = sum(pq.ParquetFile(p).metadata.num_rows for p in written_paths)
+        if rows_written != rows_before:
+            raise RuntimeError(
+                f"Compaction row-count mismatch for {table}: "
+                f"before={rows_before}, written={rows_written}"
+            )
+
+        if remove_legacy:
+            for d in legacy_dirs:
+                self._partition.remove_dir(d)
+            written_set = {p.resolve() for p in written_paths}
+            for old_cf in table_dir.glob("*.parquet"):
+                if old_cf.resolve() not in written_set and not old_cf.name.endswith(".tmp"):
+                    old_cf.unlink(missing_ok=True)
+
+        self._invalidate_cache(table)
+        self._engine._clear_path_cache()
+
+        after_files = [
+            f for f in table_dir.rglob("*.parquet") if not f.name.endswith(".tmp")
+        ]
+        after_bytes = sum(f.stat().st_size for f in after_files)
+        return {
+            "table": table,
+            "storage_layer": schema_def.storage_layer,
+            "before_files": len(before_files),
+            "after_files": len(after_files),
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "rows_before": rows_before,
+            "rows_after": rows_written,
+            "verified": True,
+        }
+
+    def compact_all(
+        self,
+        tables: list[str] | None = None,
+        *,
+        compression: str = "zstd",
+        remove_legacy: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Compact all registered (or specified) tables into coarse Parquet layout."""
+        if tables is not None:
+            target_tables = list(tables)
+        elif hasattr(self._table_registry, "list_tables"):
+            target_tables = sorted(self._table_registry.list_tables())
+        elif hasattr(self._table_registry, "keys"):
+            target_tables = sorted(self._table_registry.keys())
+        else:
+            target_tables = sorted(getattr(self._table_registry, "_tables", {}).keys())
+        results = []
+        for tbl in target_tables:
+            results.append(
+                self.compact_table(
+                    tbl, compression=compression, remove_legacy=remove_legacy
+                )
+            )
+        return results
 
     def list_partitions(self, table: str) -> list[str]:
         """Return all partition values for a partitioned table."""
@@ -848,7 +1318,6 @@ class StoreManager:
         self._cache.invalidate()
         logger.info("Cleared all memory cache")
 
-
     def _align_read_schema(
         self,
         df: pd.DataFrame,
@@ -879,7 +1348,11 @@ class StoreManager:
         for col in schema:
             if col not in df.columns and col != partition_by:
                 alias_hit = next(
-                    (a for a in VALUATION_FIELD_ALIASES.get(col, ()) if a in df.columns),
+                    (
+                        a
+                        for a in VALUATION_FIELD_ALIASES.get(col, ())
+                        if a in df.columns
+                    ),
                     None,
                 )
                 df[col] = df[alias_hit] if alias_hit is not None else np.nan
@@ -892,7 +1365,9 @@ class StoreManager:
                 except Exception:
                     logger.debug(
                         "Schema cast failed: table=%s col=%s dtype=%s",
-                        schema_def.name, col, dtype_str,
+                        schema_def.name,
+                        col,
+                        dtype_str,
                     )
 
         return df

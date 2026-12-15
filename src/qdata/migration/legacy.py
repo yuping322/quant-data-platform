@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from qdata.catalog import Catalog
+from qdata.core.store.parquet import is_valid_parquet_file
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.ingestion import Materializer
 from qdata.providers import FieldState, legacy_bindings
@@ -92,7 +93,7 @@ def migrate_legacy(
         raise FileNotFoundError(str(source))
 
     if dry_run:
-        for path in sorted(source.rglob("*.parquet")):
+        for path in sorted(p for p in source.rglob("*.parquet") if is_valid_parquet_file(p)):
             dataset = _dataset_of(path, registry)
             if dataset is None:
                 report.quarantine.append(f"{path}: no matching contract")
@@ -111,7 +112,7 @@ def migrate_legacy(
             catalog.register_source(binding)
 
     snapshot_parts: list[dict[str, str]] = []
-    for path in sorted(source.rglob("*.parquet")):
+    for path in sorted(p for p in source.rglob("*.parquet") if is_valid_parquet_file(p)):
         dataset = _dataset_of(path, registry)
         if dataset is None:
             report.quarantine.append(f"{path}: no matching contract")

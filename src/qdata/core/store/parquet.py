@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 import warnings
 from pathlib import Path
@@ -17,7 +18,6 @@ from .normalize import normalize_for_storage
 from .validator import SchemaValidationError, SchemaValidator
 
 logger = logging.getLogger(__name__)
-
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -75,7 +75,11 @@ def write_atomic_parquet(
             target_type = None
 
             # null → string: schema says string but pyarrow inferred null for all-null column
-            if pa.types.is_null(col_type) and schema and schema.get(col_name) == "string":
+            if (
+                pa.types.is_null(col_type)
+                and schema
+                and schema.get(col_name) == "string"
+            ):
                 target_type = pa.string()
 
             # large_string → string (cross-partition schema consistency)
@@ -86,7 +90,9 @@ def write_atomic_parquet(
             # DuckDB / pyarrow may produce dictionary<string> for string/date columns
             if pa.types.is_dictionary(col_type):
                 value_type = col_type.value_type
-                if pa.types.is_string(value_type) or pa.types.is_large_string(value_type):
+                if pa.types.is_string(value_type) or pa.types.is_large_string(
+                    value_type
+                ):
                     if schema and schema.get(col_name) in ("date",):
                         target_type = pa.date32()
                     else:
@@ -95,10 +101,13 @@ def write_atomic_parquet(
             if target_type is not None:
                 logger.debug(
                     "Normalizing column '%s' from %s to %s",
-                    col_name, col_type, target_type,
+                    col_name,
+                    col_type,
+                    target_type,
                 )
                 table = table.set_column(
-                    col_idx, pa.field(col_name, target_type),
+                    col_idx,
+                    pa.field(col_name, target_type),
                     table.column(col_idx).cast(target_type),
                 )
 
@@ -112,7 +121,8 @@ def write_atomic_parquet(
                     if pa.types.is_timestamp(col_type):
                         logger.debug(
                             "Converting date column '%s' from %s to date32",
-                            col_name, col_type,
+                            col_name,
+                            col_type,
                         )
                         table = table.set_column(
                             col_idx,
@@ -135,10 +145,39 @@ def write_atomic_parquet(
 
 
 
+_CONFLICT_COPY_RE = re.compile(r"(\s\(\d+\)|conflicted copy)", re.IGNORECASE)
+
+
+def is_valid_parquet_file(path: Path) -> bool:
+    """Return True if path is a genuine Parquet file (not temp or cloud-sync conflict copy)."""
+    if not path.is_file():
+        return False
+    name = path.name
+    if not name.endswith(".parquet") or name.endswith(".tmp"):
+        return False
+    if _CONFLICT_COPY_RE.search(path.stem):
+        return False
+    return True
+
 
 class PartitionManager:
-    def __init__(self, base_dir: str | Path):
+    """Manages Parquet partition paths for both coarse (yearly/table) and legacy daily Hive layouts."""
+
+    @staticmethod
+    def default_layout() -> Literal["coarse", "daily"]:
+        raw = (
+            os.environ.get("ANALYSIS_V2_STORAGE_LAYOUT")
+            or os.environ.get("ANALYSIS_STORAGE_LAYOUT")
+            or "coarse"
+        ).strip().lower()
+        return "daily" if raw == "daily" else "coarse"
+
+    def __init__(self, base_dir: str | Path, layout: str | None = None):
         self.base_dir = Path(base_dir)
+        resolved = (layout or self.default_layout()).strip().lower()
+        self.layout: Literal["coarse", "daily"] = (
+            "daily" if resolved == "daily" else "coarse"
+        )
 
     @staticmethod
     def _normalize_partition_value(
@@ -170,7 +209,6 @@ class PartitionManager:
         partition_value: str | None = None,
     ) -> Path:
 
-
         norm_value = self._normalize_partition_value(partition_by, partition_value)
         if partition_by and norm_value:
             return (
@@ -186,7 +224,6 @@ class PartitionManager:
         partition_value: str | None = None,
     ) -> Path:
 
-
         if partition_by and partition_value:
             return (
                 self.base_dir
@@ -200,6 +237,157 @@ class PartitionManager:
     def generate_filename(self, partition_value: str | None = None) -> str:
         return "data.parquet"
 
+    YEARLY_BUCKET_TABLES: frozenset[str] = frozenset(
+        {
+            "stock_daily",
+            "stock_valuation",
+            "daily_basic",
+            "money_flow",
+            "stock_money_flow",
+            "stock_minute",
+            "index_daily",
+            "index_daily_basic",
+            "index_valuation",
+            "index_weight",
+            "industry_daily",
+            "concept_daily",
+            "etf_hist",
+            "fund_nav",
+            "adj_factor",
+            "stock_limit",
+            "margin_trading",
+            "stock_chip",
+        }
+    )
+
+    def coarse_bucket_filename(
+        self,
+        storage_layer: str,
+        partition_by: str | None,
+        partition_value: str | None = None,
+        table: str | None = None,
+    ) -> str:
+        """Return the coarse Parquet filename (e.g. '2026.parquet' or 'data.parquet').
+
+        - High-volume cross-sectional panel tables (YEARLY_BUCKET_TABLES) → yearly '<YYYY>.parquet'
+        - Small/long-history macro, quarterly, event, meta, snapshot tables → single 'data.parquet'
+        """
+        if partition_by is None or partition_value is None:
+            return "data.parquet"
+        if storage_layer in ("meta", "snapshot", "quarterly"):
+            return "data.parquet"
+        if table is not None and table not in self.YEARLY_BUCKET_TABLES:
+            return "data.parquet"
+        norm_val = self._normalize_partition_value(partition_by, str(partition_value))
+        if norm_val and len(norm_val) >= 4 and norm_val[:4].isdigit():
+            return f"{norm_val[:4]}.parquet"
+        return "data.parquet"
+
+    def coarse_bucket_path(
+        self,
+        table: str,
+        storage_layer: str,
+        partition_by: str | None,
+        partition_value: str | None = None,
+    ) -> Path:
+        fname = self.coarse_bucket_filename(
+            storage_layer, partition_by, partition_value, table=table
+        )
+        return self.base_dir / storage_layer / table / fname
+
+    @staticmethod
+    def is_sub_bucket_match(stem: str, norm_pv: str) -> bool:
+        """Return True if a quarterly (YYYY_Qn) or monthly (YYYY_MM) coarse file covers norm_pv."""
+        if not norm_pv or len(norm_pv) < 7 or not norm_pv[:4].isdigit():
+            return False
+        year = norm_pv[:4]
+        try:
+            month = int(norm_pv[5:7])
+        except ValueError:
+            return False
+        if not (1 <= month <= 12):
+            return False
+        quarter = (month - 1) // 3 + 1
+        if stem == f"{year}_Q{quarter}":
+            return True
+        if stem == f"{year}_{month:02d}":
+            return True
+        return False
+
+    def list_coarse_files(self, table: str, storage_layer: str) -> list[Path]:
+        table_dir = self.base_dir / storage_layer / table
+        if not table_dir.exists():
+            return []
+        return sorted(
+            f
+            for f in table_dir.glob("*.parquet")
+            if is_valid_parquet_file(f)
+        )
+
+    def list_coarse_partition_files(
+        self,
+        table: str,
+        storage_layer: str,
+        partition_by: str | None,
+        partition_value: str | None = None,
+    ) -> list[Path]:
+        """Return all valid coarse Parquet files that may contain `partition_value`.
+
+        Matches yearly `<YYYY>.parquet`, single `data.parquet`, and sub-year splits
+        (`<YYYY>_Q<1-4>.parquet`, `<YYYY>_<MM>.parquet`) while ignoring cloud-sync conflict copies.
+        """
+        if partition_by is None or partition_value is None:
+            return self.list_coarse_files(table, storage_layer)
+        table_dir = self.base_dir / storage_layer / table
+        if not table_dir.exists():
+            return []
+        norm_val = self._normalize_partition_value(partition_by, str(partition_value))
+        matched: list[Path] = []
+        bucket = self.coarse_bucket_path(
+            table, storage_layer, partition_by, partition_value
+        )
+        if is_valid_parquet_file(bucket):
+            matched.append(bucket)
+        fallback_data = table_dir / "data.parquet"
+        if (
+            fallback_data != bucket
+            and is_valid_parquet_file(fallback_data)
+            and fallback_data not in matched
+        ):
+            matched.append(fallback_data)
+        for cand in sorted(table_dir.glob("*.parquet")):
+            if cand in matched or not is_valid_parquet_file(cand):
+                continue
+            if self.is_sub_bucket_match(cand.stem, norm_val):
+                matched.append(cand)
+        return sorted(matched)
+
+    def resolve_coarse_bucket_path(
+        self,
+        table: str,
+        storage_layer: str,
+        partition_by: str | None,
+        partition_value: str | None = None,
+    ) -> Path:
+        """Resolve the target coarse Parquet file for writing `partition_value`.
+
+        If an existing sub-year split (`YYYY_Qn.parquet` or `YYYY_MM.parquet`) already
+        covers `partition_value` (e.g. `daily_basic` split to keep files <7MB on Drive),
+        write back into that split file to prevent creating a duplicate `YYYY.parquet`.
+        """
+        default_bucket = self.coarse_bucket_path(
+            table, storage_layer, partition_by, partition_value
+        )
+        if partition_by is None or partition_value is None:
+            return default_bucket
+        table_dir = self.base_dir / storage_layer / table
+        if table_dir.exists() and not default_bucket.exists():
+            norm_val = self._normalize_partition_value(partition_by, str(partition_value))
+            for cand in sorted(table_dir.glob("*.parquet")):
+                if is_valid_parquet_file(cand) and self.is_sub_bucket_match(cand.stem, norm_val):
+                    return cand
+        return default_bucket
+
     def list_partition_files(
         self,
         table: str,
@@ -207,12 +395,21 @@ class PartitionManager:
         partition_by: str | None,
         partition_value: str | None = None,
     ) -> list[Path]:
+        files: list[Path] = []
         path = self.raw_partition_path(
             table, storage_layer, partition_by, partition_value
         )
-        if not path.exists():
-            return []
-        return [f for f in path.glob("*.parquet") if not f.name.endswith(".tmp")]
+        if path.exists():
+            files.extend(
+                f for f in path.glob("*.parquet") if is_valid_parquet_file(f)
+            )
+        if partition_by is not None and partition_value is not None:
+            for cf in self.list_coarse_partition_files(
+                table, storage_layer, partition_by, partition_value
+            ):
+                if cf not in files:
+                    files.append(cf)
+        return sorted(files)
 
     def list_all_partitions(
         self, table: str, storage_layer: str, partition_by: str | None
@@ -222,10 +419,32 @@ class PartitionManager:
         path = self.base_dir / storage_layer / table
         if not path.exists():
             return []
-        partitions = []
+        partitions: set[str] = set()
         for d in path.iterdir():
             if d.is_dir() and d.name.startswith(f"{partition_by}="):
-                partitions.append(d.name.split("=", 1)[1])
+                partitions.add(d.name.split("=", 1)[1])
+        # Also inspect coarse bucket files (<table_dir>/*.parquet)
+        coarse_files = self.list_coarse_files(table, storage_layer)
+        if coarse_files:
+            for cf in coarse_files:
+                try:
+                    pf = pq.ParquetFile(cf)
+                    if partition_by not in pf.schema_arrow.names:
+                        continue
+                    col_tbl = pf.read(columns=[partition_by])
+                    vals = col_tbl.column(0).to_pandas().dropna().unique()
+                    for v in vals:
+                        if hasattr(v, "strftime"):
+                            s = v.strftime("%Y-%m-%d")
+                        else:
+                            s = str(v)
+                        norm = self._normalize_partition_value(partition_by, s)
+                        if norm:
+                            partitions.add(norm)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to inspect coarse partition values in %s: %s", cf, exc
+                    )
         return sorted(partitions)
 
     def list_all_glob_paths(
@@ -308,6 +527,7 @@ class PartitionManager:
         except FileNotFoundError:
             return False
 
+
 class AtomicWriter:
     def __init__(
         self,
@@ -344,20 +564,23 @@ class AtomicWriter:
         skip_validation: bool = False,
         strict_level: Literal["none", "warn", "error"] | None = None,
         preserve_extra: bool = False,
+        keep_partition_col: bool = False,
+        target_filename: str | None = None,
     ) -> Path:
 
-        # Keep the partition key in the physical file.  The directory name is
-        # not enough: callers reading a single Parquet file, DuckDB scans, and
-        # integrity checks all rely on the canonical time column being present.
-        # Normalize it to the committed partition value so a partially malformed
-        # upstream frame cannot write a null or mismatched date into the file.
-        if partition_by and partition_value:
+        # Keep the partition key in the physical file (required by qdata contracts
+        # and coarse buckets). For single-partition writes, normalize it to the
+        # committed partition_value so a malformed frame cannot write null dates.
+        if partition_by and partition_value and not keep_partition_col and target_filename is None:
             data = data.copy()
             data[partition_by] = partition_value
 
-        partition_path = self.partition_manager.raw_partition_path(
-            table, storage_layer, partition_by, partition_value
-        )
+        if target_filename is not None:
+            partition_path = self.base_dir / storage_layer / table
+        else:
+            partition_path = self.partition_manager.raw_partition_path(
+                table, storage_layer, partition_by, partition_value
+            )
         self.partition_manager.ensure_dir(partition_path)
 
         effective_strict = (
@@ -374,13 +597,18 @@ class AtomicWriter:
             preserve_extra=preserve_extra,
         )
 
-        filename = self.partition_manager.generate_filename(partition_value)
+        filename = (
+            target_filename
+            if target_filename is not None
+            else self.partition_manager.generate_filename(partition_value)
+        )
         target_path = partition_path / filename
 
-        # 清理同分区遗留的旧文件（防止 dual-write 碎片累积）
-        for stale in partition_path.glob("*.parquet"):
-            if stale.name != filename and not stale.name.endswith(".tmp"):
-                stale.unlink(missing_ok=True)
+        # 清理同分区遗留的旧文件（仅限传统单分区子目录，粗粒度目录含多个年份文件不可误删）
+        if target_filename is None:
+            for stale in partition_path.glob("*.parquet"):
+                if stale.name != filename and not stale.name.endswith(".tmp"):
+                    stale.unlink(missing_ok=True)
 
         return self._write_atomic(prepared_data, target_path, schema=schema)
 
@@ -392,7 +620,6 @@ class AtomicWriter:
         primary_key: list[str] | None = None,
         storage_layer: str = "meta",
     ) -> Path:
-
 
         out_dir = self.base_dir / storage_layer / table
         self.partition_manager.ensure_dir(out_dir)
@@ -420,8 +647,7 @@ class AtomicWriter:
         preserve_extra: bool = False,
     ) -> pd.DataFrame:
         prepared = normalize_for_storage(
-            data, schema=schema, primary_key=primary_key,
-            preserve_extra=preserve_extra
+            data, schema=schema, primary_key=primary_key, preserve_extra=preserve_extra
         )
         if prepared.empty:
             return prepared
@@ -429,8 +655,8 @@ class AtomicWriter:
         # Normalize all datetime64 variants to datetime64[us] for consistent Parquet storage
         for col in prepared.columns:
             dtype = prepared[col].dtype
-            if str(dtype).startswith('datetime64') and dtype != 'datetime64[us]':
-                prepared[col] = prepared[col].astype('datetime64[us]')
+            if str(dtype).startswith("datetime64") and dtype != "datetime64[us]":
+                prepared[col] = prepared[col].astype("datetime64[us]")
 
         if skip_validation or schema is None:
             return prepared
@@ -458,7 +684,6 @@ class AtomicWriter:
         schema: dict[str, str] | None = None,
     ) -> Path:
 
-
         return write_atomic_parquet(
             data,
             target_path,
@@ -468,4 +693,4 @@ class AtomicWriter:
         )
 
 
-__all__ = ["write_atomic_parquet", "AtomicWriter", "PartitionManager"]
+__all__ = ["AtomicWriter", "PartitionManager", "write_atomic_parquet"]

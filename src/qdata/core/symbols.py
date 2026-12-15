@@ -107,7 +107,7 @@ def _read_all_symbols_txt() -> list[str]:
         logger.warning("all_symbols.txt not found, falling back to market data")
         return [
             s["symbol"]
-            for s in _get_symbols_with_data(str(CACHE_DIR / "market_data"), min_days=60)
+            for s in _get_symbols_with_data(str(MARKET_DATA_DIR), min_days=60)
         ]
     with open(ALL_SYMBOLS_FILE) as f:
         return sorted(

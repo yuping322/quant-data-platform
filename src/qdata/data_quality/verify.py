@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ ALL_FIELDS = {
 
 
 class CacheSource:
-    CACHE_DIR = CACHE_DIR / "market_data" / "quarterly"
+    CACHE_DIR = MARKET_DATA_DIR / "quarterly"
 
     def __init__(self):
         self._cache: dict[str, pd.DataFrame | None] = {}

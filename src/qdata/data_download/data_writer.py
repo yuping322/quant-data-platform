@@ -21,7 +21,7 @@ from typing import Any
 
 import pandas as pd
 
-from qdata.core.config import CACHE_DIR
+from qdata.core.config import MARKET_DATA_DIR
 from qdata.schemas import TABLES, get_table_schema, list_tables
 from qdata.core.store.manager import StoreManager
 from qdata.core.store.normalize import normalize_for_storage
@@ -36,7 +36,7 @@ def _get_manager() -> StoreManager:
     global _manager
     if _manager is None:
         # 使用 DataFetcher 相同的数据目录
-        base_dir = CACHE_DIR / "market_data"
+        base_dir = MARKET_DATA_DIR
         _manager = StoreManager(base_dir, table_registry=TABLES)
     return _manager
 
