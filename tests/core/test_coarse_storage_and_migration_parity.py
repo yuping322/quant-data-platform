@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 
 from qdata.core.store.manager import StoreManager
-from qdata.core.store.parquet import PartitionManager, is_valid_parquet_file
+from qdata.core.store.parquet import is_valid_parquet_file
 from qdata.data.session_cache import SessionDataSource
 from qdata.migration.legacy import migrate_legacy
 from qdata.schemas import TABLES

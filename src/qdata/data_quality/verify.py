@@ -103,8 +103,12 @@ class CacheSource:
                 self._cache[table] = None
                 continue
             try:
-                if (path / "data.parquet").exists():
-                    df = pd.read_parquet(path / "data.parquet")
+                from qdata.core.store.parquet import is_valid_parquet_file
+
+                coarse = sorted(f for f in path.glob("*.parquet") if is_valid_parquet_file(f))
+                if coarse:
+                    dfs = [pd.read_parquet(p) for p in coarse]
+                    df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
                 else:
                     dfs = []
                     for p in path.glob("report_date=*/data.parquet"):

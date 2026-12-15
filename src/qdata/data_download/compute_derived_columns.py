@@ -168,7 +168,7 @@ def run() -> bool:
                     d.symbol AS symbol,
                     d.ex_date::DATE AS ex_date,
                     d.cash_dividend AS cash_dividend
-                FROM read_parquet('../meta/dividend/ex_date=*/data.parquet',
+                FROM read_parquet('../meta/dividend/**/*.parquet',
                                   hive_partitioning=true, union_by_name=true) d
                 WHERE d.cash_dividend IS NOT NULL AND d.cash_dividend > 0
             ),

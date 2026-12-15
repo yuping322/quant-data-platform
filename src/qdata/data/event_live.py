@@ -161,12 +161,15 @@ def load_event_panel(  # noqa: C901
     if not base.exists():
         return None
 
+    from qdata.core.store.parquet import is_valid_parquet_file  # noqa: PLC0415
+
+    coarse_files = sorted(f for f in base.glob("*.parquet") if is_valid_parquet_file(f))
     dirs = sorted(d for d in base.glob("date=*"))
     if start_date:
         dirs = [d for d in dirs if d.name.split("=")[1] >= start_date]
     if end_date:
         dirs = [d for d in dirs if d.name.split("=")[1] <= end_date]
-    if not dirs:
+    if not dirs and not coarse_files:
         return None
 
     read_cols = ["symbol"]
@@ -176,6 +179,21 @@ def load_event_panel(  # noqa: C901
                 read_cols.append(c)
 
     pieces: list[pd.DataFrame] = []
+    for fp in coarse_files:
+        try:
+            c_cols = read_cols if "date" in read_cols else ["date", *read_cols]
+            df = pd.read_parquet(fp, columns=c_cols)
+            if df.empty:
+                continue
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            if start_date:
+                df = df[df["date"] >= pd.Timestamp(start_date)]
+            if end_date:
+                df = df[df["date"] <= pd.Timestamp(end_date)]
+            if not df.empty:
+                pieces.append(df)
+        except Exception as e:
+            logger.warning("load_event_panel: failed reading coarse %s: %s", fp, e)
     for d in dirs:
         date_str = d.name.split("=")[1]
         for fn in ("data.parquet", "part_0000.parquet", "data_0.parquet"):

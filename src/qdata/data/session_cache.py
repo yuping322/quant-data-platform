@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from ..core.config import CACHE_DIR
 from ..core.fin_cache import (
     _df_key,
     _norm_balance_cache,

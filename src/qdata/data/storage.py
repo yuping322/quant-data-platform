@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import glob
@@ -568,6 +569,47 @@ class StorageDataSource(AbstractDataSource):
             if len(dt_str) == 10 and start <= dt_str <= end:
                 date_parts.append(dt_str)
 
+        from qdata.core.store.parquet import is_valid_parquet_file
+
+        coarse_idx = sorted(
+            fp for fp in Path(base).glob("*.parquet") if is_valid_parquet_file(fp)
+        ) if os.path.isdir(base) else []
+        if not date_parts and coarse_idx:
+            frames = []
+            for fp in coarse_idx:
+                try:
+                    seg = pd.read_parquet(fp)
+                except Exception:
+                    continue
+                if seg.empty:
+                    continue
+                if "index_code" not in seg.columns or seg["index_code"].isna().all():
+                    for alt in ("ts_code", "symbol"):
+                        if alt in seg.columns and not seg[alt].isna().all():
+                            seg["index_code"] = seg[alt]
+                            break
+                if "index_code" not in seg.columns or "date" not in seg.columns:
+                    continue
+                m = seg["index_code"].isin(index_codes)
+                if not m.any():
+                    continue
+                seg = seg[m].copy()
+                ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                seg = seg[(ds >= start) & (ds <= end)]
+                if not seg.empty:
+                    frames.append(seg)
+            if not frames:
+                return pd.DataFrame()
+            df = pd.concat(frames, ignore_index=True)
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
+            if count and len(df) > count:
+                df = df.tail(count)
+            df = df.set_index(pd.to_datetime(df["date"]))
+            if "date" in df.columns:
+                df = df.drop(columns=["date"])
+            return df
+
         if not date_parts:
             return pd.DataFrame()
 
@@ -652,15 +694,15 @@ class StorageDataSource(AbstractDataSource):
             all_parts = self._manager._partition.list_all_partitions(
                 "index_components", "snapshot", "date"
             )
-            for pd in reversed(all_parts):
-                if pd in (date, latest_date):
+            for part_date in reversed(all_parts):
+                if part_date in (date, latest_date):
                     continue
-                result = _read_for_date(pd)
+                result = _read_for_date(part_date)
                 if result:
                     logger.info(
                         "Found %s components in older partition %s (requested date=%s)",
                         index_symbol,
-                        pd,
+                        part_date,
                         date or "(none)",
                     )
                     return result
@@ -1351,6 +1393,43 @@ class StorageDataSource(AbstractDataSource):
             if len(dt_str) == 10 and start <= dt_str <= end:
                 date_parts.append(dt_str)
 
+        from qdata.core.store.parquet import is_valid_parquet_file
+
+        coarse_etf = sorted(
+            fp for fp in Path(base).glob("*.parquet") if is_valid_parquet_file(fp)
+        ) if os.path.isdir(base) else []
+        if not date_parts and coarse_etf:
+            keep_cols = [
+                "etf_code", "open", "high", "low", "close", "volume", "amount", "date",
+            ]
+            frames = []
+            for fp in coarse_etf:
+                try:
+                    seg = pd.read_parquet(fp)
+                except Exception:
+                    continue
+                if seg.empty or "etf_code" not in seg.columns or "date" not in seg.columns:
+                    continue
+                m = seg["etf_code"].isin(etf_codes)
+                if not m.any():
+                    continue
+                seg = seg.loc[m, [c for c in keep_cols if c in seg.columns]].copy()
+                ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                seg = seg[(ds >= start) & (ds <= end)]
+                if not seg.empty:
+                    frames.append(seg)
+            if not frames:
+                return pd.DataFrame()
+            df = pd.concat(frames, ignore_index=True)
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
+            if count and len(df) > count:
+                df = df.tail(count)
+            df = df.set_index(pd.to_datetime(df["date"]))
+            if "date" in df.columns:
+                df = df.drop(columns=["date"])
+            return df
+
         if not date_parts:
             return pd.DataFrame()
 
@@ -1809,7 +1888,7 @@ def _pd_read(table_name: str, date_col: str, where: dict) -> pd.DataFrame:
         if os.path.isdir(os.path.join(str(base), d))
     ]
     all_groups = [("", coarse_files)] + dir_entries if coarse_files else dir_entries
-    for d, parq in all_groups:
+    for _d, parq in all_groups:
         for pf in parq:
             try:
                 df = pd.read_parquet(pf)
@@ -1968,7 +2047,7 @@ def _auto_generate_storage_readers():
     # 空 DataFrame —— StorageDataSource 只读本地缓存，无对应表时保持"无数据"
     # 语义而非抛异常。ABC 强制契约已移除（Phase 1），这里显式维持存量行为。
     for m in CACHE_STUB_TO_EMPTY_METHODS:
-        if m in _manual_methods or m in auto_methods:
+        if m in _manual_methods or m in auto_methods or m in StorageDataSource.__dict__:
             continue
         setattr(StorageDataSource, m, lambda *a, **kw: pd.DataFrame())
         auto_methods.add(m)
