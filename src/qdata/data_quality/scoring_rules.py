@@ -202,7 +202,12 @@ def score_completeness() -> dict[str, Any]:
             if not table_dir.is_dir():
                 continue
             table_name = table_dir.name
+            from qdata.core.store.parquet import is_valid_parquet_file
+
             date_dirs = sorted(table_dir.glob("date=*"))
+            coarse_files = sorted(
+                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
             total_dates = len(date_dirs)
             total_symbols = set()
             total_rows = 0
@@ -211,17 +216,34 @@ def score_completeness() -> dict[str, Any]:
             all_columns: list[str] = []
             null_rates: dict[str, float] = {}
 
-            # Sample dates for speed: read first 5 + last 5
+            # Sample dates for speed: read first 5 + last 5 (plus coarse parquet files)
             sample_dates = (
                 date_dirs[:5] + date_dirs[-5:] if len(date_dirs) > 10 else date_dirs
             )
-            sample_files = []
+            candidate_files = []
             for dd in sample_dates:
+                parts = [p for p in dd.glob("*.parquet") if is_valid_parquet_file(p)]
+                if parts:
+                    candidate_files.append(parts[0])
+            if coarse_files:
+                sample_coarse = (
+                    coarse_files[:3] + coarse_files[-3:]
+                    if len(coarse_files) > 6
+                    else coarse_files
+                )
+                candidate_files.extend(sample_coarse)
+                if total_dates == 0:
+                    seen_dates = set()
+                    for cf in coarse_files:
+                        try:
+                            dcol = pd.read_parquet(cf, columns=["date"])["date"]
+                            seen_dates.update(dcol.dropna().astype(str).str[:10].unique())
+                        except Exception:
+                            pass
+                    total_dates = len(seen_dates)
+            sample_files = []
+            for p in candidate_files:
                 try:
-                    parts = list(dd.glob("*.parquet"))
-                    if not parts:
-                        continue
-                    p = parts[0]
                     sample_files.append(p)
                     # Read full file first, then check column existence
                     # to handle schema drift (old partitions missing 'date' column)
@@ -375,7 +397,12 @@ def score_completeness() -> dict[str, Any]:
             if not table_dir.is_dir():
                 continue
             table_name = table_dir.name
+            from qdata.core.store.parquet import is_valid_parquet_file
+
             date_dirs = sorted(table_dir.glob("report_date=*"))
+            coarse_files = sorted(
+                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
             total_dates = len(date_dirs)
             total_symbols = set()
             total_rows = 0
@@ -387,12 +414,29 @@ def score_completeness() -> dict[str, Any]:
             sample_dates = (
                 date_dirs[:5] + date_dirs[-5:] if len(date_dirs) > 10 else date_dirs
             )
+            candidate_files = []
             for dd in sample_dates:
+                parts = [p for p in dd.glob("*.parquet") if is_valid_parquet_file(p)]
+                if parts:
+                    candidate_files.append(parts[0])
+            if coarse_files:
+                sample_coarse = (
+                    coarse_files[:3] + coarse_files[-3:]
+                    if len(coarse_files) > 6
+                    else coarse_files
+                )
+                candidate_files.extend(sample_coarse)
+                if total_dates == 0:
+                    seen_rdates = set()
+                    for cf in coarse_files:
+                        try:
+                            rcol = pd.read_parquet(cf, columns=["report_date"])["report_date"]
+                            seen_rdates.update(rcol.dropna().astype(str).str[:10].unique())
+                        except Exception:
+                            pass
+                    total_dates = len(seen_rdates)
+            for p in candidate_files:
                 try:
-                    parts = list(dd.glob("*.parquet"))
-                    if not parts:
-                        continue
-                    p = parts[0]
                     df = pd.read_parquet(p)
                     total_rows += len(df)
                     if "symbol" in df.columns:
@@ -562,6 +606,8 @@ def score_freshness() -> dict[str, Any]:
     today = datetime.now().date()
     latest_dates: dict[str, date] = {}
 
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     if daily_dir.exists():
         for table_dir in sorted(daily_dir.iterdir()):
             if not table_dir.is_dir():
@@ -574,10 +620,23 @@ def score_freshness() -> dict[str, Any]:
                     dates.append(datetime.strptime(d_str, "%Y-%m-%d").date())
                 except ValueError:
                     pass
+            coarse_files = sorted(
+                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
+            if coarse_files:
+                try:
+                    d_series = pd.to_datetime(
+                        pd.read_parquet(coarse_files[-1], columns=["date"])["date"],
+                        errors="coerce",
+                    ).dropna()
+                    if len(d_series):
+                        dates.append(d_series.max().date())
+                except Exception:
+                    pass
             if dates:
                 latest_dates[table_dir.name] = max(dates)
 
-    # Quarterly tables (partitioned by report_date=YYYY-MM-DD)
+    # Quarterly tables (partitioned by report_date=YYYY-MM-DD or coarse *.parquet)
     q_dir = base / "quarterly"
     if q_dir.exists():
         for table_dir in sorted(q_dir.iterdir()):
@@ -590,6 +649,19 @@ def score_freshness() -> dict[str, Any]:
                     d_str = dd.name.replace("report_date=", "")
                     dates.append(datetime.strptime(d_str, "%Y-%m-%d").date())
                 except ValueError:
+                    pass
+            coarse_files = sorted(
+                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
+            if coarse_files:
+                try:
+                    r_series = pd.to_datetime(
+                        pd.read_parquet(coarse_files[-1], columns=["report_date"])["report_date"],
+                        errors="coerce",
+                    ).dropna()
+                    if len(r_series):
+                        dates.append(r_series.max().date())
+                except Exception:
                     pass
             if dates:
                 latest_dates[table_name] = max(dates)

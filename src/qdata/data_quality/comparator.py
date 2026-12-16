@@ -353,9 +353,9 @@ def compare_sources(
             for _, row in merged.iterrows():
                 date_val = str(row[date_col_a]) if pd.notna(row[date_col_a]) else "?"
 
-                for field, rule in config.fields.items():
-                    col_a = f"{field}_{sa}"
-                    col_b = f"{field}_{sb}"
+                for field_name, rule in config.fields.items():
+                    col_a = f"{field_name}_{sa}"
+                    col_b = f"{field_name}_{sb}"
                     if col_a not in merged.columns or col_b not in merged.columns:
                         continue
                     val_a = row.get(col_a, np.nan)

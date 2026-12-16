@@ -26,12 +26,14 @@ def _expected_dates(start: str, end: str, source_root: Path) -> list[str]:
 
 
 def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     root = MARKET_DATA_DIR / "daily" / table
     files = {
         p.parent.name.split("=", 1)[-1]: p
         for p in root.glob("date=*/data.parquet")
         if start <= p.parent.name.split("=", 1)[-1] <= end
-    }
+    } if root.exists() else {}
     bad_dates: list[str] = []
     bad_files: list[str] = []
     null_pk = 0
@@ -42,9 +44,34 @@ def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
     adjust_by_date: dict[str, dict[str, int]] = {}
     field_nonnull: dict[str, int] = {}
     value_anomalies = 0
-    for date, path in sorted(files.items()):
+
+    date_frames: list[tuple[str, Path, pd.DataFrame]] = []
+    if files:
+        for date, path in sorted(files.items()):
+            try:
+                date_frames.append((date, path, pd.read_parquet(path)))
+            except Exception as exc:
+                bad_files.append(f"{path}: {exc}")
+    elif root.exists():
+        for cpath in sorted(p for p in root.glob("*.parquet") if is_valid_parquet_file(p)):
+            try:
+                cframe = pd.read_parquet(cpath)
+                if cframe.empty or "date" not in cframe.columns:
+                    continue
+                ds = pd.to_datetime(cframe["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                mask = (ds >= start) & (ds <= end)
+                sub = cframe[mask].copy()
+                if sub.empty:
+                    continue
+                sub["_dstr"] = ds[mask]
+                for d_val, grp in sub.groupby("_dstr"):
+                    files[str(d_val)] = cpath
+                    date_frames.append((str(d_val), cpath, grp.drop(columns=["_dstr"])))
+            except Exception as exc:
+                bad_files.append(f"{cpath}: {exc}")
+
+    for date, path, frame in sorted(date_frames, key=lambda x: x[0]):
         try:
-            frame = pd.read_parquet(path)
             rows += len(frame)
             rows_by_date[date] = len(frame)
             if "date" in frame.columns:
