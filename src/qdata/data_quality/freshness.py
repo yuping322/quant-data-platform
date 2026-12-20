@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 if TYPE_CHECKING:
     from pathlib import Path
 
-CUTOFF_DAYS: dict[str, int] = {"daily": 7, "event": 30, "quarterly": 90, "macro": 45}
+CUTOFF_DAYS: dict[str, int] = {"daily": 7, "event": 30, "quarterly": 90}
 MIN_PARTITIONS_FOR_STALE: dict[str, int] = {"daily": 7, "event": 5, "quarterly": 4, "macro": 6}
 _SCORE_BUCKETS: list[tuple[int, float]] = [(2, 1.0), (7, 0.8), (30, 0.5), (90, 0.2)]
 

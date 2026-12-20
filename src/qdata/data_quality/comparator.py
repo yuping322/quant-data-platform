@@ -64,6 +64,12 @@ class ComparisonSummary:
     passed_checks: int = 0
     failed_checks: int = 0
     missing_data_count: int = 0
+    not_comparable_reason: str | None = None
+
+    @property
+    def comparable(self) -> bool:
+        """Whether at least 2 valid sources were actually compared."""
+        return self.not_comparable_reason is None
 
     @property
     def pass_rate(self) -> float:
