@@ -85,7 +85,7 @@ def _check_renames(issues: list[Issue], table: str, partition: str,
     renames: dict[str, str] = {}
     for col in cols:
         t = _RENAME_HINTS.get(col)
-        if t and t in schema_def:
+        if t and t in schema_def and t not in cols and col not in schema_def:
             renames[col] = t
     if renames:
         issues.append(Issue(table, partition, "column_rename", "high",
@@ -201,6 +201,7 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
     for i in issues:
         if i.check == "column_rename" and not i.fix_applied and isinstance(i.before, dict):
             renames.update(i.before)
+    renames = {k: v for k, v in renames.items() if k in df.columns and v not in df.columns}
     if renames:
         df = df.rename(columns=renames)
         audit_log.append(dict(table=table, partition=partition, fix_type="column_rename",
@@ -244,7 +245,7 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
     if fixes == 0: return 0
     tmp = ppath.with_suffix(ppath.suffix + ".tmp." + uuid.uuid4().hex[:8])
     try:
-        df.to_parquet(tmp, index=False, compression="snappy")
+        df.to_parquet(tmp, index=False, compression="zstd")
         os.replace(tmp, ppath)
     except Exception:
         if tmp.exists(): tmp.unlink()

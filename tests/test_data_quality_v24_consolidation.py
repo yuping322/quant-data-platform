@@ -152,3 +152,62 @@ def test_comparison_runner_smoke() -> None:
         summaries = run_comparison("stock_daily", ["000001.SZ"], sources=["tushare", "akshare"])
     assert len(summaries) == 1
     assert summaries[0].symbol == "000001.SZ"
+
+
+def test_audit_check_renames_skips_when_canonical_coexists():
+    """Supplementary columns (e.g. pe_ttm alongside pe_ratio) must not trigger column_rename."""
+    from qdata.data_quality.audit import _check_renames
+
+    issues = []
+    cols = {"symbol", "date", "pe_ratio", "pe_ttm", "pb_ratio"}
+    schema_def = {"symbol": "string", "date": "date", "pe_ratio": "float64", "pb_ratio": "float64"}
+    renames = _check_renames(issues, "stock_valuation", "2026-12-01", cols, schema_def)
+    assert renames == {}
+    assert issues == []
+
+    # When pe_ratio is actually missing, pe_ttm -> pe_ratio should still be flagged
+    issues_missing = []
+    renames_missing = _check_renames(
+        issues_missing,
+        "stock_valuation",
+        "2026-12-01",
+        {"symbol", "date", "pe_ttm", "pb_ratio"},
+        schema_def,
+    )
+    assert renames_missing == {"pe_ttm": "pe_ratio"}
+    assert len(issues_missing) == 1
+    assert issues_missing[0].check == "column_rename"
+
+
+def test_audit_fix_partition_writes_zstd_and_guards_duplicate_rename(tmp_path):
+    """fix_partition must write ZSTD and skip renames that would collide with existing columns."""
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    from qdata.data_quality.audit import Issue, fix_partition
+
+    p = tmp_path / "sample.parquet"
+    pd.DataFrame(
+        {"symbol": ["000001"], "pe_ratio": [10.0], "pe_ttm": [11.0], "_source": ["tushare"]}
+    ).to_parquet(p, index=False, compression="snappy")
+
+    issues = [
+        Issue(
+            table="stock_valuation", partition="2026-12-01", check="column_rename",
+            severity="high", detail="rename", fixable=True, fix_applied=False,
+            before={"pe_ttm": "pe_ratio"},
+        ),
+        Issue(
+            table="stock_valuation", partition="2026-12-01", check="symbol_format",
+            severity="high", detail="raw symbol", fixable=True, fix_applied=False,
+            before=["000001"],
+        ),
+    ]
+    audit_log = []
+    fixes = fix_partition(issues, "stock_valuation", "2026-12-01", p, audit_log)
+    assert fixes >= 1
+    pf = pq.ParquetFile(p)
+    assert pf.metadata.row_group(0).column(0).compression == "ZSTD"
+    df_out = pd.read_parquet(p)
+    assert list(df_out.columns).count("pe_ratio") == 1
+    assert "pe_ttm" in df_out.columns
