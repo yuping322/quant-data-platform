@@ -15,10 +15,16 @@ Submodules:
     verify      — Cache coverage analysis + API cross validation
     coverage    — Per-table column coverage checking
     inventory   — Cache inventory & health (table-level catalog, storage audit)
+    availability      — Unified source availability probing
+    freshness         — Unified per-layer freshness & staleness scoring
+    comparison_runner — Single fetch -> compare -> summary pipeline
+    contract_guard    — Fail-Fast 4-layer qdata contract enforcement
 """
 
 from __future__ import annotations
 
+from ._new_stack_shim import build_new_stack_sources
+from .availability import SourceStatus, check_sources
 from .comparator import (
     ALL_CONFIGS,
     ComparisonConfig,
@@ -28,13 +34,16 @@ from .comparator import (
     compare_sources,
 )
 from .compare import compare_sources_cli, print_summary, run_compare
+from .comparison_runner import run_comparison
 from .consistency import (
     ANCHOR_DATES,
     check_historical_consistency,
     check_timeseries_correlation,
 )
+from .contract_guard import ContractViolationError, assert_table_contract
 from .coverage import ALL_TABLES, TABLES, TABLES_EXTRA, check_table
 from .coverage import report as coverage_report
+from .freshness import FreshnessInfo, get_freshness, is_stale, score_for_days_since, status_for_days_since
 from .inventory import build_inventory, run_inventory, to_markdown
 from .report import write_report_to_md, write_spot_check_report
 from .scan import print_report, scan_table
@@ -91,15 +100,21 @@ __all__ = [
     "CacheSource",
     "ComparisonConfig",
     "ComparisonSummary",
+    "ContractViolationError",
     "Discrepancy",
     "FetchResult",
     "FieldRule",
+    "FreshnessInfo",
     "SourceMeta",
     "SourceRegistry",
+    "SourceStatus",
+    "assert_table_contract",
     "available_sources",
     "build_inventory",
+    "build_new_stack_sources",
     "check_historical_consistency",
     "check_source_warnings",
+    "check_sources",
     "check_table",
     "check_timeseries_correlation",
     "compare_sources",
@@ -112,14 +127,17 @@ __all__ = [
     "generate_quality_report",
     "generate_trust_matrix",
     "get_all_stock_symbols",
+    "get_freshness",
     "get_index_constituents",
     "get_random_symbols",
     "get_source_reliability",
     "grade_from_score",
+    "is_stale",
     "print_report",
     "print_summary",
     "registry",
     "run_compare",
+    "run_comparison",
     "run_inventory",
     "run_spot_check",
     "run_validation",
@@ -129,6 +147,7 @@ __all__ = [
     "score_availability",
     "score_completeness",
     "score_consistency",
+    "score_for_days_since",
     "score_freshness",
     "spot_check_daily",
     "spot_check_extreme_symbols",
@@ -136,6 +155,7 @@ __all__ = [
     "spot_check_index_coverage",
     "spot_check_timeseries_completeness",
     "spot_check_valuation",
+    "status_for_days_since",
     "to_markdown",
     "write_report_to_md",
     "write_spot_check_report",
