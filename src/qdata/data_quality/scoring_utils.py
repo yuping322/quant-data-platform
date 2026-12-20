@@ -14,8 +14,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
-DEFAULT_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "data_cache", "temp", "validation")
+from qdata.core.config import PROJECT_ROOT as _QDATA_PROJECT_ROOT, TEMP_VALIDATION_DIR as _QDATA_TEMP_VALIDATION_DIR
+PROJECT_ROOT = str(_QDATA_PROJECT_ROOT)
+DEFAULT_OUTPUT_DIR = str(_QDATA_TEMP_VALIDATION_DIR)
 
 from qdata.schemas import get_table_schema
 

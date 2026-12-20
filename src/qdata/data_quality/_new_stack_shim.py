@@ -72,7 +72,20 @@ class _SourceAdapter:
                 if (start_date is None and count and count > 0)
                 else start_date
             )
-            df = self._source.fetch(table, eff_start, end_date, [symbol] if symbol else None, adjust)
+            if hasattr(self._source, "fetch"):
+                df = self._source.fetch(table, eff_start, end_date, [symbol] if symbol else None, adjust)
+            elif hasattr(self._source, method):
+                direct = getattr(self._source, method)
+                kwargs = {}
+                if eff_start is not None:
+                    kwargs["start_date"] = eff_start
+                if end_date is not None:
+                    kwargs["end_date"] = end_date
+                if adjust is not None:
+                    kwargs["adjust"] = adjust
+                df = direct(symbol, **kwargs) if symbol is not None else direct(**kwargs)
+            else:
+                raise NotImplementedError(f"{self.name}: source implements neither fetch() nor {method}()")
             if df is None:
                 return pd.DataFrame()
             return df.tail(count) if (count and count > 0 and len(df) > count) else df
@@ -82,10 +95,18 @@ class _SourceAdapter:
 
 
 def build_new_stack_sources() -> dict[str, Callable[[], Any]]:
-    from qdata.data.sources.akshare import AKShareSinaSource
-    from qdata.data.sources.tushare import TushareSource
+    """Build lazy constructors for at least two independent market data sources."""
+    def _make_akshare() -> _SourceAdapter:
+        from qdata.data.akshare_adapter import AKShareDataSource
+
+        return _SourceAdapter("akshare", AKShareDataSource())
+
+    def _make_tushare() -> _SourceAdapter:
+        from qdata.data.tushare_adapter import TushareDataSource
+
+        return _SourceAdapter("tushare", TushareDataSource())
 
     return {
-        "akshare": lambda: _SourceAdapter("akshare", AKShareSinaSource()),
-        "tushare": lambda: _SourceAdapter("tushare", TushareSource()),
+        "akshare": _make_akshare,
+        "tushare": _make_tushare,
     }

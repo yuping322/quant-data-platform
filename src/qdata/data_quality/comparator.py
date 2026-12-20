@@ -73,11 +73,12 @@ class ComparisonSummary:
 
     @property
     def pass_rate(self) -> float:
-        if self.total_checks == 0:
-            return 1.0
-        if self.total_checks == self.missing_data_count:
-            return 1.0
-        return self.passed_checks / (self.total_checks - self.missing_data_count)
+        if not self.comparable:
+            return float("nan")
+        valid_checks = self.total_checks - self.missing_data_count
+        if self.total_checks == 0 or valid_checks <= 0:
+            return float("nan")
+        return self.passed_checks / valid_checks
 
 
 class ComparisonConfig:
@@ -336,6 +337,15 @@ def compare_sources(
     aligned = align_dataframes(results)
     source_names = list(aligned.keys())
     if len(source_names) < 2:
+        failed_parts = []
+        for src, res in results.items():
+            if src not in aligned:
+                err = getattr(res, "error", None) or "empty"
+                failed_parts.append(f"{src}({err})")
+        failed_desc = ", ".join(failed_parts) if failed_parts else "none"
+        summary.not_comparable_reason = (
+            f"可用源不足 2 个 (有效: {source_names}; 不可用/空: {failed_desc})"
+        )
         return summary
 
     for i in range(len(source_names)):

@@ -93,3 +93,50 @@ def test_scoring_core_generate_quality_report_offline(tmp_path, monkeypatch):
     report_md = sc.generate_quality_report(samples=5, output_dir=str(tmp_path), offline=True)
     assert "数据质量评分卡报告" in Path(report_md).read_text(encoding="utf-8")
     assert len(list(tmp_path.glob("data_quality_score_*.md"))) == 1
+
+
+def test_new_stack_shim_builds_two_lazy_sources():
+    from qdata.data_quality._new_stack_shim import build_new_stack_sources
+
+    built = build_new_stack_sources()
+    assert set(built) == {"akshare", "tushare"}
+    assert all(callable(v) for v in built.values())
+
+
+def test_comparator_single_source_is_not_comparable_and_nan_pass_rate():
+    import math
+
+    import pandas as pd
+
+    from qdata.data_quality.comparator import ALL_CONFIGS, compare_sources
+    from qdata.data_quality.sources import FetchResult
+
+    df = pd.DataFrame({
+        "date": ["2026-08-03"],
+        "open": [11.62],
+        "high": [11.62],
+        "low": [11.62],
+        "close": [11.62],
+        "volume": [1.0],
+    })
+    results = {
+        "akshare": FetchResult("akshare", df),
+        "tushare": FetchResult("tushare", None, "Source 'tushare' reports unavailable"),
+    }
+    summary = compare_sources(results, ALL_CONFIGS["stock_daily"](), symbol="000001.SZ")
+    assert summary.comparable is False
+    assert summary.total_checks == 0
+    assert math.isnan(summary.pass_rate)
+    assert "tushare" in (summary.not_comparable_reason or "")
+
+
+def test_default_output_dir_uses_repo_root_not_package_dir():
+    import qdata
+    from qdata.core.config import TEMP_VALIDATION_DIR
+    from qdata.data_quality import compare, scoring_core, spot_check, validation
+
+    pkg_dir = Path(qdata.__file__).resolve().parent
+    for mod in (compare, spot_check, validation, scoring_core):
+        got = Path(mod.DEFAULT_OUTPUT_DIR).resolve()
+        assert got == TEMP_VALIDATION_DIR.resolve(), f"{mod.__name__}: {got}"
+        assert not got.is_relative_to(pkg_dir), f"{mod.__name__} fell inside package dir: {got}"
