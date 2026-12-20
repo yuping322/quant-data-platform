@@ -315,14 +315,21 @@ class PartitionManager:
         return False
 
     def list_coarse_files(self, table: str, storage_layer: str) -> list[Path]:
-        table_dir = self.base_dir / storage_layer / table
-        if not table_dir.exists():
-            return []
-        return sorted(
-            f
-            for f in table_dir.glob("*.parquet")
-            if is_valid_parquet_file(f)
-        )
+        candidate_layers = [storage_layer] + [
+            layer for layer in ("macro", "event", "meta") if layer != storage_layer
+        ]
+        for layer in candidate_layers:
+            table_dir = self.base_dir / layer / table
+            if table_dir.exists():
+                files = sorted(
+                    f for f in table_dir.glob("*.parquet") if is_valid_parquet_file(f)
+                )
+                if files:
+                    return files
+            flat_file = self.base_dir / layer / f"{table}.parquet"
+            if flat_file.is_file() and is_valid_parquet_file(flat_file):
+                return [flat_file]
+        return []
 
     def list_coarse_partition_files(
         self,

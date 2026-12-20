@@ -113,12 +113,20 @@ def _check_schema() -> CheckResult:
     data audit 的 JSON schema 是事件流（不聚合计数），这里只把"严重级分布 +
     受影响表"读出来。
     """
-    rc, out, _ = _run_subcmd("data", "audit", "--json", "--quiet")
+    rc, out, err = _run_subcmd("data", "audit", "--json", "--quiet")
     # data audit 在 critical 时 exit 1；这里不区分
     try:
         data = json.loads(out)
     except json.JSONDecodeError:
-        return CheckResult(extra={"parse_error": True, "stdout_tail": out[-200:]})
+        return CheckResult(
+            warning=1,
+            extra={
+                "parse_error": True,
+                "rc": rc,
+                "stdout_tail": out[-200:],
+                "stderr_tail": err[-200:],
+            },
+        )
 
     # data audit 的 events 高密度，可能有几千条；只统计按 severity / table
     issue_tables: dict[str, set[str]] = {"critical": set(), "warning": set()}
@@ -150,11 +158,14 @@ def _check_schema() -> CheckResult:
 
 def _check_fields() -> CheckResult:
     """`data field audit --json`：schema ↔ alias 覆盖率。"""
-    rc, out, _ = _run_subcmd("data", "field", "audit", "--json")
+    rc, out, err = _run_subcmd("data", "field", "audit", "--json")
     try:
         data = json.loads(out)
     except json.JSONDecodeError:
-        return CheckResult(extra={"parse_error": True})
+        return CheckResult(
+            warning=1,
+            extra={"parse_error": True, "rc": rc, "stderr_tail": err[-200:]},
+        )
     return CheckResult(
         critical=data.get("critical_count", 0),
         warning=data.get("warning_count", 0),
@@ -176,13 +187,16 @@ def _check_freshness(max_lag_hours: int = 48) -> CheckResult:
 
     freshness JSON 的 schema 视实现而定 — 兜底取所有 TableSummary 字段。
     """
-    rc, out, _ = _run_subcmd(
+    rc, out, err = _run_subcmd(
         "data", "freshness", "--json", "--max-lag-hours", str(max_lag_hours)
     )
     try:
         data = json.loads(out)
     except json.JSONDecodeError:
-        return CheckResult(extra={"parse_error": True})
+        return CheckResult(
+            warning=1,
+            extra={"parse_error": True, "rc": rc, "stderr_tail": err[-200:]},
+        )
     # 兼容多种 schema: 取 stale / lagging / ok 三种容器
     stale_tables: list[str] = []
     if isinstance(data, dict):

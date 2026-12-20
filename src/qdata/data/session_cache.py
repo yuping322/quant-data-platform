@@ -339,22 +339,26 @@ class SessionDataSource:
         self._daily_exhausted.clear()
 
     def _preload_index_daily(self, lookback_start, end_date):
-        try:
-            df = self._engine.batch_load(
-                table="daily/index_daily",
-                symbols=[],
-                date_col="date",
-                date_start=lookback_start,
-                date_end=end_date,
-                # New schema has ts_code (was index_code in old). Filter
-                # by ts_code in the loader; we'll rename ts_code→symbol
-                # downstream so the cache key matches expected.
-                columns=["ts_code", "date", "close"],
-                symbol_col="ts_code",
-                skip_recent_seconds=30.0,
-            )
-        except Exception as e:
-            logger.warning("Failed to preload index daily: %s", e)
+        df = pd.DataFrame()
+        last_err: Exception | None = None
+        for code_col in ("index_code", "ts_code"):
+            try:
+                df = self._engine.batch_load(
+                    table="daily/index_daily",
+                    symbols=[],
+                    date_col="date",
+                    date_start=lookback_start,
+                    date_end=end_date,
+                    columns=[code_col, "date", "close"],
+                    symbol_col=code_col,
+                    skip_recent_seconds=30.0,
+                )
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+        if last_err is not None:
+            logger.warning("Failed to preload index daily: %s", last_err)
             df = pd.DataFrame()
         if df.empty:
             logger.info(

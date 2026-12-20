@@ -280,7 +280,19 @@ def audit_tables(table_names: list[str], *, do_fix: bool = False,
         audit = TableAudit(table=tbl)
         pv_list = store._partition.list_all_partitions(tbl, meta.storage_layer, meta.partition_by)
         if not pv_list:
-            audit.skipped = True; audit.skip_reason = "no_partitions"
+            coarse_files = store._partition.list_coarse_files(tbl, meta.storage_layer)
+            if not coarse_files:
+                audit.skipped = True; audit.skip_reason = "no_partitions"
+                audits.append(audit); continue
+            audit.partitions_scanned = len(coarse_files)
+            for c_idx, pp in enumerate(coarse_files):
+                is_first = c_idx == 0; is_latest = c_idx == len(coarse_files) - 1
+                pissues = audit_partition(tbl, meta, pp.stem, pp, today, is_first, is_latest)
+                audit.issues.extend(pissues)
+                if do_fix:
+                    fixable = [i for i in pissues if i.fixable]
+                    if fixable:
+                        fix_partition(fixable, tbl, pp.stem, pp, audit_log)
             audits.append(audit); continue
         audit.partitions_scanned = len(pv_list)
         indices = _even_sample(len(pv_list), min(sample_limit, len(pv_list)))

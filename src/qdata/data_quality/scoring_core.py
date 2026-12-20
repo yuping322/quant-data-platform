@@ -30,6 +30,7 @@ def generate_quality_report(
     samples: int = 10,
     output_dir: str = DEFAULT_OUTPUT_DIR,
     no_cache: bool = False,
+    offline: bool = False,
 ) -> str:
     """五维数据质量评分卡，返回 Markdown 格式报告"""
     from qdata.data import DataSourceContext
@@ -45,13 +46,19 @@ def generate_quality_report(
     print(f"  样本数: {samples}")
     print("=" * 60)
 
-    scorers = [
-        ("completeness", score_completeness),
-        ("accuracy", lambda: score_accuracy(samples)),
-        ("freshness", score_freshness),
-        ("consistency", lambda: score_consistency(max(samples, 30))),
-        ("availability", score_availability),
-    ]
+    if offline:
+        scorers = [
+            ("completeness", score_completeness),
+            ("freshness", score_freshness),
+        ]
+    else:
+        scorers = [
+            ("completeness", score_completeness),
+            ("accuracy", lambda: score_accuracy(samples)),
+            ("freshness", score_freshness),
+            ("consistency", lambda: score_consistency(max(samples, 30))),
+            ("availability", score_availability),
+        ]
 
     dim_names = {
         "completeness": "完整性",
@@ -61,13 +68,17 @@ def generate_quality_report(
         "availability": "可用性",
     }
 
-    dim_weights = {
-        "completeness": 0.25,
-        "accuracy": 0.35,
-        "freshness": 0.20,
-        "consistency": 0.10,
-        "availability": 0.10,
-    }
+    dim_weights = (
+        {"completeness": 0.25 / 0.45, "freshness": 0.20 / 0.45}
+        if offline
+        else {
+            "completeness": 0.25,
+            "accuracy": 0.35,
+            "freshness": 0.20,
+            "consistency": 0.10,
+            "availability": 0.10,
+        }
+    )
 
     overall = 0.0
     all_results: dict[str, Any] = {}
