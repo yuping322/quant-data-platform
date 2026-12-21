@@ -1,12 +1,12 @@
-"""Unified data freshness scoring (migrated from analysis_v2 + coarse Parquet support)."""
+"""Unified data freshness scoring (migrated from analysis_v2 + coarse/single-file Parquet support)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-import pyarrow.parquet as pq
+from qdata.data_quality._layout import extract_latest_date
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -53,51 +53,24 @@ def is_stale(days_since: int | None, layer: str, *, n_partitions: int = 0) -> bo
     return n_partitions >= min_parts and days_since > cutoff
 
 
-def _partition_dates(table_dir: Path, partition_key: str) -> list[date]:
-    dates: list[date] = []
-    prefix = f"{partition_key}="
-    for dd in table_dir.iterdir():
-        if dd.is_dir() and dd.name.startswith(prefix):
-            raw = dd.name[len(prefix) :].strip().replace(" 00:00:00", "")
-            try:
-                dates.append(date.fromisoformat(raw))
-            except ValueError:
-                continue
-    if dates:
-        return dates
-    # Fallback for coarse Parquet shards (e.g. 2026_12.parquet, 2026.parquet)
-    parquets = sorted(table_dir.glob("*.parquet"))
-    if not parquets:
-        return []
-    latest_pq = parquets[-1]
-    pf = pq.ParquetFile(latest_pq)
-    for cand in (partition_key, "date", "announce_date", "release_date", "ex_date", "report_date"):
-        if cand in pf.schema_arrow.names:
-            col = pf.read(columns=[cand]).column(0).to_pylist()
-            parsed = []
-            for v in col:
-                if v is None:
-                    continue
-                try:
-                    parsed.append(v if isinstance(v, date) else date.fromisoformat(str(v)[:10]))
-                except ValueError:
-                    continue
-            if parsed:
-                return [max(parsed)]
-    return []
-
-
 def get_freshness(table_dir: Path, layer: str = "daily") -> FreshnessInfo:
-    if not table_dir.exists() or not table_dir.is_dir():
+    if not table_dir.exists():
         return FreshnessInfo(None, None, 0, 0.0, "empty")
     partition_key = "report_date" if layer == "quarterly" else "date"
-    dates = _partition_dates(table_dir, partition_key)
-    if not dates:
-        return FreshnessInfo(None, None, 0, 0.0, "empty")
-    latest = max(dates)
+    latest, n_parts = extract_latest_date(table_dir, partition_key=partition_key)
+    if latest is None:
+        return FreshnessInfo(None, None, n_parts, 0.0, "empty")
     today = datetime.now(timezone.utc).date()
-    days_since = max(0, (today - latest).days)
-    n_parts = max(len(dates), len(list(table_dir.glob("*.parquet"))))
+    raw_days = (today - latest).days
+    if raw_days < -1:
+        return FreshnessInfo(
+            latest_date=str(latest),
+            days_since=raw_days,
+            n_partitions=n_parts,
+            score=0.0,
+            status="future_date",
+        )
+    days_since = max(0, raw_days)
     return FreshnessInfo(
         latest_date=str(latest),
         days_since=days_since,

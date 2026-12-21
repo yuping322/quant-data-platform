@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 
-from qdata.core.config import MARKET_DATA_DIR
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -89,13 +89,18 @@ ALL_FIELDS = {
 
 
 class CacheSource:
-    CACHE_DIR = MARKET_DATA_DIR / "quarterly"
+    def __init__(self, cache_dir: "Path | None" = None):
+        from qdata.data_quality._layout import get_market_data_dir
 
-    def __init__(self):
+        self.CACHE_DIR = (
+            cache_dir if cache_dir is not None else get_market_data_dir() / "quarterly"
+        )
         self._cache: dict[str, pd.DataFrame | None] = {}
         self._load_all()
 
     def _load_all(self):
+        from qdata.data_quality._layout import list_table_parquet_files
+
         for table, dirname in TABLE_DIRS.items():
             path = self.CACHE_DIR / dirname
             if not path.exists():
@@ -103,17 +108,9 @@ class CacheSource:
                 self._cache[table] = None
                 continue
             try:
-                from qdata.core.store.parquet import is_valid_parquet_file
-
-                coarse = sorted(f for f in path.glob("*.parquet") if is_valid_parquet_file(f))
-                if coarse:
-                    dfs = [pd.read_parquet(p) for p in coarse]
-                    df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
-                else:
-                    dfs = []
-                    for p in path.glob("report_date=*/data.parquet"):
-                        dfs.append(pd.read_parquet(p))
-                    df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+                files = list_table_parquet_files(path)
+                dfs = [pd.read_parquet(p) for p in files]
+                df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
                 self._cache[table] = df
             except Exception as e:
                 logger.warning("读取缓存 %s 失败: %s", dirname, e)
@@ -274,7 +271,7 @@ def run_verify_data_quality(
 
     low_cov_count = 0
     for table in tables:
-        for field, rate in field_coverage_detail.get(table, {}).items():
+        for _field, rate in field_coverage_detail.get(table, {}).items():
             if rate < 50:
                 low_cov_count += 1
 

@@ -36,21 +36,34 @@ class QualityLedger:
         frame: Any,
         required: tuple[str, ...] = (),
         primary_key: tuple[str, ...] = (),
+        allow_empty: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
+        cols = set(frame.columns)
+        absent_required = [c for c in required if c not in cols]
+        absent_primary_key = [c for c in primary_key if c not in cols]
         missing_required: dict[str, int] = {
-            c: int(frame[c].isna().sum()) for c in required if c in frame.columns
+            c: int(frame[c].isna().sum()) for c in required if c in cols
         }
         duplicate_keys = (
             int(frame.duplicated(list(primary_key)).sum())
-            if primary_key and all(c in frame.columns for c in primary_key)
+            if primary_key and not absent_primary_key
             else 0
         )
+        rows = len(frame)
         metrics: dict[str, Any] = {
-            "rows": len(frame),
+            "rows": rows,
             "missing_required": missing_required,
+            "absent_required": absent_required,
+            "absent_primary_key": absent_primary_key,
             "duplicate_keys": duplicate_keys,
         }
-        ok = not any(missing_required.values()) and duplicate_keys == 0
+        ok = (
+            (rows > 0 or allow_empty)
+            and not absent_required
+            and not absent_primary_key
+            and not any(missing_required.values())
+            and duplicate_keys == 0
+        )
         return ok, metrics
 
     def history(self, dataset: str, limit: int = 20) -> list[dict[str, Any]]:

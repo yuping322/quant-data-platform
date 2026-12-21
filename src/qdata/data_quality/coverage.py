@@ -6,18 +6,18 @@
     python -m qdata.data_quality.coverage --min-coverage 95 --table financial_cashflow
 """
 
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
 
 import pandas as pd
 
-from qdata.core.config import MARKET_DATA_DIR
+from qdata.data_quality._layout import get_market_data_dir, list_table_parquet_files
 
-DATA_DIR = MARKET_DATA_DIR / "quarterly"
-
-# 表 → (parquet 路径, 关键列, 最低覆盖率阈值)
-TABLES: dict[str, tuple[str, list, float]] = {
+TABLES: dict[str, tuple[str, list[str], float]] = {
     "financial_balance": (
-        "financial_balance/data.parquet",
+        "quarterly/financial_balance",
         [
             "total_assets",
             "total_liabilities",
@@ -33,7 +33,7 @@ TABLES: dict[str, tuple[str, list, float]] = {
         95.0,
     ),
     "financial_income": (
-        "financial_income/data.parquet",
+        "quarterly/financial_income",
         [
             "total_revenue",
             "operating_revenue",
@@ -46,7 +46,7 @@ TABLES: dict[str, tuple[str, list, float]] = {
         95.0,
     ),
     "financial_cashflow": (
-        "financial_cashflow/data.parquet",
+        "quarterly/financial_cashflow",
         [
             "operating_cf",
             "investing_cf",
@@ -60,16 +60,15 @@ TABLES: dict[str, tuple[str, list, float]] = {
     ),
 }
 
-# Also check partition-based tables (non-financial)
-TABLES_EXTRA: dict[str, tuple[str, list, float]] = {
+TABLES_EXTRA: dict[str, tuple[str, list[str], float]] = {
     "stock_daily": (
-        "stock_daily/data.parquet",
+        "daily/stock_daily",
         ["open", "high", "low", "close", "volume", "amount"],
         98.0,
     ),
     "stock_valuation": (
-        "stock_valuation/data.parquet",
-        ["pe", "pb", "market_cap", "circulating_market_cap"],
+        "daily/stock_valuation",
+        ["pe_ttm", "pb_ratio", "market_cap", "circulating_market_cap"],
         95.0,
     ),
 }
@@ -77,11 +76,30 @@ TABLES_EXTRA: dict[str, tuple[str, list, float]] = {
 ALL_TABLES = {**TABLES, **TABLES_EXTRA}
 
 
+def _resolve_table_files(path: str, base_dir: Path | None = None) -> list[Path]:
+    root = get_market_data_dir(base_dir)
+    candidate = root / path
+    if candidate.exists():
+        return list_table_parquet_files(candidate)
+    legacy = root / "quarterly" / path
+    if legacy.exists():
+        return list_table_parquet_files(legacy)
+    legacy_dir = (root / "quarterly" / Path(path).parent) if path.endswith(".parquet") else None
+    if legacy_dir is not None and legacy_dir.exists():
+        return list_table_parquet_files(legacy_dir)
+    return []
+
+
 def check_table(
-    table_name: str, path: str, key_cols: list, min_coverage: float
+    table_name: str,
+    path: str,
+    key_cols: list[str],
+    min_coverage: float,
+    *,
+    base_dir: Path | None = None,
 ) -> dict:
-    fp = DATA_DIR / path
-    if not fp.exists():
+    files = _resolve_table_files(path, base_dir=base_dir)
+    if not files:
         return {
             "table": table_name,
             "status": "NOT_FOUND",
@@ -91,8 +109,20 @@ def check_table(
             "min_coverage": min_coverage,
         }
 
+    total = 0
+    symbols: set[str] = set()
+    nonnull_counts: dict[str, int] = {col: 0 for col in key_cols}
+    seen_cols: set[str] = set()
     try:
-        df = pd.read_parquet(fp)
+        for fp in files:
+            df = pd.read_parquet(fp)
+            total += len(df)
+            seen_cols.update(df.columns)
+            if "symbol" in df.columns:
+                symbols.update(df["symbol"].dropna().astype(str).unique())
+            for col in key_cols:
+                if col in df.columns:
+                    nonnull_counts[col] += int(df[col].notna().sum())
     except Exception as e:
         return {
             "table": table_name,
@@ -103,13 +133,11 @@ def check_table(
             "min_coverage": min_coverage,
         }
 
-    total = len(df)
-    n_syms = df["symbol"].nunique() if "symbol" in df.columns else 0
     results = {}
-    all_pass = True
+    all_pass = total > 0
 
     for col in key_cols:
-        if col not in df.columns:
+        if col not in seen_cols:
             results[col] = {
                 "coverage": 0.0,
                 "nonnull": 0,
@@ -118,12 +146,12 @@ def check_table(
             }
             all_pass = False
             continue
-        nn = df[col].notna().sum()
+        nn = nonnull_counts[col]
         cov = 100.0 * nn / total if total > 0 else 0.0
         status = (
             "PASS"
-            if cov >= min_coverage
-            else ("WARN" if cov >= min_coverage * 0.5 else "FAIL")
+            if cov >= min_coverage and total > 0
+            else ("WARN" if cov >= min_coverage * 0.5 and total > 0 else "FAIL")
         )
         results[col] = {
             "coverage": round(cov, 1),
@@ -139,16 +167,13 @@ def check_table(
         "table": table_name,
         "status": overall,
         "rows": total,
-        "symbols": n_syms,
+        "symbols": len(symbols),
         "cols": results,
         "min_coverage": min_coverage,
     }
 
 
 def report(result: dict, verbose: bool = True):
-    def _clr(s):
-        return s
-
     print(f"\n{'=' * 60}")
     print(f"  {result['table']}  ({result['status']})")
     print(

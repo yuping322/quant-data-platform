@@ -169,10 +169,11 @@ def _check_fields() -> CheckResult:
     return CheckResult(
         critical=data.get("critical_count", 0),
         warning=data.get("warning_count", 0),
-        info=(
+        info=max(
+            0,
             len(data.get("findings", []))
             - data.get("critical_count", 0)
-            - data.get("warning_count", 0)
+            - data.get("warning_count", 0),
         ),
         extra={
             "audit_exit_code": rc,
@@ -215,12 +216,13 @@ def _check_freshness(max_lag_hours: int = 48) -> CheckResult:
                 ):
                     if name:
                         stale_tables.append(name)
+    unique_stale = sorted(set(stale_tables))
     return CheckResult(
         critical=0,  # staleness 是 warning 不是 critical（数据能继续使用）
-        warning=len(stale_tables),
+        warning=len(unique_stale),
         extra={
             "freshness_exit_code": rc,
-            "stale_tables": sorted(set(stale_tables)),
+            "stale_tables": unique_stale,
             "max_lag_hours": max_lag_hours,
         },
     )

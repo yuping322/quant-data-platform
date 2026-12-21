@@ -40,7 +40,9 @@ from .consistency import (
     check_historical_consistency,
     check_timeseries_correlation,
 )
+from ._layout import discover_lake_tables, extract_date_range, extract_latest_date
 from .contract_guard import ContractViolationError, assert_table_contract
+from .value_rules import check_frame_value_sanity, check_parquet_physical_health, check_primary_key_duplicates
 from .coverage import ALL_TABLES, TABLES, TABLES_EXTRA, check_table
 from .coverage import report as coverage_report
 from .freshness import FreshnessInfo, get_freshness, is_stale, score_for_days_since, status_for_days_since
@@ -109,6 +111,12 @@ __all__ = [
     "SourceRegistry",
     "SourceStatus",
     "assert_table_contract",
+    "check_frame_value_sanity",
+    "check_parquet_physical_health",
+    "check_primary_key_duplicates",
+    "discover_lake_tables",
+    "extract_date_range",
+    "extract_latest_date",
     "available_sources",
     "build_inventory",
     "build_new_stack_sources",

@@ -26,44 +26,40 @@ DAILY_DIR = MARKET_DATA_DIR / "daily"
 QUARTERLY_DIR = MARKET_DATA_DIR / "quarterly"
 
 def _discover_table_locations() -> list[tuple[str, str]]:
-    """Lazily discover table locations from disk, returning empty list if dirs don't exist."""
-    locations = []
-    for layer, dir_path in [("daily", DAILY_DIR), ("quarterly", QUARTERLY_DIR)]:
-        if not dir_path.exists():
-            continue
-        for d in dir_path.iterdir():
-            if d.is_dir():
-                locations.append((layer, d.name))
-    return locations
+    """Lazily discover table locations across all 5 lake layers from disk."""
+    from qdata.data_quality._layout import discover_lake_tables
+
+    return [(layer, tname) for layer, tname, _ in discover_lake_tables()]
 
 ALL_TABLE_LOCATIONS = _discover_table_locations()
 
 
 def _discover_tables() -> list[tuple[str, str]]:
-    """Return [(layer, table_name), ...] for all tables found on disk."""
-    tables = []
-    for layer, dir_path in [("daily", DAILY_DIR), ("quarterly", QUARTERLY_DIR)]:
-        if not dir_path.exists():
-            continue
-        for entry in dir_path.iterdir():
-            if entry.is_dir():
-                tables.append((layer, entry.name))
-    return sorted(set(tables))
+    """Return [(layer, table_name), ...] for all tables found across all 5 lake layers."""
+    return sorted(set(_discover_table_locations()))
 
 
 def _partition_col(table_path: Path) -> str | None:
+    from qdata.data_quality._layout import is_internal_or_backup
+
+    if not table_path.is_dir():
+        return None
     for d in table_path.iterdir():
-        if d.is_dir() and "=" in d.name:
+        if d.is_dir() and not is_internal_or_backup(d) and "=" in d.name:
             return d.name.split("=", 1)[0]
     return None
 
 
 def _list_partition_values(table_path: Path) -> list[str]:
+    from qdata.data_quality._layout import is_internal_or_backup, natural_sort_key
+
     parts = []
+    if not table_path.is_dir():
+        return parts
     for d in table_path.iterdir():
-        if d.is_dir() and "=" in d.name:
+        if d.is_dir() and not is_internal_or_backup(d) and "=" in d.name:
             parts.append(d.name.split("=", 1)[1])
-    return sorted(parts)
+    return sorted(parts, key=lambda v: natural_sort_key(Path(v)))
 
 
 def _latest_partition_value(table_path: Path) -> str | None:
@@ -74,14 +70,18 @@ def _latest_partition_value(table_path: Path) -> str | None:
 def _collect_parquet_files(
     table_path: Path, partition_value: str | None = None
 ) -> list[Path]:
-    """Collect all .parquet files under table_path, optionally filtered to one partition."""
+    """Collect all .parquet files under table_path, excluding rollback/temp/conflict files."""
+    from qdata.data_quality._layout import is_internal_or_backup, list_table_parquet_files, natural_sort_key
+
     if partition_value:
         part_dir = table_path / f"{_partition_col(table_path)}={partition_value}"
         if not part_dir.exists():
             return []
-        return sorted(p for p in part_dir.glob("*.parquet") if p.name != ".gitkeep")
-    files = sorted(p for p in table_path.rglob("*.parquet") if p.name != ".gitkeep")
-    return files
+        return sorted(
+            (p for p in part_dir.glob("*.parquet") if not is_internal_or_backup(p)),
+            key=natural_sort_key,
+        )
+    return list_table_parquet_files(table_path)
 
 
 def _quote(s: str) -> str:
@@ -95,10 +95,16 @@ def scan_table(
     latest_only: bool = False,
 ) -> dict[str, Any]:
     """Return null-rate report for a single table."""
-    base_path = (QUARTERLY_DIR if layer == "quarterly" else DAILY_DIR) / table_name
+    from qdata.data_quality._layout import get_market_data_dir
 
+    layer_root = get_market_data_dir() / layer
+    base_path = layer_root / table_name
     if not base_path.exists():
-        return {"table": table_name, "layer": layer, "error": "path_not_found"}
+        single_file = layer_root / f"{table_name}.parquet"
+        if single_file.exists():
+            base_path = single_file
+        else:
+            return {"table": table_name, "layer": layer, "error": "path_not_found"}
 
     partition_col = _partition_col(base_path)
     partition_value: str | None = None
@@ -107,12 +113,13 @@ def scan_table(
         partition_value = _latest_partition_value(base_path)
         if not partition_value:
             return {"table": table_name, "layer": layer, "error": "no_partitions"}
-    elif latest_only and not partition_col:
-        return {"table": table_name, "layer": layer, "error": "not_partitioned"}
 
     files = _collect_parquet_files(base_path, partition_value)
     if not files:
         return {"table": table_name, "layer": layer, "error": "no_files"}
+    if latest_only and not partition_col:
+        files = [files[-1]]
+        partition_value = files[0].stem
 
     paths_str = ", ".join(f"'{p.resolve()}'" for p in files)
     base_sql = f"SELECT * FROM read_parquet([{paths_str}], union_by_name=true)"
@@ -190,7 +197,9 @@ def _detect_schema_drift(
     if len(part_files) < 2:
         return None
 
-    parts = sorted(part_files)
+    from qdata.data_quality._layout import natural_sort_key
+
+    parts = sorted(part_files, key=lambda v: natural_sort_key(Path(v)))
     if len(parts) <= 5:
         sampled_parts = parts
     else:
@@ -303,12 +312,14 @@ def main() -> int:
         "--latest-only", action="store_true", help="Only scan the latest partition"
     )
     parser.add_argument("--json", action="store_true", help="Output JSON format")
+    from qdata.data_quality._layout import LAKE_LAYERS
+
     parser.add_argument(
         "--layer",
         type=str,
-        choices=["daily", "quarterly"],
+        choices=list(LAKE_LAYERS),
         default=None,
-        help="Filter by layer (daily or quarterly)",
+        help="Filter by layer (daily, quarterly, event, macro, meta)",
     )
     args = parser.parse_args()
 
@@ -316,22 +327,23 @@ def main() -> int:
 
     try:
         if args.table:
-            tables = [(args.layer or "daily", args.table)]
-            if args.layer is None:
-                if not (DAILY_DIR / args.table).exists():
-                    if (QUARTERLY_DIR / args.table).exists():
-                        tables = [("quarterly", args.table)]
-                    else:
-                        print(
-                            f"Table '{args.table}' not found in daily/ or quarterly/",
-                            file=sys.stderr,
-                        )
-                        return 1
+            if args.layer is not None:
+                tables = [(args.layer, args.table)]
+            else:
+                discovered = _discover_tables()
+                matched = [(lay, t) for lay, t in discovered if t == args.table]
+                if not matched:
+                    print(
+                        f"Table '{args.table}' not found in any lake layer ({', '.join(LAKE_LAYERS)})",
+                        file=sys.stderr,
+                    )
+                    return 1
+                tables = matched
         else:
             tables = _discover_tables()
 
         if args.layer:
-            tables = [(l, t) for l, t in tables if l == args.layer]
+            tables = [(lay, t) for lay, t in tables if lay == args.layer]
 
         if not tables:
             print("No tables found.", file=sys.stderr)

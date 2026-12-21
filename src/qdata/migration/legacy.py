@@ -180,7 +180,11 @@ def migrate_legacy(
                 group = group.drop_duplicates(key, keep="last")
             required = tuple(f.name for f in contract.fields if f.required)
             gate = contract_gate(
-                group, required=required, primary_key=tuple(key), source_duplicates=collapsed
+                group,
+                required=required,
+                primary_key=tuple(key),
+                source_duplicates=collapsed,
+                table=dataset,
             )
             ledger.record(
                 run_id=run_id, dataset=dataset, partition_value=partition, layer="contract",

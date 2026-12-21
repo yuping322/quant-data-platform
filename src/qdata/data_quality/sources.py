@@ -75,10 +75,10 @@ def _discover_adapters() -> list[tuple[str, str]]:
                                 break
                         # 移除可能的 "_cli" 后缀
                         _source = _source.replace("_cli", "")
-                        discovered.append((_source, attr_name))
+                        discovered.append((_source, attr_name, module_name))
                         break  # 每个模块只取第一个 DataSource 类
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to inspect adapter module %s: %s", module_name, exc)
 
     return discovered
 
@@ -87,10 +87,11 @@ def _list_available_adapters() -> dict[str, Callable[[], Any]]:
     """动态发现并注册所有数据源适配器."""
     registry: dict[str, Callable[[], Any]] = {}
 
-    for source_name, class_name in _discover_adapters():
+    for item in _discover_adapters():
+        source_name, class_name = item[0], item[1]
+        mod_name = item[2] if len(item) > 2 else f"{source_name}_adapter"
         try:
-            # 动态导入模块
-            module = importlib.import_module(f"qdata.data.{source_name}_adapter")
+            module = importlib.import_module(f"qdata.data.{mod_name}")
             cls = getattr(module, class_name)
             registry[source_name] = lambda c=cls: c()
             logger.debug("Registered data source: %s", source_name)
@@ -234,7 +235,10 @@ def fetch_from_sources(
                 return src_name, FetchResult(src_name, None, err_msg, elapsed)
             if data is None or (isinstance(data, pd.DataFrame) and data.empty):
                 return src_name, FetchResult(
-                    src_name, data or pd.DataFrame(), "Empty result", elapsed
+                    src_name,
+                    data if data is not None else pd.DataFrame(),
+                    "Empty result",
+                    elapsed,
                 )
             return src_name, FetchResult(src_name, data, elapsed=elapsed)
         except Exception as e:
@@ -243,8 +247,13 @@ def fetch_from_sources(
                 src_name, None, f"Internal: {type(e).__name__}: {e}", elapsed
             )
 
-    max_workers = min(len(sources), 4)
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    if not sources:
+        return results
+
+    max_workers = max(1, min(len(sources), 4))
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    timed_out = False
+    try:
         fut_map = {pool.submit(_fetch_one, s): s for s in sources}
         try:
             for fut in as_completed(fut_map, timeout=timeout):
@@ -256,13 +265,13 @@ def fetch_from_sources(
                     results[src_name] = FetchResult(
                         src_name, None, f"Executor error: {e}"
                     )
-            for fut in fut_map:
-                if not fut.done():
-                    fut.cancel()
         except TimeoutError:
+            timed_out = True
             for fut in fut_map:
                 if not fut.done():
                     fut.cancel()
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     for s in sources:
         if s not in results:

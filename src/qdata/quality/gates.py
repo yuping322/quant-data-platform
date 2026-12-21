@@ -5,6 +5,8 @@ from typing import Any
 
 import pandas as pd
 
+from .rules import check_frame_value_sanity
+
 
 @dataclass(frozen=True)
 class GateResult:
@@ -37,44 +39,54 @@ def contract_gate(
     frame: pd.DataFrame,
     *,
     required: tuple[str, ...],
-    primary_key: tuple[str, ...],
+    primary_key: tuple[str, ...] | None,
     source_duplicates: dict[str, int] | None = None,
+    allow_empty: bool = False,
+    table: str | None = None,
 ) -> GateResult:
-    """Field presence and key uniqueness.
-
-    ``source_duplicates`` carries duplicates a merge already had to collapse to
-    align rows.  They are counted here because by the time the frame reaches this
-    gate they are gone from it, and a key collision that repairs itself silently
-    is the most expensive kind.
-    """
+    """Field presence, non-empty guard, key uniqueness, and optional value-sanity SSoT."""
+    empty_reason = ["empty frame (0 rows)"] if (frame.empty and not allow_empty) else []
     missing = [c for c in required if c not in frame.columns or frame[c].isna().any()]
+    missing_pk = [c for c in (primary_key or ()) if c not in frame.columns]
     duplicate = (
         int(frame.duplicated(list(primary_key)).sum())
-        if primary_key and all(c in frame.columns for c in primary_key)
+        if primary_key and not missing_pk
         else 0
     )
+    value_reasons: list[str] = []
+    if table and not frame.empty:
+        for vi in check_frame_value_sanity(table, frame, allow_empty=allow_empty):
+            if vi.severity == "critical":
+                value_reasons.append(f"{vi.code}: {vi.detail}")
     collapsed = dict(source_duplicates or {})
     reasons = tuple(
-        [f"required field invalid: {c}" for c in missing]
+        empty_reason
+        + [f"required field invalid: {c}" for c in missing]
+        + [f"missing primary key column: {c}" for c in missing_pk]
         + (["duplicate primary keys"] if duplicate else [])
+        + value_reasons
         + [f"source {sid} returned {n} duplicate primary keys" for sid, n in sorted(collapsed.items())]
     )
     return GateResult(
         "contract",
         not reasons,
-        {"rows": len(frame), "duplicate_keys": duplicate, "source_duplicates": collapsed},
+        {
+            "rows": len(frame),
+            "duplicate_keys": duplicate,
+            "missing_pk_columns": missing_pk,
+            "source_duplicates": collapsed,
+        },
         reasons,
     )
 
 
 def dataset_gate(frame: pd.DataFrame, *, partition_field: str | None = None) -> GateResult:
     reasons = []
-    if (
-        partition_field
-        and partition_field in frame.columns
-        and frame[partition_field].isna().any()
-    ):
-        reasons.append("null partition values")
+    if partition_field:
+        if partition_field not in frame.columns:
+            reasons.append(f"missing partition column: {partition_field}")
+        elif frame[partition_field].isna().any():
+            reasons.append("null partition values")
     return GateResult("dataset", not reasons, {"rows": len(frame)}, tuple(reasons))
 
 
@@ -86,11 +98,12 @@ def publish_gate(
 ) -> GateResult:
     old = len(previous) if previous is not None else 0
     change = abs(len(current) - old) / old if old else 0.0
-    reasons = (
-        ("row count change exceeds threshold",)
-        if previous is not None and change > max_row_change
-        else ()
-    )
+    reasons_list: list[str] = []
+    if previous is not None and old > 0 and len(current) == 0:
+        reasons_list.append("complete row wipeout (previous had rows, current is empty)")
+    elif previous is not None and change > max_row_change:
+        reasons_list.append("row count change exceeds threshold")
+    reasons = tuple(reasons_list)
     return GateResult(
         "publish",
         not reasons,

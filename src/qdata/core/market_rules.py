@@ -1,0 +1,47 @@
+"""Single Source of Truth for A-share market rules & canonical unit floors.
+
+Shared across `qdata.quality`, `qdata.core.store`, and `qdata.data_quality`
+so board limit caps, unit sanity floors, and date bounds never drift.
+"""
+
+from __future__ import annotations
+
+# Canonical unit sanity floors (post-normalization: CNY / shares)
+MARKET_CAP_MIN_YUAN: float = 1e8  # A-share min market cap in 元 (catches 万元 errors)
+VOLUME_MIN_SHARES: float = 100.0  # 1 lot = 100 shares (catches 手→股 errors)
+AMOUNT_MIN_YUAN: float = 1.0  # Turnover in 元 (catches 分/厘 errors)
+
+# Valid A-share historical date floor (SSE opened Dec 1990)
+MIN_VALID_DATE_STR: str = "1990-01-01"
+
+# Board-specific daily price-change ceilings (with 0.5% rounding margin)
+BSE_LIMIT_THRESHOLD: float = 0.305
+STAR_CHINEXT_LIMIT_THRESHOLD: float = 0.205
+MAIN_BOARD_ANOMALY_THRESHOLD: float = 0.20
+
+
+def board_limit_threshold(symbol: str) -> float:
+    """Return A-share board-aware daily price-change ceiling (with rounding margin).
+
+    - BSE (`.BJ` or `8/43/83/87/92` prefix): 30.5%
+    - ChiNext (`300/301`) & STAR (`688/689`): 20.5%
+    - Main board (including IPO/re-listing tolerance): 20.0%
+    """
+    s = str(symbol).upper()
+    if s.endswith(".BJ") or s.startswith(("8", "43", "83", "87", "92")):
+        return BSE_LIMIT_THRESHOLD
+    if s.startswith(("300", "301", "688", "689")):
+        return STAR_CHINEXT_LIMIT_THRESHOLD
+    return MAIN_BOARD_ANOMALY_THRESHOLD
+
+
+__all__ = [
+    "AMOUNT_MIN_YUAN",
+    "BSE_LIMIT_THRESHOLD",
+    "MAIN_BOARD_ANOMALY_THRESHOLD",
+    "MARKET_CAP_MIN_YUAN",
+    "MIN_VALID_DATE_STR",
+    "STAR_CHINEXT_LIMIT_THRESHOLD",
+    "VOLUME_MIN_SHARES",
+    "board_limit_threshold",
+]

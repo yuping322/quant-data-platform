@@ -348,7 +348,6 @@ CHINESE_TO_ENGLISH: dict[str, str] = {
     "流通股本": "circulating_shares",
     "总股本": "total_shares",
     "今开": "open",
-    "净利润": "net_profit",
 }
 
 # 向后兼容别名（历史私有名，勿在新代码中使用）
@@ -771,88 +770,43 @@ def _restore_schema_types(df: pd.DataFrame, schema: dict[str, str]) -> pd.DataFr
 
 
 def _validate_data_quality(
-    df: pd.DataFrame, schema: dict[str, str] | None
+    df: pd.DataFrame,
+    schema: dict[str, str] | None,
+    *,
+    table: str = "_normalize",
 ) -> pd.DataFrame:
-    """数据质量校验：OHLC 一致性 + 业务规则告警（仅警告，不阻断）。"""
+    """数据质量校验：委托统一规则内核 ``qdata.quality.rules``（仅记录告警，不阻断）。"""
     if df is None or df.empty:
         return df
 
+    from qdata.quality.rules import check_frame_value_sanity, check_unit_ratios
+
+    for issue in check_frame_value_sanity(table, df, allow_empty=True):
+        logger.warning("数据质量 [%s]: %s", issue.code, issue.detail)
+
+    for issue in check_unit_ratios(df, min_fraction=0.0):
+        logger.warning("Unit mismatch [%s]: %s (%d rows)", issue.column or issue.code, issue.detail, issue.affected_rows)
+
     min_ratio_warn = 0.5
-
-    # --- OHLC 一致性 ---
-    has_ohlc = all(c in df.columns for c in ["open", "high", "low", "close"])
-    if has_ohlc:
-        h = df["high"].astype(float)
-        lv = df["low"].astype(float)
-        c = df["close"].astype(float)
-        bad_high_low = (h < lv).sum()
-        bad_high_close = (h < c).sum()
-        bad_close_low = (c < lv).sum()
-        bad_price = (c <= 0).sum()
-
-        if bad_high_low > 0:
-            logger.warning("数据质量: %s 行 high < low", bad_high_low)
-        if bad_high_close > 0:
-            logger.warning("数据质量: %s 行 high < close", bad_high_close)
-        if bad_close_low > 0:
-            logger.warning("数据质量: %s 行 close < low", bad_close_low)
-        if bad_price > 0:
-            logger.warning("数据质量: %s 行 close <= 0", bad_price)
-
-    # --- volume 零值检查 ---
     if "volume" in df.columns:
-        zero_vol = (df["volume"].astype(float) == 0).sum()
+        vol_num = pd.to_numeric(df["volume"], errors="coerce")
+        zero_vol = int((vol_num == 0).sum())
         if zero_vol > 0 and zero_vol > len(df) * min_ratio_warn:
             logger.warning("数据质量: %s/%s 行 volume=0", zero_vol, len(df))
 
-    # --- 估值业务规则 ---
     if schema:
-        for col in ("pe_ratio", "pb_ratio", "ps_ratio"):
+        for col in ("pe_ratio", "pe_ttm", "pb_ratio", "ps_ratio", "ps_ttm"):
             if col in df.columns:
                 vals = pd.to_numeric(df[col], errors="coerce")
-                valid = (vals > 0) & (vals < 0.5) | (vals > 500)
-                suspicious = valid.sum()
+                suspicious = int((((vals > 0) & (vals < 0.5)) | (vals > 500)).sum())
                 if suspicious > len(df) * min_ratio_warn:
-                    logger.warning(
-                        "数据质量: %s 中 %s/%s 行值异常",
-                        col,
-                        suspicious,
-                        len(df),
-                    )
+                    logger.warning("数据质量: %s 中 %s/%s 行值异常", col, suspicious, len(df))
         for col in ("roe", "roa"):
             if col in df.columns:
                 vals = pd.to_numeric(df[col], errors="coerce")
-                suspicious = (vals.abs() > 2).sum()
+                suspicious = int((vals.abs() > 2).sum())
                 if suspicious > len(df) * min_ratio_warn:
-                    logger.warning(
-                        "数据质量: %s 中 %s/%s 行 |值|>200%%",
-                        col,
-                        suspicious,
-                        len(df),
-                    )
-
-    # --- 单位乘数一致性检测（amount/元, market_cap/元, volume/股） ---
-    if "amount" in df.columns:
-        bad_amount = (df["amount"] > 0) & (df["amount"] < 1)
-        if bad_amount.any():
-            logger.warning(
-                "Unit mismatch: %d rows have amount < 1 (possible cents/milli 元)",
-                bad_amount.sum(),
-            )
-    if "market_cap" in df.columns:
-        bad_mcap = (df["market_cap"] > 0) & (df["market_cap"] < 1e4)
-        if bad_mcap.any():
-            logger.warning(
-                "Unit mismatch: %d rows have market_cap < 1e4 (possible 万元→元 mismatch)",
-                bad_mcap.sum(),
-            )
-    if "volume" in df.columns:
-        bad_vol = (df["volume"] > 0) & (df["volume"] < 100)
-        if bad_vol.any():
-            logger.warning(
-                "Unit mismatch: %d rows have volume < 100 (possible 手→股 mismatch)",
-                bad_vol.sum(),
-            )
+                    logger.warning("数据质量: %s 中 %s/%s 行 |值|>200%%", col, suspicious, len(df))
 
     return df
 

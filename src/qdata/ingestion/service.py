@@ -283,6 +283,7 @@ class IngestionService:
             gate = contract_gate(
                 merged.data, required=required, primary_key=tuple(contract.storage_key),
                 source_duplicates=merged.duplicates,
+                table=task.dataset,
             )
             outcome.gates.append(gate)
             self._record_gate(run_id, task.dataset, partition, gate)

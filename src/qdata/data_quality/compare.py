@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-import os
+import math
 import time
 from datetime import datetime
 from pathlib import Path
@@ -15,17 +15,7 @@ PROJECT_ROOT = str(_QDATA_PROJECT_ROOT)
 DEFAULT_OUTPUT_DIR = str(_QDATA_TEMP_VALIDATION_DIR)
 
 
-def _color(val: str, color: str) -> str:
-    codes = {
-        "red": "31",
-        "green": "32",
-        "yellow": "33",
-        "blue": "34",
-        "cyan": "36",
-        "bold": "1",
-    }
-    c = codes.get(color, "0")
-    return f"\033[{c}m{val}\033[0m"
+from ._format import colorize as _color
 
 
 def print_summary(summaries: list[ComparisonSummary]):
@@ -35,9 +25,8 @@ def print_summary(summaries: list[ComparisonSummary]):
         rate = s.pass_rate
         total = s.total_checks
         passed = s.passed_checks
-        failed = s.failed_checks
 
-        color = "green" if rate >= 0.99 else ("yellow" if rate >= 0.95 else "red")
+        color = "yellow" if math.isnan(rate) else ("green" if rate >= 0.99 else ("yellow" if rate >= 0.95 else "red"))
         print(f"\n  {_color('▸', 'cyan')} {label}: {_color(symbol, 'bold')}")
         print(f"    通过率: {_color(f'{rate:.2%}', color)}  ({passed}/{total})")
 
@@ -148,7 +137,7 @@ def run_compare(
         summary = compare_sources(results, config, symbol=sym)
         summaries.append(summary)
         rate = summary.pass_rate
-        color = "green" if rate >= 0.99 else ("yellow" if rate >= 0.95 else "red")
+        color = "yellow" if math.isnan(rate) else ("green" if rate >= 0.99 else ("yellow" if rate >= 0.95 else "red"))
         print(
             f"通过率: {_color(f'{rate:.2%}', color)} ({summary.passed_checks}/{summary.total_checks})"
         )
@@ -231,7 +220,11 @@ def compare_sources_cli(
     print(f"明细已保存: {csv_path}")
 
     total_failed = sum(s.failed_checks for s in summaries)
-    if total_failed == 0:
+    total_valid = sum(s.total_checks - s.missing_data_count for s in summaries)
+    non_comparable = sum(1 for s in summaries if not s.comparable)
+    if total_valid == 0 or non_comparable == len(summaries):
+        print(f"\n{_color('⚠ 无有效交叉比对项（可用数据源不足或无重叠日期）', 'yellow')}")
+    elif total_failed == 0:
         print(f"\n{_color('✓ 所有数据完全一致', 'green')}")
     else:
         print(f"\n{_color(f'⚠ 发现 {total_failed} 项差异，请检查报告', 'yellow')}")

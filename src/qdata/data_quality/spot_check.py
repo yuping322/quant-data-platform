@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import random
 import time
 from datetime import datetime, timedelta
@@ -149,17 +148,39 @@ def spot_check_index_coverage(
             "anomalies": ["无法获取成分股列表"],
         }
 
-    from qdata.core.config import MARKET_DATA_DIR
+    from qdata.data_quality._layout import (
+        get_market_data_dir,
+        is_internal_or_backup,
+        list_table_parquet_files,
+        natural_sort_key,
+    )
 
-    daily_dir = Path(MARKET_DATA_DIR) / "daily" / "stock_daily"
+    daily_dir = get_market_data_dir() / "daily" / "stock_daily"
     stored_symbols = set()
+    read_errors: list[str] = []
     if daily_dir.exists():
-        for p in daily_dir.glob(f"date={date}/part_*.parquet"):
-            try:
-                df = pd.read_parquet(p, columns=["symbol"])
-                stored_symbols.update(df["symbol"].dropna().unique().tolist())
-            except Exception:
-                pass
+        hive_dir = daily_dir / f"date={date}"
+        if hive_dir.is_dir():
+            for p in sorted(
+                (x for x in hive_dir.glob("*.parquet") if not is_internal_or_backup(x)),
+                key=natural_sort_key,
+            ):
+                try:
+                    df = pd.read_parquet(p, columns=["symbol"])
+                    stored_symbols.update(df["symbol"].dropna().astype(str).unique().tolist())
+                except Exception as exc:
+                    read_errors.append(f"{p.name}: {exc}")
+        else:
+            for p in list_table_parquet_files(daily_dir):
+                try:
+                    df = pd.read_parquet(p, columns=["symbol", "date"])
+                    ds = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                    sub = df.loc[ds == date, "symbol"]
+                    stored_symbols.update(sub.dropna().astype(str).unique().tolist())
+                except Exception as exc:
+                    read_errors.append(f"{p.name}: {exc}")
+    if read_errors:
+        anomalies.append(f"读取 stock_daily 分片失败 ({len(read_errors)}): {read_errors[:3]}")
 
     missing = [s for s in constituents if s not in stored_symbols]
     if missing:
@@ -256,7 +277,6 @@ def spot_check_extreme_symbols(
 
 
 def _print_section(sec: dict[str, Any]):
-    title = sec.get("title", "")
     anomalies = sec.get("anomalies", [])
     for a in anomalies:
         if "✓" in a:

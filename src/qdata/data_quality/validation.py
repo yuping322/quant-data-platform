@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -43,23 +42,13 @@ def _pick_sources(method: str) -> list[str]:
     return registry.get_qa_sources(method)
 
 
-def _color(val: str, color: str) -> str:
-    codes = {
-        "red": "31",
-        "green": "32",
-        "yellow": "33",
-        "blue": "34",
-        "cyan": "36",
-        "bold": "1",
-    }
-    c = codes.get(color, "0")
-    return f"\033[{c}m{val}\033[m"
+from ._format import colorize as _color
 
 
 def _print_section(title: str, lines: list[str], indent: str = "  "):
     print(f"\n{_color('▸', 'cyan')} {title}")
-    for l in lines:
-        print(f"{indent}{l}")
+    for line in lines:
+        print(f"{indent}{line}")
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +150,15 @@ def run_daily_validation(out_dir: Path) -> int:
         s.missing_data_count for sec in sections for s in sec.get("results", [])
     )
     total_val = total_checks - total_missing
-    rate = total_passed / total_val if total_val else 1.0
+    if total_val > 0:
+        rate = total_passed / total_val
+        rate_str = _color(f"{rate:.2%}", "green" if rate >= 0.95 else "yellow")
+    else:
+        rate = 0.0
+        rate_str = _color("N/A (无可比对项)", "yellow")
+        anomaly_count += 1
     print(f"\n{'=' * 60}")
-    print(
-        f"验证完成: {total_checks} 项检查, "
-        f"{_color(f'{rate:.2%}', 'green' if rate >= 0.95 else 'yellow')} 通过率"
-    )
+    print(f"验证完成: {total_checks} 项检查, {rate_str} 通过率")
     print(f"  异常: {anomaly_count} 只股票有问题")
     print(f"  数据缺失: {total_missing}")
     print(f"{'=' * 60}")
@@ -180,7 +172,6 @@ def run_weekly_validation(out_dir: Path) -> int:
     print(f"  每周全面数据质量验证 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"{'=' * 60}")
 
-    date = _guess_recent_date()
     anomaly_count = run_daily_validation(out_dir)  # includes daily checks
 
     # Historical anchor checks

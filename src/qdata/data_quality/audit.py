@@ -29,7 +29,7 @@ import pyarrow.parquet as pq
 
 from qdata.core.field_mapping import normalize_symbol as _norm_symbol
 from qdata.schemas import TABLES
-from qdata.core.config import MARKET_DATA_DIR, TEMP_AUDIT_DIR
+from qdata.core.config import TEMP_AUDIT_DIR
 
 _RENAME_HINTS: dict[str, str] = {
     "pe": "pe_ratio", "pe_ttm": "pe_ratio", "pb": "pb_ratio",
@@ -57,7 +57,7 @@ class TableAudit:
     def status(self) -> str:
         if self.skipped: return "SKIP"
         if not self.issues: return "OK"
-        if all(i.fix_applied for i in self.issues if i.fixable): return "FIXED"
+        if all(i.fix_applied for i in self.issues): return "FIXED"
         return "ISSUES"
 
 
@@ -102,11 +102,11 @@ def _check_date_type(issues: list[Issue], table: str, partition: str,
             continue
         idx = pf.schema_arrow.get_field_index(col)
         t = str(pf.schema_arrow.field(idx).type) if idx >= 0 else ""
-        if "timestamp" in t:
+        if not t.startswith("date32"):
             drift.append((col, t))
     if drift:
         issues.append(Issue(table, partition, "date_type", "medium",
-                            f"{len(drift)} cols timestamp→date32: {drift[:2]}",
+                            f"{len(drift)} cols non-date32→date32: {drift[:2]}",
                             fixable=True, before=drift))
 
 
@@ -133,14 +133,26 @@ def _check_symbol(issues: list[Issue], table: str, partition: str, df: pd.DataFr
 
 
 def _check_stale(issues: list[Issue], table: str, partition: str,
-                 freq: str, today: datetime) -> None:
+                 freq: str, today: datetime, ppath: Path | None = None,
+                 storage_layer: str = "daily") -> None:
+    if storage_layer in ("macro", "meta"):
+        return
+    if ppath is not None and ppath.parent.name in ("macro", "meta"):
+        return
+    latest_d = None
     try:
-        lag = (today - datetime.strptime(partition, "%Y-%m-%d")).days
-    except ValueError: return
+        latest_d = datetime.strptime(partition, "%Y-%m-%d").date()
+    except ValueError:
+        if ppath is not None:
+            from qdata.data_quality._layout import extract_latest_date_from_file
+            latest_d = extract_latest_date_from_file(ppath)
+    if latest_d is None:
+        return
+    lag = (today.date() - latest_d).days
     thresh = 30 if freq == "daily" else 90
     if lag > thresh:
         issues.append(Issue(table, partition, "stale_data", "medium",
-                            f"latest partition {lag}d old (> {thresh}d)", fixable=False))
+                            f"latest date {latest_d} is {lag}d old (> {thresh}d)", fixable=False))
 
 
 def _check_empty(issues: list[Issue], table: str, partition: str, rows: int) -> None:
@@ -169,17 +181,63 @@ def audit_partition(table: str, meta: Any, partition: str,
     rows = pf.metadata.num_rows if pf.metadata else 0
     sd: dict[str, str] = meta.schema
 
+    from qdata.data_quality.value_rules import (
+        check_frame_value_sanity,
+        check_parquet_physical_health,
+        check_primary_key_duplicates,
+    )
+
     _check_empty(issues, table, partition, rows)
     _check_schema(issues, table, partition, cols, sd)
     _check_renames(issues, table, partition, cols, sd)
     _check_date_type(issues, table, partition, pf, sd)
     _check_source(cols, sd, issues, table, partition)
-    if is_latest: _check_stale(issues, table, partition, meta.frequency, today)
-    if is_first and rows > 0:
+    for ph in check_parquet_physical_health(ppath):
+        if ph.code != "unreadable":
+            issues.append(
+                Issue(
+                    table,
+                    partition,
+                    ph.code,
+                    "high" if ph.severity == "critical" else "medium",
+                    ph.detail,
+                    fixable=(ph.code == "non_zstd_compression"),
+                )
+            )
+    if is_latest:
+        _check_stale(
+            issues,
+            table,
+            partition,
+            meta.frequency,
+            today,
+            ppath=ppath,
+            storage_layer=getattr(meta, "storage_layer", "daily"),
+        )
+    if (is_first or is_latest) and rows > 0:
         try:
-            df = pf.read(columns=None).to_pandas().head(5000)
-            _check_symbol(issues, table, partition, df)
-        except Exception: pass
+            df = pf.read(columns=None).to_pandas()
+            _check_symbol(issues, table, partition, df.head(5000))
+            pk_cols = tuple(getattr(meta, "primary_key", ()) or ())
+            for dup_issue in check_primary_key_duplicates(table, df, pk_cols):
+                issues.append(
+                    Issue(table, partition, dup_issue.code, "high", dup_issue.detail, fixable=False)
+                )
+            for val_issue in check_frame_value_sanity(table, df, allow_empty=True):
+                issues.append(
+                    Issue(
+                        table,
+                        partition,
+                        val_issue.code,
+                        "high" if val_issue.severity == "critical" else "medium",
+                        val_issue.detail,
+                        fixable=False,
+                    )
+                )
+        except Exception as exc:
+            issues.append(
+                Issue(table, partition, "read_error", "high", f"failed reading rows: {exc}", fixable=False)
+            )
     return issues
 
 
@@ -208,27 +266,54 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
                               before=list(renames.keys()), after=list(renames.values()),
                               timestamp=ts, path=str(ppath))); fixes += 1
 
-    # symbol
+    spec = TABLES.get_or_none(table)
+    schema_def = spec.schema if spec is not None else {}
+
+    # symbol (safe on special non-stock codes like 99SAQ2.SH)
     if any(i.check == "symbol_format" and not i.fix_applied for i in issues) and "symbol" in df.columns:
-        df["symbol"] = df["symbol"].map(lambda s: _norm_symbol(s) if isinstance(s, str) and s.strip() else s)
+        def _safe_norm(val: Any) -> Any:
+            if not isinstance(val, str) or not val.strip():
+                return val
+            try:
+                return _norm_symbol(val)
+            except (ValueError, TypeError):
+                return val
+
+        df["symbol"] = df["symbol"].map(_safe_norm)
         audit_log.append(dict(table=table, partition=partition, fix_type="symbol_normalize",
                               before="raw", after="normalized", timestamp=ts, path=str(ppath))); fixes += 1
 
-    # date32
+    # date32 (convert ALL schema 'date' columns regardless of timestamp/string/int64)
     if any(i.check == "date_type" and not i.fix_applied for i in issues):
-        for c in ("date", "trade_date"):
-            if c in df.columns and pd.api.types.is_datetime64_any_dtype(df[c]):
-                df[c] = df[c].dt.date; fixes += 1
-        if fixes: audit_log.append(dict(table=table, partition=partition, fix_type="date_to_date32",
-                                        before="timestamp", after="date32", timestamp=ts, path=str(ppath)))
+        date_cols = [c for c, t in schema_def.items() if t == "date" and c in df.columns] or [
+            c for c in ("date", "trade_date") if c in df.columns
+        ]
+        date_fixed: list[str] = []
+        for c in date_cols:
+            parsed = pd.to_datetime(df[c], errors="coerce")
+            if parsed.notna().any() or df[c].isna().all():
+                df[c] = parsed.dt.date
+                date_fixed.append(c)
+        if date_fixed:
+            fixes += len(date_fixed)
+            audit_log.append(dict(table=table, partition=partition, fix_type="date_to_date32",
+                                  before=date_fixed, after="date32", timestamp=ts, path=str(ppath)))
 
-    # drop pollution
+    # drop pollution (never drop canonical _source if registered in table schema)
     if any(i.check in ("_source_pollution", "extra_columns") and not i.fix_applied for i in issues):
-        drop = [c for c in df.columns if c == "_source" or c.endswith(("_new", "_x", "_y"))]
+        drop = [
+            c for c in df.columns
+            if (c == "_source" and "_source" not in schema_def) or c.endswith(("_new", "_x", "_y"))
+        ]
         if drop:
             df = df.drop(columns=drop)
             audit_log.append(dict(table=table, partition=partition, fix_type="drop_pollution",
                                   before=drop, after="[removed]", timestamp=ts, path=str(ppath))); fixes += 1
+
+    # re-compress non-ZSTD shards
+    if any(i.check == "non_zstd_compression" and not i.fix_applied for i in issues):
+        audit_log.append(dict(table=table, partition=partition, fix_type="recompress_zstd",
+                              before="non-zstd", after="zstd", timestamp=ts, path=str(ppath))); fixes += 1
 
     # add missing cols
     missing = set()
@@ -253,7 +338,7 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
 
     for i in issues:
         if i.check in ("column_rename", "symbol_format", "_source_pollution",
-                       "extra_columns", "missing_columns", "date_type"):
+                       "extra_columns", "missing_columns", "date_type", "non_zstd_compression"):
             i.fix_applied = True
     return fixes
 
@@ -313,11 +398,17 @@ def audit_tables(table_names: list[str], *, do_fix: bool = False,
     return audits, audit_log
 
 _store: Any = None
+_store_dir: Path | None = None
 def _get_store():
-    global _store
-    if _store is None:
+    global _store, _store_dir
+    import qdata.core.config as qcfg
+    active_dir = Path(qcfg.MARKET_DATA_DIR)
+    if _store is not None and _store_dir is None:
+        return _store
+    if _store is None or _store_dir != active_dir:
         from qdata.core.store.manager import StoreManager
-        _store = StoreManager(MARKET_DATA_DIR, table_registry=TABLES)
+        _store = StoreManager(active_dir, table_registry=TABLES)
+        _store_dir = active_dir
     return _store
 
 

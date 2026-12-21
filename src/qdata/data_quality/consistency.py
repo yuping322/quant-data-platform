@@ -16,10 +16,10 @@ ANCHOR_DATES = ["2018-01-02", "2020-01-02", "2022-01-04", "2024-01-02"]
 def check_historical_consistency(
     symbols: list[str],
     sources: list[str],
-    method: str = "get_stock_daily",
+    method: str = "stock_daily",
     anchor_dates: list[str] | None = None,
 ) -> dict[str, Any]:
-    config_ctor = ALL_CONFIGS.get(method)
+    config_ctor = ALL_CONFIGS.get(method) or ALL_CONFIGS.get(method.removeprefix("get_"))
     if config_ctor is None:
         return {"error": f"Unknown method '{method}'", "results": {}}
     config = config_ctor()
@@ -46,7 +46,7 @@ def check_historical_consistency(
                     if isinstance(df.index, pd.DatetimeIndex):
                         df = df.reset_index()
                     date_col = _find_date_col(df)
-                    if date_col and ad in df[date_col].astype(str).values:
+                    if date_col and ad in df[date_col].astype(str).str[:10].values:
                         has_data = True
                         break
 
@@ -90,10 +90,11 @@ def check_timeseries_correlation(
         if close_a in merged.columns and close_b in merged.columns:
             corr = merged[close_a].corr(merged[close_b])
             n_points = len(merged)
+            valid_corr = not pd.isna(corr)
             correlations[f"{sa} vs {sb}"] = {
-                "pearson_r": round(corr, 6),
+                "pearson_r": round(float(corr), 6) if valid_corr else None,
                 "n_overlap": n_points,
-                "pass": corr >= 0.999,
+                "pass": bool(valid_corr and float(corr) >= 0.999),
             }
 
     return {

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from qdata.data_quality._layout import get_market_data_dir, list_table_parquet_files
 
 logger = logging.getLogger(__name__)
 
@@ -27,23 +28,16 @@ def get_index_constituents(index_symbol: str, date: str) -> list[str]:
 
 
 def get_all_stock_symbols() -> list[str]:
-    symbols = set()
-    try:
-        from qdata.core.config import MARKET_DATA_DIR
-
-        from qdata.core.store.parquet import is_valid_parquet_file
-
-        daily_dir = Path(MARKET_DATA_DIR) / "daily" / "stock_daily"
-        if daily_dir.exists():
-            coarse = sorted(f for f in daily_dir.glob("*.parquet") if is_valid_parquet_file(f))
-            files = coarse if coarse else sorted(
-                f for f in daily_dir.glob("date=*/*.parquet") if is_valid_parquet_file(f)
-            )
-            for p in files:
-                df = pd.read_parquet(p, columns=["symbol"])
-                symbols.update(df["symbol"].dropna().unique().tolist())
-    except Exception:
-        pass
+    symbols: set[str] = set()
+    daily_dir = get_market_data_dir() / "daily" / "stock_daily"
+    if not daily_dir.exists():
+        return []
+    for p in list_table_parquet_files(daily_dir):
+        try:
+            df = pd.read_parquet(p, columns=["symbol"])
+            symbols.update(df["symbol"].dropna().astype(str).unique().tolist())
+        except Exception as e:
+            logger.warning("Skipping unreadable shard %s: %s", p, e)
     return sorted(symbols)
 
 

@@ -125,9 +125,12 @@ class ComparisonConfig:
             label="估值数据",
             fields={
                 "pe_ratio": FieldRule(rel_tol=0.05, label="PE(TTM)"),
+                "pe_ttm": FieldRule(rel_tol=0.05, label="PE(TTM)"),
                 "pb_ratio": FieldRule(rel_tol=0.03, label="PB"),
                 "ps_ratio": FieldRule(rel_tol=0.05, label="PS(TTM)"),
+                "ps_ttm": FieldRule(rel_tol=0.05, label="PS(TTM)"),
                 "pcf_ratio": FieldRule(rel_tol=0.05, label="PCF(TTM)"),
+                "pcf_ttm": FieldRule(rel_tol=0.05, label="PCF(TTM)"),
                 "market_cap": FieldRule(rel_tol=0.03, label="总市值"),
                 "circulating_market_cap": FieldRule(rel_tol=0.03, label="流通市值"),
                 "peTTM": FieldRule(rel_tol=0.05, label="PE(TTM) [BS]"),
@@ -358,16 +361,29 @@ def compare_sources(
             if date_col_a is None or date_col_b is None:
                 continue
 
-            merged = df_a.merge(
-                df_b,
-                on=date_col_a,
+            from ._layout import coerce_to_date
+
+            left = df_a.copy()
+            right = df_b.copy()
+            left["_cmp_date"] = left[date_col_a].map(
+                lambda v: d.isoformat() if (d := coerce_to_date(v)) is not None else str(v)
+            )
+            right["_cmp_date"] = right[date_col_b].map(
+                lambda v: d.isoformat() if (d := coerce_to_date(v)) is not None else str(v)
+            )
+            left = left.drop_duplicates(subset=["_cmp_date"], keep="last")
+            right = right.drop_duplicates(subset=["_cmp_date"], keep="last")
+
+            merged = left.merge(
+                right,
+                on="_cmp_date",
                 suffixes=(f"_{sa}", f"_{sb}"),
                 how="outer",
                 indicator=True,
             )
 
             for _, row in merged.iterrows():
-                date_val = str(row[date_col_a]) if pd.notna(row[date_col_a]) else "?"
+                date_val = str(row["_cmp_date"]) if pd.notna(row["_cmp_date"]) else "?"
 
                 for field_name, rule in config.fields.items():
                     col_a = f"{field_name}_{sa}"
@@ -398,8 +414,8 @@ def compare_sources(
                         Discrepancy(
                             symbol=symbol,
                             date=date_val,
-                            field=field,
-                            field_label=rule.label or field,
+                            field=field_name,
+                            field_label=rule.label or field_name,
                             source_a=sa,
                             source_b=sb,
                             value_a=f_a,

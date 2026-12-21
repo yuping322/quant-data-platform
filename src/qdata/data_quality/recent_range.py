@@ -9,33 +9,96 @@ from pathlib import Path
 import pandas as pd
 
 from qdata.core.config import MARKET_DATA_DIR
+from qdata.data_quality._layout import list_table_parquet_files
+from qdata.data_quality.value_rules import check_frame_value_sanity
 
 
 def _expected_dates(start: str, end: str, source_root: Path) -> list[str]:
-    cal = source_root / "tushare" / "trade_cal" / "all.parquet"
-    if cal.exists():
+    candidates = [
+        source_root / "tushare" / "trade_cal" / "all.parquet",
+        Path(MARKET_DATA_DIR) / "meta" / "trade_calendar.parquet",
+        Path(MARKET_DATA_DIR) / "meta" / "trade_calendar" / "all.parquet",
+    ]
+    for cal in candidates:
+        if not cal.exists():
+            continue
         frame = pd.read_parquet(cal)
-        frame["trade_date"] = pd.to_datetime(frame["trade_date"], errors="coerce")
-        frame = frame[
-            (frame["trade_date"] >= pd.Timestamp(start))
-            & (frame["trade_date"] <= pd.Timestamp(end))
-            & (frame["is_open"] == 1)
-        ]
-        return sorted(frame["trade_date"].dt.strftime("%Y-%m-%d").unique())
+        dcol = "date" if "date" in frame.columns else ("trade_date" if "trade_date" in frame.columns else None)
+        if dcol is None:
+            continue
+        dt_series = pd.to_datetime(frame[dcol], errors="coerce")
+        mask = (dt_series >= pd.Timestamp(start)) & (dt_series <= pd.Timestamp(end))
+        if "is_open" in frame.columns:
+            mask &= frame["is_open"].astype(int) == 1
+        dates = sorted(dt_series[mask].dt.strftime("%Y-%m-%d").dropna().unique())
+        if dates:
+            return dates
     return [d.strftime("%Y-%m-%d") for d in pd.bdate_range(start, end)]
 
 
-def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
-    from qdata.core.store.parquet import is_valid_parquet_file
+def _load_date_frames(
+    root: Path, start: str, end: str
+) -> tuple[dict[str, Path], list[tuple[str, Path, pd.DataFrame]], list[str]]:
+    files: dict[str, Path] = {}
+    date_frames: list[tuple[str, Path, pd.DataFrame]] = []
+    bad_files: list[str] = []
+    if not root.exists():
+        return files, date_frames, bad_files
 
-    root = MARKET_DATA_DIR / "daily" / table
-    files = {
+    hive_files = {
         p.parent.name.split("=", 1)[-1]: p
         for p in root.glob("date=*/data.parquet")
         if start <= p.parent.name.split("=", 1)[-1] <= end
-    } if root.exists() else {}
+    }
+    if hive_files:
+        for d_str, path in sorted(hive_files.items()):
+            try:
+                files[d_str] = path
+                date_frames.append((d_str, path, pd.read_parquet(path)))
+            except Exception as exc:
+                bad_files.append(f"{path}: {exc}")
+        return files, date_frames, bad_files
+
+    grouped: dict[str, list[tuple[Path, pd.DataFrame]]] = {}
+    for cpath in list_table_parquet_files(root):
+        try:
+            cframe = pd.read_parquet(cpath)
+            if cframe.empty or "date" not in cframe.columns:
+                continue
+            ds = pd.to_datetime(cframe["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            mask = (ds >= start) & (ds <= end)
+            sub = cframe[mask].copy()
+            if sub.empty:
+                continue
+            sub["_dstr"] = ds[mask]
+            for d_val, grp in sub.groupby("_dstr"):
+                d_key = str(d_val)
+                files[d_key] = cpath
+                grouped.setdefault(d_key, []).append((cpath, grp.drop(columns=["_dstr"])))
+        except Exception as exc:
+            bad_files.append(f"{cpath}: {exc}")
+    for d_key in sorted(grouped):
+        parts = grouped[d_key]
+        merged_df = (
+            parts[0][1]
+            if len(parts) == 1
+            else pd.concat([g for _, g in parts], ignore_index=True)
+        )
+        date_frames.append((d_key, parts[-1][0], merged_df))
+    return files, date_frames, bad_files
+
+
+def _scan_table_with_frames(
+    table: str,
+    start: str,
+    end: str,
+    expected: list[str],
+    *,
+    market_root: Path | None = None,
+) -> tuple[dict, dict[str, pd.DataFrame]]:
+    root = (Path(market_root) if market_root is not None else Path(MARKET_DATA_DIR)) / "daily" / table
+    files, date_frames, bad_files = _load_date_frames(root, start, end)
     bad_dates: list[str] = []
-    bad_files: list[str] = []
     null_pk = 0
     duplicate_pk = 0
     rows = 0
@@ -44,45 +107,23 @@ def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
     adjust_by_date: dict[str, dict[str, int]] = {}
     field_nonnull: dict[str, int] = {}
     value_anomalies = 0
+    frames_by_date: dict[str, pd.DataFrame] = {}
 
-    date_frames: list[tuple[str, Path, pd.DataFrame]] = []
-    if files:
-        for date, path in sorted(files.items()):
-            try:
-                date_frames.append((date, path, pd.read_parquet(path)))
-            except Exception as exc:
-                bad_files.append(f"{path}: {exc}")
-    elif root.exists():
-        for cpath in sorted(p for p in root.glob("*.parquet") if is_valid_parquet_file(p)):
-            try:
-                cframe = pd.read_parquet(cpath)
-                if cframe.empty or "date" not in cframe.columns:
-                    continue
-                ds = pd.to_datetime(cframe["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-                mask = (ds >= start) & (ds <= end)
-                sub = cframe[mask].copy()
-                if sub.empty:
-                    continue
-                sub["_dstr"] = ds[mask]
-                for d_val, grp in sub.groupby("_dstr"):
-                    files[str(d_val)] = cpath
-                    date_frames.append((str(d_val), cpath, grp.drop(columns=["_dstr"])))
-            except Exception as exc:
-                bad_files.append(f"{cpath}: {exc}")
-
-    for date, path, frame in sorted(date_frames, key=lambda x: x[0]):
+    for date_str, path, frame in sorted(date_frames, key=lambda x: x[0]):
         try:
+            frames_by_date[date_str] = frame
             rows += len(frame)
-            rows_by_date[date] = len(frame)
+            rows_by_date[date_str] = len(frame)
             if "date" in frame.columns:
                 actual = pd.to_datetime(frame["date"], errors="coerce")
-                bad_dates.append(date) if ((actual.dt.strftime("%Y-%m-%d") != date) | actual.isna()).any() else None
+                if ((actual.dt.strftime("%Y-%m-%d") != date_str) | actual.isna()).any():
+                    bad_dates.append(date_str)
             if "symbol" in frame.columns:
-                symbols_by_date[date] = int(frame["symbol"].nunique())
+                symbols_by_date[date_str] = int(frame["symbol"].nunique())
             if table == "stock_daily":
                 pk = [c for c in ["symbol", "date", "adjust"] if c in frame.columns]
                 if "adjust" in frame.columns:
-                    adjust_by_date[date] = {
+                    adjust_by_date[date_str] = {
                         str(k): int(v) for k, v in frame["adjust"].fillna("<null>").value_counts().items()
                     }
             elif table == "stock_valuation":
@@ -111,20 +152,20 @@ def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
                 for col in ("open", "high", "low", "close", "volume", "amount"):
                     if col in frame.columns:
                         value_anomalies += int((pd.to_numeric(frame[col], errors="coerce") < 0).sum())
+            for issue in check_frame_value_sanity(table, frame):
+                if issue.severity == "critical":
+                    value_anomalies += 1
         except Exception as exc:
             bad_files.append(f"{path}: {exc}")
     missing_dates = sorted(set(expected) - set(files))
-    # A partition with only a handful of symbols is not a complete market-day
-    # partition. This catches accidental smoke-test rows in an otherwise full
-    # historical range (the expected universe is ~5.5k symbols/day here).
     partial_dates = sorted(
-        date for date, count in symbols_by_date.items() if count < 1000
+        d for d, count in symbols_by_date.items() if count < 1000
     )
     coverage = {
         col: round(100 * count / rows, 2) if rows else 0.0
         for col, count in field_nonnull.items()
     }
-    return {
+    report = {
         "table": table,
         "rows": rows,
         "partitions": len(files),
@@ -144,6 +185,12 @@ def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
         "negative_numeric_values": value_anomalies,
         "structurally_usable": bool(files) and not bad_files and not bad_dates and null_pk == 0 and duplicate_pk == 0 and value_anomalies == 0,
     }
+    return report, frames_by_date
+
+
+def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
+    report, _ = _scan_table_with_frames(table, start, end, expected)
+    return report
 
 
 def verify_recent_range(
@@ -151,35 +198,46 @@ def verify_recent_range(
     end: str,
     source_root: str | Path = "/Users/yuping/.short-alpha-admission/shared/qsearch-data",
     output: str | Path | None = None,
+    *,
+    market_root: Path | None = None,
 ) -> dict:
     expected = _expected_dates(start, end, Path(source_root))
+    daily_report, daily_frames = _scan_table_with_frames(
+        "stock_daily", start, end, expected, market_root=market_root
+    )
+    val_report, val_frames = _scan_table_with_frames(
+        "stock_valuation", start, end, expected, market_root=market_root
+    )
     result = {
         "range": [start, end],
         "expected_trading_days": expected,
         "tables": {
-            table: _scan_table(table, start, end, expected)
-            for table in ("stock_daily", "stock_valuation")
+            "stock_daily": daily_report,
+            "stock_valuation": val_report,
         },
     }
-    # Verify the intended daily join between raw prices and valuation rows.
-    # Only the raw/unadjusted price view participates in this join.
-    daily_root = MARKET_DATA_DIR / "daily"
     join_by_date: dict[str, dict[str, int]] = {}
-    for date in sorted(
-        set(result["tables"]["stock_daily"]["rows_by_date"])
-        & set(result["tables"]["stock_valuation"]["rows_by_date"])
-    ):
+    for date_str in sorted(set(daily_frames) & set(val_frames)):
         try:
-            prices = pd.read_parquet(daily_root / "stock_daily" / f"date={date}" / "data.parquet")
-            values = pd.read_parquet(daily_root / "stock_valuation" / f"date={date}" / "data.parquet")
+            prices = daily_frames[date_str]
+            values = val_frames[date_str]
+            if "adjust" in prices.columns:
+                prices_raw = prices.loc[prices["adjust"].eq("none")]
+            else:
+                prices_raw = prices
             price_keys = set(
                 zip(
-                    prices.loc[prices["adjust"].eq("none"), "symbol"],
-                    prices.loc[prices["adjust"].eq("none"), "date"].astype(str),
+                    prices_raw["symbol"].astype(str),
+                    pd.to_datetime(prices_raw["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
                 )
             )
-            value_keys = set(zip(values["symbol"], values["date"].astype(str)))
-            join_by_date[date] = {
+            value_keys = set(
+                zip(
+                    values["symbol"].astype(str),
+                    pd.to_datetime(values["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
+                )
+            )
+            join_by_date[date_str] = {
                 "price_rows": len(price_keys),
                 "valuation_rows": len(value_keys),
                 "matched_rows": len(price_keys & value_keys),
@@ -187,7 +245,7 @@ def verify_recent_range(
                 "valuation_only": len(value_keys - price_keys),
             }
         except Exception as exc:
-            join_by_date[date] = {"error": str(exc)}
+            join_by_date[date_str] = {"error": str(exc)}
     result["daily_join"] = {
         "by_date": join_by_date,
         "all_dates_exact": bool(join_by_date)

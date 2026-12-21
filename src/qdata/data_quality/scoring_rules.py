@@ -4,7 +4,6 @@ import os
 import time
 from collections import defaultdict
 from datetime import date, datetime
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -26,14 +25,29 @@ from .symbols import get_random_symbols
 # ---------------------------------------------------------------------------
 
 
+def _resolve_pk(table_name: str, fallback: dict[str, str]) -> str:
+    try:
+        from qdata.schemas import get_table_schema
+
+        schema = get_table_schema(table_name)
+        if schema is not None and schema.primary_key:
+            return ", ".join(schema.primary_key)
+    except Exception:
+        pass
+    return fallback.get(table_name, "-")
+
+
+from qdata.core.market_rules import board_limit_threshold as _board_limit_threshold
+
+
 def score_completeness() -> dict[str, Any]:
     """Score 1: 完整性 — 检查本地 Parquet 存储的覆盖率.
 
     数据来源: 读取本地缓存文件 (data_cache/market_data/)
     """
-    from qdata.core.config import MARKET_DATA_DIR
+    from qdata.data_quality._layout import get_market_data_dir
 
-    base = Path(MARKET_DATA_DIR)
+    base = get_market_data_dir()
 
     results: dict[str, Any] = {}
 
@@ -190,262 +204,45 @@ def score_completeness() -> dict[str, Any]:
 
     # 检测 token 是否配置
     source_available = {}
-    for src, (env_var, desc) in _SOURCE_PARAMS.items():
+    for src, (env_var, _desc) in _SOURCE_PARAMS.items():
         if env_var:
             source_available[src] = _check_token(env_var)
         else:
             source_available[src] = True  # 不需要 token 的默认可用
 
-    # Daily partitioned tables
-    daily_dir = base / "daily"
-    if daily_dir.exists():
-        for table_dir in sorted(daily_dir.iterdir()):
-            if not table_dir.is_dir():
-                continue
-            table_name = table_dir.name
-            from qdata.core.store.parquet import is_valid_parquet_file
+    # Scan all 5 data lake layers via unified _layout SSoT (daily/quarterly/event/macro/meta)
+    from qdata.data_quality._layout import (
+        DEFAULT_DATE_COLS,
+        discover_lake_tables,
+        list_table_parquet_files,
+    )
 
-            date_dirs = sorted(table_dir.glob("date=*"))
-            coarse_files = sorted(
-                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
-            )
-            total_dates = len(date_dirs)
-            total_symbols = set()
-            total_rows = 0
-            min_date = None
-            max_date = None
-            all_columns: list[str] = []
-            null_rates: dict[str, float] = {}
+    for layer, table_name, tpath in discover_lake_tables(base):
+        files = list_table_parquet_files(tpath)
+        total_symbols: set[str] = set()
+        total_rows = 0
+        min_date = None
+        max_date = None
+        all_columns: list[str] = []
+        null_rates: dict[str, dict[str, Any]] = {}
+        seen_dates: set[str] = set()
+        corrupt_files: list[str] = []
 
-            # Sample dates for speed: read first 5 + last 5 (plus coarse parquet files)
-            sample_dates = (
-                date_dirs[:5] + date_dirs[-5:] if len(date_dirs) > 10 else date_dirs
-            )
-            candidate_files = []
-            for dd in sample_dates:
-                parts = [p for p in dd.glob("*.parquet") if is_valid_parquet_file(p)]
-                if parts:
-                    candidate_files.append(parts[0])
-            if coarse_files:
-                sample_coarse = (
-                    coarse_files[:3] + coarse_files[-3:]
-                    if len(coarse_files) > 6
-                    else coarse_files
-                )
-                candidate_files.extend(sample_coarse)
-                if total_dates == 0:
-                    seen_dates = set()
-                    for cf in coarse_files:
-                        try:
-                            dcol = pd.read_parquet(cf, columns=["date"])["date"]
-                            seen_dates.update(dcol.dropna().astype(str).str[:10].unique())
-                        except Exception:
-                            pass
-                    total_dates = len(seen_dates)
-            sample_files = []
-            for p in candidate_files:
-                try:
-                    sample_files.append(p)
-                    # Read full file first, then check column existence
-                    # to handle schema drift (old partitions missing 'date' column)
-                    df = pd.read_parquet(p)
-                    total_rows += len(df)
-                    if "symbol" in df.columns:
-                        total_symbols.update(df["symbol"].dropna().unique())
-                    if "date" in df.columns:
-                        dates = pd.to_datetime(df["date"], errors="coerce").dropna()
-                        if len(dates):
-                            d_min = dates.min()
-                            d_max = dates.max()
-                            if min_date is None or d_min < min_date:
-                                min_date = d_min
-                            if max_date is None or d_max > max_date:
-                                max_date = d_max
-                except Exception:
-                    pass
+        sample_files = files[:3] + files[-3:] if len(files) > 6 else files
+        pkey = "report_date" if layer == "quarterly" else "date"
+        date_candidates = (pkey,) + tuple(c for c in DEFAULT_DATE_COLS if c != pkey)
 
-            # Calculate null rates and collect all columns from sample files
-            if sample_files:
-                try:
-                    for pf in sample_files[:3]:  # Sample up to 3 files for null rates
-                        sample_df = pd.read_parquet(pf)
-                        if not all_columns:
-                            all_columns = list(sample_df.columns)
-
-                        # Determine field categories based on schema
-                        required_fields, optional_fields, missing_fields = (
-                            _get_field_categories(table_name, list(sample_df.columns))
-                        )
-
-                        for col in sample_df.columns:
-                            null_count = sample_df[col].isna().sum()
-                            rate = round(null_count / len(sample_df) * 100, 2)
-                            is_optional = col in optional_fields
-                            # Aggregate null rates across files (keep the higher rate for consistency)
-                            if col in null_rates:
-                                existing = null_rates[col]["rate"]
-                                null_rates[col] = {
-                                    "rate": max(existing, rate),
-                                    "optional": is_optional,
-                                }
-                            else:
-                                null_rates[col] = {
-                                    "rate": rate,
-                                    "optional": is_optional,
-                                }
-                except Exception:
-                    pass
-
-            table_stats[table_name] = {
-                "type": "daily",
-                "dates": total_dates,
-                "symbols": len(total_symbols),
-                "rows": total_rows,
-                "min_date": str(min_date.date()) if min_date else None,
-                "max_date": str(max_date.date()) if max_date else None,
-                "primary_key": _PRIMARY_KEYS.get(table_name, "-"),
-                "null_rates": null_rates,
-                "columns": all_columns,
-                "fill_cmd": _FILL_CMD_MAP.get(
-                    table_name, "uv run analysis-v2 data staged"
-                ),
-                "cache_path": str(table_dir.relative_to(base)),
-            }
-
-    # Meta tables (supports both flat files and partitioned directories)
-    meta_dir = base / "meta"
-    if meta_dir.exists():
-        for f in sorted(meta_dir.glob("*.parquet")):
-            table_name = f.stem
+        for p in sample_files:
             try:
-                df = pd.read_parquet(f)
-                null_rates = {}
-                required_fields, optional_fields, missing_fields = (
-                    _get_field_categories(table_name, list(df.columns))
-                )
-                for col in df.columns:
-                    null_count = df[col].isna().sum()
-                    rate = round(null_count / len(df) * 100, 2)
-                    is_optional = col in optional_fields
-                    null_rates[col] = {"rate": rate, "optional": is_optional}
-                table_stats[table_name] = {
-                    "type": "meta",
-                    "rows": len(df),
-                    "cols": len(df.columns),
-                    "null_rates": null_rates,
-                    "columns": list(df.columns),
-                    "primary_key": _PRIMARY_KEYS.get(table_name, "-"),
-                    "min_date": None,
-                    "max_date": None,
-                    "fill_cmd": _FILL_CMD_MAP.get(
-                        table_name, "uv run analysis-v2 data staged"
-                    ),
-                    "cache_path": str(f.relative_to(base)),
-                }
-            except Exception:
-                pass
-        for table_dir in sorted(meta_dir.iterdir()):
-            if not table_dir.is_dir():
-                continue
-            table_name = table_dir.name
-            if table_name in table_stats:
-                continue
-            partition_dirs = sorted(table_dir.glob("*=*"))
-            total_rows = 0
-            null_rates = {}
-            all_columns = []
-            for d in partition_dirs[:3]:
-                try:
-                    parts = list(d.glob("*.parquet"))
-                    if parts:
-                        df = pd.read_parquet(parts[0])
-                        total_rows += len(df)
-                        if not all_columns:
-                            all_columns = list(df.columns)
-                        if not null_rates:
-                            required_fields, optional_fields, missing_fields = (
-                                _get_field_categories(table_name, list(df.columns))
-                            )
-                            for col in df.columns:
-                                null_count = df[col].isna().sum()
-                                rate = round(null_count / len(df) * 100, 2)
-                                is_optional = col in optional_fields
-                                null_rates[col] = {
-                                    "rate": rate,
-                                    "optional": is_optional,
-                                }
-                except Exception:
-                    pass
-            table_stats[table_name] = {
-                "type": "meta",
-                "rows": total_rows,
-                "partitions": len(partition_dirs),
-                "null_rates": null_rates,
-                "columns": all_columns,
-                "primary_key": _PRIMARY_KEYS.get(table_name, "-"),
-                "min_date": None,
-                "max_date": None,
-                "fill_cmd": _FILL_CMD_MAP.get(
-                    table_name, "uv run analysis-v2 data staged"
-                ),
-                "cache_path": str(table_dir.relative_to(base)),
-            }
-
-    # Quarterly tables (partitioned: quarterly/{table}/report_date=YYYY-MM-DD/data.parquet)
-    q_dir = base / "quarterly"
-    if q_dir.exists():
-        for table_dir in sorted(q_dir.iterdir()):
-            if not table_dir.is_dir():
-                continue
-            table_name = table_dir.name
-            from qdata.core.store.parquet import is_valid_parquet_file
-
-            date_dirs = sorted(table_dir.glob("report_date=*"))
-            coarse_files = sorted(
-                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
-            )
-            total_dates = len(date_dirs)
-            total_symbols = set()
-            total_rows = 0
-            min_date = None
-            max_date = None
-            null_rates: dict[str, float] = {}
-            all_columns: list[str] = []
-
-            sample_dates = (
-                date_dirs[:5] + date_dirs[-5:] if len(date_dirs) > 10 else date_dirs
-            )
-            candidate_files = []
-            for dd in sample_dates:
-                parts = [p for p in dd.glob("*.parquet") if is_valid_parquet_file(p)]
-                if parts:
-                    candidate_files.append(parts[0])
-            if coarse_files:
-                sample_coarse = (
-                    coarse_files[:3] + coarse_files[-3:]
-                    if len(coarse_files) > 6
-                    else coarse_files
-                )
-                candidate_files.extend(sample_coarse)
-                if total_dates == 0:
-                    seen_rdates = set()
-                    for cf in coarse_files:
-                        try:
-                            rcol = pd.read_parquet(cf, columns=["report_date"])["report_date"]
-                            seen_rdates.update(rcol.dropna().astype(str).str[:10].unique())
-                        except Exception:
-                            pass
-                    total_dates = len(seen_rdates)
-            for p in candidate_files:
-                try:
-                    df = pd.read_parquet(p)
-                    total_rows += len(df)
-                    if "symbol" in df.columns:
-                        total_symbols.update(df["symbol"].dropna().unique())
-                    if "report_date" in df.columns:
-                        dates = pd.to_datetime(
-                            df["report_date"], errors="coerce"
-                        ).dropna()
+                df = pd.read_parquet(p)
+                total_rows += len(df)
+                if not all_columns:
+                    all_columns = list(df.columns)
+                if "symbol" in df.columns:
+                    total_symbols.update(df["symbol"].dropna().astype(str).unique())
+                for dcol in date_candidates:
+                    if dcol in df.columns:
+                        dates = pd.to_datetime(df[dcol], errors="coerce").dropna()
                         if len(dates):
                             d_min = dates.min()
                             d_max = dates.max()
@@ -453,34 +250,61 @@ def score_completeness() -> dict[str, Any]:
                                 min_date = d_min
                             if max_date is None or d_max > max_date:
                                 max_date = d_max
-                    if not all_columns:
-                        all_columns = list(df.columns)
-                    if not null_rates:
-                        required_fields, optional_fields, missing_fields = (
-                            _get_field_categories(table_name, list(df.columns))
-                        )
-                        for col in df.columns:
-                            null_count = df[col].isna().sum()
-                            rate = round(null_count / len(df) * 100, 2)
-                            is_optional = col in optional_fields
-                            null_rates[col] = {"rate": rate, "optional": is_optional}
+                            seen_dates.update(dates.dt.strftime("%Y-%m-%d").unique())
+                        break
+                if len(df) > 0:
+                    _, optional_fields, _ = _get_field_categories(
+                        table_name, list(df.columns)
+                    )
+                    for col in df.columns:
+                        null_count = int(df[col].isna().sum())
+                        rate = round(null_count / len(df) * 100, 2)
+                        is_optional = col in optional_fields
+                        if col in null_rates:
+                            null_rates[col] = {
+                                "rate": max(null_rates[col]["rate"], rate),
+                                "optional": is_optional,
+                            }
+                        else:
+                            null_rates[col] = {
+                                "rate": rate,
+                                "optional": is_optional,
+                            }
+            except Exception as exc:
+                corrupt_files.append(f"{p.name}: {exc}")
+
+        total_dates = len(seen_dates)
+        if layer in ("daily", "quarterly", "event") and len(files) > len(sample_files):
+            for cf in files:
+                try:
+                    pf_cols = [pkey] if pkey in all_columns else []
+                    if not pf_cols:
+                        continue
+                    dseries = pd.read_parquet(cf, columns=pf_cols)[pkey]
+                    seen_dates.update(dseries.dropna().astype(str).str[:10].unique())
                 except Exception:
                     pass
-            table_stats[table_name] = {
-                "type": "quarterly",
-                "dates": total_dates,
-                "symbols": len(total_symbols),
-                "rows": total_rows,
-                "min_date": str(min_date.date()) if min_date else None,
-                "max_date": str(max_date.date()) if max_date else None,
-                "primary_key": _PRIMARY_KEYS.get(table_name, "-"),
-                "null_rates": null_rates,
-                "columns": all_columns,
-                "fill_cmd": _FILL_CMD_MAP.get(
-                    table_name, "uv run analysis-v2 data phase2 --batch 2"
-                ),
-                "cache_path": str(table_dir.relative_to(base)),
-            }
+            total_dates = len(seen_dates)
+
+        table_stats[table_name] = {
+            "type": layer,
+            "dates": total_dates,
+            "symbols": len(total_symbols),
+            "rows": total_rows,
+            "min_date": str(min_date.date()) if min_date is not None else None,
+            "max_date": str(max_date.date()) if max_date is not None else None,
+            "primary_key": _resolve_pk(table_name, _PRIMARY_KEYS),
+            "null_rates": null_rates,
+            "columns": all_columns,
+            "corrupt_files": corrupt_files,
+            "fill_cmd": _FILL_CMD_MAP.get(
+                table_name,
+                "uv run analysis-v2 data phase2 --batch 2"
+                if layer == "quarterly"
+                else "uv run analysis-v2 data staged",
+            ),
+            "cache_path": str(tpath.relative_to(base)),
+        }
 
     # Store source params and fill cmd map in results
     results["source_params"] = {k: v[1] for k, v in _SOURCE_PARAMS.items()}
@@ -492,23 +316,25 @@ def score_completeness() -> dict[str, Any]:
         "stock_daily",
         "stock_valuation",
         "index_daily",
-        "stock_info",
-        "trading_calendar",
-        "finance_indicators",
+        "stock_basic",
+        "trade_calendar",
+        "fina_indicator",
         "financial_income",
         "financial_balance",
         "financial_cashflow",
-        "analyst_forecast",
+        "adj_factor",
         "north_holdings",
         "money_flow",
         "margin_trading",
         "dragon_tiger",
-        "bond_yield",
+        "macro_bond_yield",
         "industry_daily",
         "index_valuation",
         "north_money",
     }
-    found_tables = set(table_stats.keys())
+    found_tables = {
+        name for name, st in table_stats.items() if st.get("rows", 0) > 0
+    }
     coverage = len(found_tables & expected_tables) / len(expected_tables)
 
     # Daily data freshness: how many dates have stock_daily
@@ -595,86 +421,35 @@ def score_accuracy(
 
 
 def score_freshness() -> dict[str, Any]:
-    """Score 3: 时效性 — 最新数据日期.
+    """Score 3: 时效性 — 最新数据日期（全 5 层：daily/quarterly/event/macro/meta）。"""
+    from qdata.data_quality._layout import (
+        discover_lake_tables,
+        extract_latest_date,
+        get_market_data_dir,
+    )
 
-    数据来源: 读取本地缓存文件的分区目录名 (date=YYYY-MM-DD, report_date=YYYY-MM-DD)
-    """
-    from qdata.core.config import MARKET_DATA_DIR
-
-    base = Path(MARKET_DATA_DIR)
-    daily_dir = base / "daily"
-
+    base = get_market_data_dir()
     today = datetime.now().date()
     latest_dates: dict[str, date] = {}
 
-    from qdata.core.store.parquet import is_valid_parquet_file
-
-    if daily_dir.exists():
-        for table_dir in sorted(daily_dir.iterdir()):
-            if not table_dir.is_dir():
-                continue
-            date_dirs = table_dir.glob("date=*")
-            dates = []
-            for dd in date_dirs:
-                try:
-                    d_str = dd.name.replace("date=", "")
-                    dates.append(datetime.strptime(d_str, "%Y-%m-%d").date())
-                except ValueError:
-                    pass
-            coarse_files = sorted(
-                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
-            )
-            if coarse_files:
-                try:
-                    d_series = pd.to_datetime(
-                        pd.read_parquet(coarse_files[-1], columns=["date"])["date"],
-                        errors="coerce",
-                    ).dropna()
-                    if len(d_series):
-                        dates.append(d_series.max().date())
-                except Exception:
-                    pass
-            if dates:
-                latest_dates[table_dir.name] = max(dates)
-
-    # Quarterly tables (partitioned by report_date=YYYY-MM-DD or coarse *.parquet)
-    q_dir = base / "quarterly"
-    if q_dir.exists():
-        for table_dir in sorted(q_dir.iterdir()):
-            if not table_dir.is_dir():
-                continue
-            table_name = table_dir.name
-            dates = []
-            for dd in table_dir.glob("report_date=*"):
-                try:
-                    d_str = dd.name.replace("report_date=", "")
-                    dates.append(datetime.strptime(d_str, "%Y-%m-%d").date())
-                except ValueError:
-                    pass
-            coarse_files = sorted(
-                p for p in table_dir.glob("*.parquet") if is_valid_parquet_file(p)
-            )
-            if coarse_files:
-                try:
-                    r_series = pd.to_datetime(
-                        pd.read_parquet(coarse_files[-1], columns=["report_date"])["report_date"],
-                        errors="coerce",
-                    ).dropna()
-                    if len(r_series):
-                        dates.append(r_series.max().date())
-                except Exception:
-                    pass
-            if dates:
-                latest_dates[table_name] = max(dates)
+    for layer, table_name, tpath in discover_lake_tables(base):
+        pkey = "report_date" if layer == "quarterly" else "date"
+        ld, _ = extract_latest_date(tpath, partition_key=pkey)
+        if ld is not None:
+            latest_dates[table_name] = ld
 
     if not latest_dates:
         return {"score": 0.0, "weight": 0.20, "error": "无日期数据"}
 
     # Score based on days since latest date
     scores = {}
+    future_dated: list[str] = []
     for table, ld in latest_dates.items():
         days_ago = (today - ld).days
-        if table in _KNOWN_STALE:
+        if days_ago < -1:
+            scores[table] = 0.0
+            future_dated.append(table)
+        elif table in _KNOWN_STALE:
             # Known data source limitation: don't penalize, mark as neutral
             scores[table] = 0.5
         elif days_ago <= 2:
@@ -706,6 +481,7 @@ def score_freshness() -> dict[str, Any]:
         "weight": 0.20,
         "latest_dates": {k: str(v) for k, v in latest_dates.items()},
         "days_ago": {k: (today - v).days for k, v in latest_dates.items()},
+        "future_dated_tables": sorted(future_dated),
     }
 
 
@@ -736,17 +512,28 @@ def score_consistency(n_symbols: int = 30) -> dict[str, Any]:
                 continue
             checked_symbols += 1
             closes = df["close"].values
+            limit_thr = _board_limit_threshold(str(sym))
             for i in range(1, len(closes)):
                 total_checks += 1
                 prev, curr = closes[i - 1], closes[i]
-                if prev > 0 and curr > 0:
+                if pd.isna(prev) or pd.isna(curr) or prev <= 0 or curr <= 0:
+                    abnormal_count += 1
+                else:
                     pct_change = abs(curr - prev) / prev
-                    if pct_change > 0.2:  # > 20% is abnormal
+                    if pct_change > limit_thr:
                         abnormal_count += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        return {
+            "score": 0.0,
+            "weight": 0.10,
+            "total_checks": total_checks,
+            "abnormal_jumps": abnormal_count,
+            "checked_symbols": checked_symbols,
+            "no_data_symbols": no_data_count,
+            "error": str(exc),
+        }
 
-    score = 1.0 - (abnormal_count / total_checks) if total_checks else 0.5
+    score = 1.0 - (abnormal_count / total_checks) if total_checks else 0.0
     return {
         "score": round(max(score, 0.0), 4),
         "weight": 0.10,

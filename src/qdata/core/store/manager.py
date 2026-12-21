@@ -210,6 +210,7 @@ class StoreManager:
         lock_path = self._partition.lock_path(lock_key)
         with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
             if schema_def is None:
+                enforce_quality_gate(data, table)
                 file_path = self._writer.write_meta(
                     table=table,
                     data=data,

@@ -6,7 +6,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import math
+
 from .trust import check_source_warnings
+
+
+def _fmt_num(val: Any, fmt: str = '.4f') -> str:
+    try:
+        f = float(val)
+        if math.isnan(f):
+            return 'NaN'
+        return format(f, fmt)
+    except (TypeError, ValueError):
+        return str(val)
 
 
 def write_report_to_md(
@@ -25,14 +37,17 @@ def write_report_to_md(
     total_checks = sum(s.total_checks for s in summaries)
     total_passed = sum(s.passed_checks for s in summaries)
     total_failed = sum(s.failed_checks for s in summaries)
-    overall_rate = total_passed / total_checks if total_checks else 1.0
-
     total_missing = sum(s.missing_data_count for s in summaries)
+    total_valid = total_checks - total_missing
+    overall_rate_str = (
+        f"{total_passed / total_valid:.2%}" if total_valid > 0 else "N/A (无可比对项)"
+    )
+
     lines.append(f"- 总检查项: {total_checks}")
     lines.append(f"- 通过: {total_passed}")
     lines.append(f"- 失败: {total_failed}")
     lines.append(f"- 数据缺失: {total_missing}")
-    lines.append(f"- 总体通过率: {overall_rate:.2%}")
+    lines.append(f"- 总体通过率: {overall_rate_str}")
 
     for summary in summaries:
         lines.append("\n---\n")
@@ -75,8 +90,8 @@ def write_report_to_md(
             for d in bad:
                 lines.append(
                     f"| {d.source_a} | {d.source_b} | {d.date} "
-                    f"| {d.field_label} | {d.value_a:.4f} | {d.value_b:.4f} "
-                    f"| {d.abs_diff:.4f} | {d.rel_diff:.2%} |"
+                    f"| {d.field_label} | {_fmt_num(d.value_a)} | {_fmt_num(d.value_b)} "
+                    f"| {_fmt_num(d.abs_diff)} | {_fmt_num(d.rel_diff, '.2%')} |"
                 )
         else:
             lines.append("\n✅ 所有字段均在容差范围内")
@@ -120,8 +135,8 @@ def write_spot_check_report(
                 for d in bad[:20]:
                     lines.append(
                         f"| {d.source_a} | {d.source_b} | {d.date} "
-                        f"| {d.field_label} | {d.value_a:.4f} | {d.value_b:.4f} "
-                        f"| {d.rel_diff:.2%} |"
+                        f"| {d.field_label} | {_fmt_num(d.value_a)} | {_fmt_num(d.value_b)} "
+                        f"| {_fmt_num(d.rel_diff, '.2%')} |"
                     )
                 if len(bad) > 20:
                     lines.append(f"| ... 另有 {len(bad) - 20} 项差异未显示 |")

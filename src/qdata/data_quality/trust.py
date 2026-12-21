@@ -137,6 +137,7 @@ def generate_trust_matrix(
         syms = test_symbols.get(dt_name, ["000001.SZ"])
 
         source_scores: dict[str, dict] = {}
+        elapsed_samples: dict[str, list[float]] = {s: [] for s in sources}
         for src_name in sources:
             source_scores[src_name] = {
                 "total_checks": 0,
@@ -159,12 +160,29 @@ def generate_trust_matrix(
             for src, res in summary.source_results.items():
                 if src not in source_scores:
                     continue
+                if res.elapsed:
+                    elapsed_samples[src].append(float(res.elapsed) * 1000.0)
                 ss = source_scores[src]
+                src_discs = [
+                    d for d in summary.discrepancies if d.source_a == src or d.source_b == src
+                ]
+                if src_discs:
+                    for d in src_discs:
+                        ss["total_checks"] += 1
+                        is_miss = (d.value_a != d.value_a) != (d.value_b != d.value_b)
+                        if is_miss:
+                            ss["missing_data"] += 1
+                        elif d.within_tolerance:
+                            ss["passed_checks"] += 1
+                        else:
+                            ss["failed"] += 1
+                elif res.data is None or res.data.empty:
+                    ss["total_checks"] += max(summary.total_checks, 1)
+                    ss["failed"] += max(summary.total_checks, 1)
 
-                if res.data is not None and not res.data.empty:
-                    ss["passed_checks"] += summary.total_checks
-                else:
-                    ss["failed"] += summary.total_checks
+        for src_name, times in elapsed_samples.items():
+            if times:
+                source_scores[src_name]["avg_response_ms"] = round(sum(times) / len(times), 2)
 
         for src_name, ss in source_scores.items():
             total = ss["passed_checks"] + ss["failed"]

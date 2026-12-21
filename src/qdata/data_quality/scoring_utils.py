@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
 
 from qdata.core.config import PROJECT_ROOT as _QDATA_PROJECT_ROOT, TEMP_VALIDATION_DIR as _QDATA_TEMP_VALIDATION_DIR
 PROJECT_ROOT = str(_QDATA_PROJECT_ROOT)
@@ -65,9 +63,12 @@ def _get_field_categories(
 
 
 def _score_bar(score: float, width: int = 20) -> str:
-    filled = int(round(score * width))
+    if score != score:  # NaN
+        return _color("░" * width, "red")
+    clamped = max(0.0, min(1.0, float(score)))
+    filled = int(round(clamped * width))
     bar = "█" * filled + "░" * (width - filled)
-    color = "green" if score >= 0.9 else ("yellow" if score >= 0.7 else "red")
+    color = "green" if clamped >= 0.9 else ("yellow" if clamped >= 0.7 else "red")
     return _color(bar, color)
 
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -205,7 +204,6 @@ def generate_quality_report(
                 # Get cache path
                 cache_path = tinfo.get("cache_path", "-")
                 rows = tinfo.get("rows", 0)
-                symbols = tinfo.get("symbols", 0)
                 record_count = tinfo.get("dates", "-")
 
                 if t == "daily":
@@ -219,6 +217,10 @@ def generate_quality_report(
                 elif t == "quarterly":
                     lines.append(
                         f"| {tname} | {t} | {record_count} 期 | {rows:,} | {cols_str} | {pk} | {time_range} | `{cache_path}` | `{fill_cmd}` |"
+                    )
+                else:
+                    lines.append(
+                        f"| {tname} | {t} | {record_count} | {rows:,} | {cols_str} | {pk} | {time_range} | `{cache_path}` | `{fill_cmd}` |"
                     )
 
             # Full null rate details - show all columns, but skip tables with 0 rows
