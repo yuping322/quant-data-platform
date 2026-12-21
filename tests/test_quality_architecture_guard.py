@@ -243,3 +243,85 @@ def test_generate_quality_report_offline_no_cache_skips_online_datasource(tmp_pa
         assert Path(out).exists()
     finally:
         qcfg.MARKET_DATA_DIR = old_dir
+
+
+def test_index_and_industry_daily_exempt_from_share_unit_mismatch():
+    """index_daily / industry_daily close is in index points, not RMB/share, so must not trigger ohlcv_unit_mismatch."""
+    from qdata.quality.rules import SHARE_PRICED_OHLCV_TABLES, check_frame_value_sanity
+
+    assert "stock_daily" in SHARE_PRICED_OHLCV_TABLES
+    assert "etf_hist" in SHARE_PRICED_OHLCV_TABLES
+    assert "index_daily" not in SHARE_PRICED_OHLCV_TABLES
+    assert "industry_daily" not in SHARE_PRICED_OHLCV_TABLES
+
+    df_idx = pd.DataFrame(
+        {
+            "symbol": ["000300.SH", "000905.SH", "000852.SH"],
+            "date": pd.to_datetime(["2026-12-18", "2026-12-18", "2026-12-18"]),
+            "open": [3900.0, 5800.0, 6200.0],
+            "high": [3950.0, 5850.0, 6250.0],
+            "low": [3880.0, 5760.0, 6150.0],
+            "close": [3920.0, 5820.0, 6210.0],
+            "volume": [2.0e8, 1.5e8, 1.2e8],
+            "amount": [2.5e11, 1.8e11, 1.4e11],  # ratio ~0.0003 (index points)
+        }
+    )
+    for tname in ("index_daily", "industry_daily"):
+        issues = check_frame_value_sanity(tname, df_idx)
+        assert not any(i.code == "ohlcv_unit_mismatch" for i in issues), f"{tname} false positive: {issues}"
+
+    # etf_hist still catches Tushare 千元/手 (~0.10)
+    df_etf_bad = pd.DataFrame(
+        {
+            "etf_code": ["510300.SH", "510500.SH", "512890.SH"],
+            "date": pd.to_datetime(["2026-12-18", "2026-12-18", "2026-12-18"]),
+            "open": [4.0, 6.0, 1.1],
+            "high": [4.1, 6.1, 1.12],
+            "low": [3.95, 5.95, 1.09],
+            "close": [4.05, 6.05, 1.11],
+            "volume": [1_000_000.0, 800_000.0, 500_000.0],
+            "amount": [405_000.0, 484_000.0, 55_500.0],  # ratio = 0.10
+        }
+    )
+    etf_issues = check_frame_value_sanity("etf_hist", df_etf_bad)
+    assert any(i.code == "ohlcv_unit_mismatch" for i in etf_issues)
+
+
+def test_etf_hfq_adj_factor_exact_total_return_and_gap_audit():
+    """compute_etf_hfq_adj_factor must reproduce close/pre_close total returns exactly and clear split-gap audit."""
+    from qdata.quality.rules import check_frame_value_sanity, compute_etf_hfq_adj_factor
+
+    # Simulate 512890.SH with a 2:1 split on day 2 and a 0.05 dividend on day 4
+    df = pd.DataFrame(
+        {
+            "etf_code": ["512890.SH"] * 4,
+            "date": pd.to_datetime(["2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13"]),
+            "pre_close": [1.98, 1.00, 1.02, 1.05],
+            "open": [1.99, 1.01, 1.03, 1.06],
+            "high": [2.02, 1.04, 1.11, 1.08],
+            "low": [1.97, 0.99, 1.01, 1.04],
+            "close": [2.00, 1.02, 1.10, 1.071],
+            "volume": [10_000_000.0] * 4,
+            "amount": [20_000_000.0, 10_200_000.0, 11_000_000.0, 10_710_000.0],
+        }
+    )
+
+    # Without adj_factor, audit flags the unadjusted split/dividend jumps
+    raw_issues = check_frame_value_sanity("etf_hist", df)
+    assert any(i.code == "etf_missing_adj_factor_on_split" for i in raw_issues)
+
+    # Compute exact cumulative HFQ adj_factor
+    af = compute_etf_hfq_adj_factor(df)
+    assert af.iloc[0] == pytest.approx(1.0)
+    assert af.iloc[1] == pytest.approx(2.0)
+    assert af.iloc[2] == pytest.approx(2.0)
+    assert af.iloc[3] == pytest.approx(2.0 * (1.10 / 1.05))
+
+    hfq_close = df["close"] * af
+    hfq_ret = hfq_close.pct_change().iloc[1:].to_numpy()
+    expected_ret = (df["close"] / df["pre_close"] - 1.0).iloc[1:].to_numpy()
+    np.testing.assert_allclose(hfq_ret, expected_ret, rtol=0, atol=1e-12)
+
+    # Once adj_factor is attached, audit is completely clean
+    df_with_af = df.assign(adj_factor=af)
+    assert check_frame_value_sanity("etf_hist", df_with_af) == []

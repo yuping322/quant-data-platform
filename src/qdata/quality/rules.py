@@ -25,6 +25,8 @@ from qdata.core.market_rules import (
 OHLCV_TABLES: frozenset[str] = frozenset(
     {"stock_daily", "index_daily", "etf_hist", "industry_daily"}
 )
+# Tables whose `close` is denominated in RMB/share (index/industry `close` is in index points).
+SHARE_PRICED_OHLCV_TABLES: frozenset[str] = frozenset({"stock_daily", "etf_hist"})
 CRITICAL_NON_ALL_NULL_COLS: dict[str, tuple[str, ...]] = {
     "stock_daily": ("close", "open", "high", "low", "volume"),
     "index_daily": ("close",),
@@ -174,7 +176,7 @@ def check_frame_value_sanity(
                     )
         # Cross-field implied-VWAP unit check: canonical 元/股 has amount/(close*volume) ≈ 1.0
         # Tushare raw 千元/手 yields ≈ 0.10; 元/手 yields ≈ 100; 千元/股 yields ≈ 0.001
-        if {"close", "volume", "amount"}.issubset(num_cols):
+        if table in SHARE_PRICED_OHLCV_TABLES and {"close", "volume", "amount"}.issubset(num_cols):
             sub_mask = (
                 (num_cols["close"] > 0)
                 & (num_cols["volume"] > 0)
@@ -220,7 +222,59 @@ def check_frame_value_sanity(
                         )
                     )
 
-    # 3. stock_valuation unit sanity (canonical market_cap is in 元; A-share median ~5e9-5e10 元)
+    # 2b. ETF split/dividend unadjusted gap guard & adj_factor sanity
+    if table == "etf_hist":
+        if "adj_factor" in df.columns:
+            af = pd.to_numeric(df["adj_factor"], errors="coerce")
+            bad_af_inf = int(np.isinf(af.to_numpy(dtype=float, na_value=np.nan)).sum())
+            if bad_af_inf > 0:
+                issues.append(
+                    ValueRuleIssue(
+                        code="infinite_adj_factor",
+                        severity="critical",
+                        detail=f"Non-finite (+/-inf) adj_factor on {bad_af_inf} rows",
+                        affected_rows=bad_af_inf,
+                        column="adj_factor",
+                    )
+                )
+            bad_af_nonpos = int((af <= 0).sum())
+            if bad_af_nonpos > 0:
+                issues.append(
+                    ValueRuleIssue(
+                        code="non_positive_adj_factor",
+                        severity="critical",
+                        detail=f"Non-positive adj_factor on {bad_af_nonpos} rows",
+                        affected_rows=bad_af_nonpos,
+                        column="adj_factor",
+                    )
+                )
+        elif {"close", "pre_close", "date"}.issubset(df.columns):
+            code_col = "etf_code" if "etf_code" in df.columns else ("symbol" if "symbol" in df.columns else None)
+            if code_col is not None and len(df) >= 2:
+                tmp = df[[code_col, "date", "close", "pre_close"]].copy()
+                tmp["_c"] = pd.to_numeric(tmp["close"], errors="coerce")
+                tmp["_pc"] = pd.to_numeric(tmp["pre_close"], errors="coerce")
+                tmp = tmp.sort_values([code_col, "date"], kind="mergesort")
+                prev_c = tmp.groupby(code_col, sort=False)["_c"].shift(1)
+                valid = (prev_c > 0) & (tmp["_pc"] > 0) & np.isfinite(prev_c) & np.isfinite(tmp["_pc"])
+                rel_gap = (tmp["_pc"] - prev_c).abs() / prev_c
+                n_gaps = int((valid & (rel_gap > 0.01)).sum())
+                if n_gaps > 0:
+                    issues.append(
+                        ValueRuleIssue(
+                            code="etf_missing_adj_factor_on_split",
+                            severity="warning",
+                            detail=(
+                                f"etf_hist has {n_gaps} ex-div/split jump rows "
+                                "(|pre_close - prev_close|/prev_close > 1%) without adj_factor; "
+                                "use compute_etf_hfq_adj_factor() for total-return HFQ"
+                            ),
+                            affected_rows=n_gaps,
+                            column="pre_close",
+                        )
+                    )
+
+        # 3. stock_valuation unit sanity (canonical market_cap is in 元; A-share median ~5e9-5e10 元)
     if table == "stock_valuation" and "market_cap" in df.columns:
         mc_raw = pd.to_numeric(df["market_cap"], errors="coerce")
         bad_inf_mc = int(np.isinf(mc_raw.to_numpy(dtype=float, na_value=np.nan)).sum())
@@ -406,6 +460,55 @@ def check_unit_ratios(
     return issues
 
 
+def compute_etf_hfq_adj_factor(
+    df: pd.DataFrame,
+    *,
+    code_col: str | None = None,
+    date_col: str = "date",
+    noise_tol: float = 1e-5,
+) -> pd.Series:
+    """Compute exact cumulative total-return HFQ `adj_factor` for `etf_hist` from `close` & `pre_close`.
+
+    On an ex-dividend or split day t, the exchange adjusts `pre_close_t` so that
+    `close_t / pre_close_t` equals the true total return, whereas `close_t / close_{t-1}`
+    contains the ex-div/split price jump. The single-day adjustment step is:
+        k_t = close_{t-1} / pre_close_t  (snapped to 1.0 if |k_t - 1.0| < noise_tol)
+    and `adj_factor_t = prod_{s <= t} k_s` guarantees:
+        (close_t * adj_factor_t) / (close_{t-1} * adj_factor_{t-1}) == close_t / pre_close_t.
+    """
+    if df.empty:
+        return pd.Series(dtype="float64", index=df.index, name="adj_factor")
+    if code_col is None:
+        if "etf_code" in df.columns:
+            code_col = "etf_code"
+        elif "symbol" in df.columns:
+            code_col = "symbol"
+        else:
+            raise KeyError("DataFrame must contain 'etf_code' or 'symbol' column")
+    if not {"close", "pre_close", date_col}.issubset(df.columns):
+        raise KeyError(f"DataFrame must contain 'close', 'pre_close', and {date_col!r} columns")
+
+    work = pd.DataFrame(
+        {
+            "_orig_idx": np.arange(len(df)),
+            "_code": df[code_col].to_numpy(),
+            "_date": pd.to_datetime(df[date_col], errors="coerce"),
+            "_c": pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float),
+            "_pc": pd.to_numeric(df["pre_close"], errors="coerce").to_numpy(dtype=float),
+        }
+    )
+    work = work.sort_values(["_code", "_date", "_orig_idx"], kind="mergesort")
+    prev_c = work.groupby("_code", sort=False)["_c"].shift(1)
+    valid = (prev_c > 0) & (work["_pc"] > 0) & np.isfinite(prev_c) & np.isfinite(work["_pc"])
+    step = pd.Series(1.0, index=work.index, dtype="float64")
+    raw_ratio = prev_c[valid] / work.loc[valid, "_pc"]
+    raw_ratio = raw_ratio.where((raw_ratio - 1.0).abs() >= noise_tol, 1.0)
+    step.loc[valid] = raw_ratio
+    work["_af"] = step.groupby(work["_code"], sort=False).cumprod()
+    work = work.sort_values("_orig_idx", kind="mergesort")
+    return pd.Series(work["_af"].to_numpy(dtype=float), index=df.index, name="adj_factor")
+
+
 def evaluate_frame(
     table: str,
     df: pd.DataFrame,
@@ -431,11 +534,13 @@ def evaluate_frame(
 __all__ = [
     "CRITICAL_NON_ALL_NULL_COLS",
     "OHLCV_TABLES",
+    "SHARE_PRICED_OHLCV_TABLES",
     "ValueRuleIssue",
     "check_date_bounds",
     "check_frame_value_sanity",
     "check_primary_key_duplicates",
     "check_primary_key_integrity",
     "check_unit_ratios",
+    "compute_etf_hfq_adj_factor",
     "evaluate_frame",
 ]
