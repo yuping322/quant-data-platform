@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 CUTOFF_DAYS: dict[str, int] = {"daily": 7, "event": 30, "quarterly": 90}
 MIN_PARTITIONS_FOR_STALE: dict[str, int] = {"daily": 7, "event": 5, "quarterly": 4, "macro": 6}
+FORWARD_LOOKING_TABLES: frozenset[str] = frozenset({"trading_calendar", "dividend"})
 _SCORE_BUCKETS: list[tuple[int, float]] = [(2, 1.0), (7, 0.8), (30, 0.5), (90, 0.2)]
 
 
@@ -62,7 +63,16 @@ def get_freshness(table_dir: Path, layer: str = "daily") -> FreshnessInfo:
         return FreshnessInfo(None, None, n_parts, 0.0, "empty")
     today = datetime.now(timezone.utc).date()
     raw_days = (today - latest).days
+    table_name = table_dir.stem if table_dir.is_file() else table_dir.name
     if raw_days < -1:
+        if table_name in FORWARD_LOOKING_TABLES:
+            return FreshnessInfo(
+                latest_date=str(latest),
+                days_since=0,
+                n_partitions=n_parts,
+                score=1.0,
+                status="forward_looking",
+            )
         return FreshnessInfo(
             latest_date=str(latest),
             days_since=raw_days,

@@ -21,6 +21,7 @@ DEFAULT_DATE_COLS: tuple[str, ...] = (
     "announce_date",
     "release_date",
     "ex_date",
+    "fetch_date",
     "list_date",
 )
 _NUM_RE = re.compile(r"(\d+)")

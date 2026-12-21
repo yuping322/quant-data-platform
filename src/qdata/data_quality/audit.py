@@ -117,10 +117,17 @@ def _check_source(cols: set[str], schema_def: dict[str, str],
                             "pollution column", fixable=True, before=["_source"]))
 
 
+import re as _re
+
+_SSE_PRIVATE_CB_RE = _re.compile(r"^99[A-Z0-9]{4}\.SH$")
+
+
 def _check_symbol(issues: list[Issue], table: str, partition: str, df: pd.DataFrame) -> None:
     if "symbol" not in df.columns: return
     bad: list[str] = []
     for s in df["symbol"].dropna().astype(str).unique():
+        if table == "convert_bond_list" and _SSE_PRIVATE_CB_RE.match(s):
+            continue
         try:
             n = _norm_symbol(s)
             if n != s and len(bad) < 5: bad.append(s)
@@ -355,53 +362,57 @@ def _even_sample(total: int, n: int) -> list[int]:
     return sorted({round(i * (total - 1) / (n - 1)) for i in range(n)})
 
 def audit_tables(table_names: list[str], *, do_fix: bool = False,
-                 sample_limit: int = DEFAULT_SAMPLE_LIMIT) -> tuple[list[TableAudit], list[dict[str, Any]]]:
+                 sample_limit: int = DEFAULT_SAMPLE_LIMIT,
+                 market_root: Path | None = None) -> tuple[list[TableAudit], list[dict[str, Any]]]:
     today = datetime.now(); audit_log: list[dict[str, Any]] = []; audits: list[TableAudit] = []
-    store = _get_store()
+    store = _get_store(market_root=market_root)
     for tbl in table_names:
         meta = TABLES.get_or_none(tbl)
         if meta is None:
             audits.append(TableAudit(table=tbl, skipped=True, skip_reason="unknown_table")); continue
         audit = TableAudit(table=tbl)
         pv_list = store._partition.list_all_partitions(tbl, meta.storage_layer, meta.partition_by)
-        if not pv_list:
+        resolved_files: list[tuple[str, Path]] = []
+        if pv_list:
+            path_to_pvs: dict[Path, list[str]] = {}
+            indices = _even_sample(len(pv_list), min(sample_limit, len(pv_list)))
+            for pv_idx in indices:
+                pv = pv_list[pv_idx]
+                files = store._partition.list_partition_files(tbl, meta.storage_layer, meta.partition_by, pv)
+                if not files:
+                    continue
+                pp = Path(files[0])
+                path_to_pvs.setdefault(pp, []).append(pv)
+            for pp, pvs in path_to_pvs.items():
+                # Coarse files hold many dates: use file stem so _check_stale reads actual max date from file.
+                label = pp.stem if len(pvs) > 1 else pvs[-1]
+                resolved_files.append((label, pp))
+        if not resolved_files:
             coarse_files = store._partition.list_coarse_files(tbl, meta.storage_layer)
             if not coarse_files:
                 audit.skipped = True; audit.skip_reason = "no_partitions"
                 audits.append(audit); continue
-            audit.partitions_scanned = len(coarse_files)
-            for c_idx, pp in enumerate(coarse_files):
-                is_first = c_idx == 0; is_latest = c_idx == len(coarse_files) - 1
-                pissues = audit_partition(tbl, meta, pp.stem, pp, today, is_first, is_latest)
-                audit.issues.extend(pissues)
-                if do_fix:
-                    fixable = [i for i in pissues if i.fixable]
-                    if fixable:
-                        fix_partition(fixable, tbl, pp.stem, pp, audit_log)
-            audits.append(audit); continue
-        audit.partitions_scanned = len(pv_list)
-        indices = _even_sample(len(pv_list), min(sample_limit, len(pv_list)))
-        for idx, pv_idx in enumerate(indices):
-            pv = pv_list[pv_idx]
-            files = store._partition.list_partition_files(tbl, meta.storage_layer, meta.partition_by, pv)
-            if not files: continue
-            pp = Path(files[0]); is_first = idx == 0; is_latest = idx == len(indices) - 1
-            audit.issues.extend(audit_partition(tbl, meta, pv, pp, today, is_first, is_latest))
-        if do_fix:
-            by_part: dict[str, list[Issue]] = {}
-            for i in audit.issues:
-                if i.fixable: by_part.setdefault(i.partition, []).append(i)
-            for pv, pissues in by_part.items():
-                files = store._partition.list_partition_files(tbl, meta.storage_layer, meta.partition_by, pv)
-                if files: fix_partition(pissues, tbl, pv, Path(files[0]), audit_log)
+            resolved_files = [(pp.stem, pp) for pp in coarse_files]
+        audit.partitions_scanned = len(resolved_files)
+        for idx, (label, pp) in enumerate(resolved_files):
+            is_first = idx == 0; is_latest = idx == len(resolved_files) - 1
+            pissues = audit_partition(tbl, meta, label, pp, today, is_first, is_latest)
+            audit.issues.extend(pissues)
+            if do_fix:
+                fixable = [i for i in pissues if i.fixable]
+                if fixable:
+                    fix_partition(fixable, tbl, label, pp, audit_log)
         audits.append(audit)
     return audits, audit_log
 
 _store: Any = None
 _store_dir: Path | None = None
-def _get_store():
+def _get_store(*, market_root: Path | None = None):
     global _store, _store_dir
     import qdata.core.config as qcfg
+    if market_root is not None:
+        from qdata.core.store.manager import StoreManager
+        return StoreManager(Path(market_root), table_registry=TABLES)
     active_dir = Path(qcfg.MARKET_DATA_DIR)
     if _store is not None and _store_dir is None:
         return _store

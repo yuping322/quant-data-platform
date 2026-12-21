@@ -96,9 +96,17 @@ class DoctorReport:
 
 
 def _run_subcmd(*args: str, timeout: int = 300) -> tuple[int, str, str]:
-    """调 `analysis-v2 <args...>`，返回 (rc, stdout, stderr)。"""
+    """调 `analysis-v2 <args...>`，优先使用 PATH 中的 `uv` 或 `analysis-v2`，返回 (rc, stdout, stderr)。"""
+    import shutil
+
+    if shutil.which("uv"):
+        cmd = ["uv", "run", "analysis-v2", *args]
+    elif shutil.which("analysis-v2"):
+        cmd = ["analysis-v2", *args]
+    else:
+        cmd = [sys.executable, "-m", "qdata.cli", *args]
     proc = subprocess.run(
-        [sys.executable, "-m", "uv", "run", "analysis-v2", *args],
+        cmd,
         capture_output=True,
         text=True,
         timeout=timeout,

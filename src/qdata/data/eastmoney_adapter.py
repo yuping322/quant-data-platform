@@ -250,10 +250,9 @@ class EastMoneyDataSource(AbstractDataSource):
             pass
 
     def _exchange_prefix(self, symbol: str) -> str:
-        code = self._normalize_symbol(symbol)
-        if code.startswith(("6", "68")):
-            return "sh"
-        return "sz"
+        from ..core.market_rules import market_prefix
+
+        return market_prefix(symbol)
 
     def _fetch_daily_from_tencent(
         self,
@@ -434,8 +433,10 @@ class EastMoneyDataSource(AbstractDataSource):
         if cached is not None:
             return cached
         try:
+            from ..core.market_rules import market_prefix
+
             code = self._normalize_symbol(symbol)
-            prefix = "sh" if code.startswith("6") else "sz"
+            prefix = market_prefix(symbol)
             tx_symbol = f"{prefix}{code}"
             freq_map = {
                 "1min": "1",
@@ -487,7 +488,9 @@ class EastMoneyDataSource(AbstractDataSource):
             code = self._normalize_symbol(symbol)
             if not code:
                 return pd.DataFrame()
-            prefix = "sh" if code.startswith(("6", "68")) else "sz"
+            from ..core.market_rules import market_prefix
+
+            prefix = market_prefix(symbol)
             tx_symbol = f"{prefix}{code}"
 
             # 直接 HTTP 请求，只取第 0 页（含集合竞价），避免 AKShare 遍历全部分页
@@ -1521,8 +1524,10 @@ class EastMoneyDataSource(AbstractDataSource):
         """
         self._require_available()
         try:
+            from ..core.market_rules import market_prefix
+
             ak_symbol = self._normalize_symbol(symbol)
-            market = "sh" if ak_symbol.startswith("6") else "sz"
+            market = market_prefix(symbol)
             with bypass_proxy():
                 df = ak.stock_individual_fund_flow(stock=ak_symbol, market=market)
             if df is None or df.empty:

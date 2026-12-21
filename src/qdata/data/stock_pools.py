@@ -104,8 +104,10 @@ def _add_market_suffix(code: str) -> str:
     6xxxxx -> .SH, everything else -> .SZ.
     Safe for codes that already carry a suffix (e.g. 000001.SZ -> 000001.SZ).
     """
+    from ..core.market_rules import market_prefix
+
     raw = code.split(".", maxsplit=1)[0]
-    return f"{raw}.SH" if raw.startswith("6") else f"{raw}.SZ"
+    return f"{raw}.{market_prefix(code, uppercase=True)}"
 
 
 def _filter_by_prefix(symbols: list[str], exclude_prefixes: list[str]) -> list[str]:

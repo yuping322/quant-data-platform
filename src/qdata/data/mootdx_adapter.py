@@ -658,7 +658,7 @@ class MootdxDataSource(AbstractDataSource, RealTimeMixin):
                 return {
                     "name": str(name),
                     "code": code,
-                    "market": "SH" if code.startswith("6") else "SZ",
+                    "market": __import__("qdata.core.market_rules", fromlist=["market_prefix"]).market_prefix(code, uppercase=True),
                 }
         except Exception as e:
             logger.debug("mootdx get_stock_info via quotes failed: %s", e)

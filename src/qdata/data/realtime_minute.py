@@ -34,8 +34,10 @@ class MinuteFetcher:
         Returns:
             DataFrame: DatetimeIndex, cols=[open, close, high, low, volume, amount]
         """
+        from ..core.market_rules import market_prefix
+
         code = _normalize(symbol)
-        prefix = "sh" if code.startswith("6") else "sz"
+        prefix = market_prefix(symbol)
         period = _FREQ_MAP.get(freq, "5")
         try:
             df = ak.stock_zh_a_minute(
@@ -110,7 +112,9 @@ class MinuteFetcher:
             df = df.apply(pd.to_numeric, errors="coerce")
             if "volume" in df.columns:
                 df["volume"] = df["volume"] * 100  # 手 → 股
-            df["symbol"] = f"{code}.SZ" if not code.startswith("6") else f"{code}.SH"
+            from ..core.market_rules import market_prefix
+
+            df["symbol"] = f"{code}.{market_prefix(symbol, uppercase=True)}"
             return df
         except Exception:
             return pd.DataFrame()

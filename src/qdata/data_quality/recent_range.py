@@ -13,12 +13,17 @@ from qdata.data_quality._layout import list_table_parquet_files
 from qdata.data_quality.value_rules import check_frame_value_sanity
 
 
-def _expected_dates(start: str, end: str, source_root: Path) -> list[str]:
+def _expected_dates(start: str, end: str, source_root: Path | None) -> list[str]:
+    from qdata.data_quality._layout import get_market_data_dir
+
+    mroot = get_market_data_dir()
     candidates = [
-        source_root / "tushare" / "trade_cal" / "all.parquet",
-        Path(MARKET_DATA_DIR) / "meta" / "trade_calendar.parquet",
-        Path(MARKET_DATA_DIR) / "meta" / "trade_calendar" / "all.parquet",
+        mroot / "meta" / "trading_calendar.parquet",
+        mroot / "meta" / "trade_calendar.parquet",
+        mroot / "meta" / "trade_calendar" / "all.parquet",
     ]
+    if source_root is not None:
+        candidates.insert(0, source_root / "tushare" / "trade_cal" / "all.parquet")
     for cal in candidates:
         if not cal.exists():
             continue
@@ -196,12 +201,12 @@ def _scan_table(table: str, start: str, end: str, expected: list[str]) -> dict:
 def verify_recent_range(
     start: str,
     end: str,
-    source_root: str | Path = "/Users/yuping/.short-alpha-admission/shared/qsearch-data",
+    source_root: str | Path | None = None,
     output: str | Path | None = None,
     *,
     market_root: Path | None = None,
 ) -> dict:
-    expected = _expected_dates(start, end, Path(source_root))
+    expected = _expected_dates(start, end, Path(source_root) if source_root is not None else None)
     daily_report, daily_frames = _scan_table_with_frames(
         "stock_daily", start, end, expected, market_root=market_root
     )
@@ -279,7 +284,7 @@ def main() -> int:
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--output", default="data_cache/recent_range_quality_report.json")
-    parser.add_argument("--source-root", default="/Users/yuping/.short-alpha-admission/shared/qsearch-data")
+    parser.add_argument("--source-root", default=None)
     args = parser.parse_args()
     result = verify_recent_range(args.start, args.end, args.source_root, args.output)
     print(json.dumps({"usable": result["usable"], "tables": result["tables"]}, ensure_ascii=False))

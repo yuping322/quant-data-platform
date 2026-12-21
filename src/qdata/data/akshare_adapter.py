@@ -282,11 +282,10 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
         return f"{year}0930"
 
     def _get_market_code(self, symbol: str) -> str:
-        """获取市场代码：6开头=sh，其他=sz"""
-        code = self._normalize_symbol(symbol)
-        if code.startswith("6"):
-            return "sh"
-        return "sz"
+        """获取市场代码：6/68=sh，8/43/83/87/92/.BJ=bj，其他=sz"""
+        from ..core.market_rules import market_prefix
+
+        return market_prefix(symbol)
 
     def _set_datetime_index(
         self, df: pd.DataFrame, date_col: str = "date"
@@ -309,8 +308,10 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
     ) -> pd.DataFrame:
         """通过腾讯 API 获取分时数据"""
         try:
+            from ..core.market_rules import market_prefix
+
             code = self._normalize_symbol(symbol)
-            prefix = "sh" if code.startswith("6") else "sz"
+            prefix = market_prefix(symbol)
             tx_symbol = f"{prefix}{code}"
 
             freq_map = {
@@ -926,7 +927,9 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
                 canonical = _canonical_symbol(symbol)
                 exchange = canonical.split(".", maxsplit=1)[1]
             except (ValueError, IndexError):
-                exchange = "SH" if norm_symbol.startswith("6") else "SZ"
+                from ..core.market_rules import market_prefix
+
+                exchange = market_prefix(symbol, uppercase=True)
             em_symbol = f"{exchange}{norm_symbol}"
 
             # 调用对应的东方财富 API (带连接错误重试)
@@ -1945,8 +1948,10 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
         """获取单只股票的资金流向数据"""
         self._require_available()
         try:
+            from ..core.market_rules import market_prefix
+
             ak_symbol = self._normalize_symbol(symbol)
-            market = "sh" if ak_symbol.startswith("6") else "sz"
+            market = market_prefix(symbol)
 
             with bypass_proxy():
                 df = ak.stock_individual_fund_flow(stock=ak_symbol, market=market)
@@ -6193,7 +6198,9 @@ def get_stock_daily_sina(
     # 1. 先尝试新浪（仅在 py_mini_racer 正常时）
     if not _PY_MINI_RACER_BROKEN:
         try:
-            prefix = "sh" if code.startswith("6") else "sz"
+            from ..core.market_rules import market_prefix
+
+            prefix = market_prefix(symbol)
             sym = f"{prefix}{code}"
             adj = "" if adjust == "none" else adjust
             df = ak.stock_zh_a_daily(
@@ -6238,7 +6245,9 @@ def get_stock_daily_sina(
     # 2. 回退到腾讯 ak.stock_zh_a_hist_tx（在当前环境 East Money 常 ConnectionError）
     # 注意：腾讯 API 返回的 "amount" 列实际是成交量（手），不是成交额
     try:
-        prefix = "sh" if code.startswith("6") else "sz"
+        from ..core.market_rules import market_prefix
+
+        prefix = market_prefix(symbol)
         sym = f"{prefix}{code}"
         adj_map = {"qfq": "qfq", "hfq": "hfq", "none": ""}
         df = ak.stock_zh_a_hist_tx(
@@ -6321,8 +6330,10 @@ def get_stock_daily_tx(
         return result
 
     try:
+        from ..core.market_rules import market_prefix
+
         code = symbol.split(".", maxsplit=1)[0] if "." in symbol else symbol
-        prefix = "sh" if code.startswith("6") else "sz"
+        prefix = market_prefix(symbol)
         sym = f"{prefix}{code}"
 
         adj_map = {"qfq": "qfq", "hfq": "hfq", "none": ""}

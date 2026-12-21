@@ -238,8 +238,10 @@ def score_completeness() -> dict[str, Any]:
                 total_rows += len(df)
                 if not all_columns:
                     all_columns = list(df.columns)
-                if "symbol" in df.columns:
-                    total_symbols.update(df["symbol"].dropna().astype(str).unique())
+                for id_col in ("symbol", "etf_code", "index_code", "industry_code", "concept_code", "bond_code", "fund_code"):
+                    if id_col in df.columns:
+                        total_symbols.update(df[id_col].dropna().astype(str).unique())
+                        break
                 for dcol in date_candidates:
                     if dcol in df.columns:
                         dates = pd.to_datetime(df[dcol], errors="coerce").dropna()
@@ -441,14 +443,19 @@ def score_freshness() -> dict[str, Any]:
     if not latest_dates:
         return {"score": 0.0, "weight": 0.20, "error": "无日期数据"}
 
+    from qdata.data_quality.freshness import FORWARD_LOOKING_TABLES
+
     # Score based on days since latest date
     scores = {}
     future_dated: list[str] = []
     for table, ld in latest_dates.items():
         days_ago = (today - ld).days
         if days_ago < -1:
-            scores[table] = 0.0
-            future_dated.append(table)
+            if table in FORWARD_LOOKING_TABLES:
+                scores[table] = 1.0
+            else:
+                scores[table] = 0.0
+                future_dated.append(table)
         elif table in _KNOWN_STALE:
             # Known data source limitation: don't penalize, mark as neutral
             scores[table] = 0.5

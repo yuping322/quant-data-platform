@@ -35,6 +35,34 @@ def board_limit_threshold(symbol: str) -> float:
     return MAIN_BOARD_ANOMALY_THRESHOLD
 
 
+
+
+def market_prefix(symbol: str, *, uppercase: bool = False) -> str:
+    """Return canonical A-share exchange prefix (``bj``/``sh``/``sz``) for a symbol or 6-digit code.
+
+    Respects explicit ``.BJ``/``.SH``/``.SZ`` suffixes first, then falls back to code prefix rules:
+    - BSE: ``8/43/83/87/92`` -> ``bj``
+    - SSE: ``6/68`` (and ``5`` ETFs/funds if suffixed) -> ``sh``
+    - SZSE: everything else -> ``sz``
+    """
+    s = str(symbol).strip().upper()
+    if s.endswith(".BJ") or s.endswith(".BJSE"):
+        prefix = "bj"
+    elif s.endswith(".SH") or s.endswith(".XSHG"):
+        prefix = "sh"
+    elif s.endswith(".SZ") or s.endswith(".XSHE"):
+        prefix = "sz"
+    else:
+        code = s.split(".", maxsplit=1)[0]
+        if code.startswith(("8", "43", "83", "87", "92")):
+            prefix = "bj"
+        elif code.startswith(("6", "68")):
+            prefix = "sh"
+        else:
+            prefix = "sz"
+    return prefix.upper() if uppercase else prefix
+
+
 __all__ = [
     "AMOUNT_MIN_YUAN",
     "BSE_LIMIT_THRESHOLD",
@@ -44,4 +72,5 @@ __all__ = [
     "STAR_CHINEXT_LIMIT_THRESHOLD",
     "VOLUME_MIN_SHARES",
     "board_limit_threshold",
+    "market_prefix",
 ]

@@ -100,9 +100,11 @@ def _fetch_tencent_daily(
     很低。腾讯接口本身支持明确的区间和三种复权字段，直接调用可用于大批量
     下载；调用方通过 QDATA_FAST_TENCENT=1 显式启用，默认仍走 AutoDataSource。
     """
+    from qdata.core.market_rules import market_prefix
+
     raw_symbol = str(symbol).upper().strip()
     code = raw_symbol.split(".", 1)[0]
-    prefix = "sh" if code.startswith("6") else "sz"
+    prefix = market_prefix(raw_symbol)
     field = {"qfq": "qfqday", "hfq": "hfqday", "none": "day"}.get(adjust, "qfqday")
     params = {
         "param": (
@@ -149,9 +151,11 @@ def _fetch_sina_daily(
     end_date: str | None,
 ) -> pd.DataFrame:
     """新浪未复权日线接口，作为腾讯 WAF/东财不可用时的可用底座。"""
+    from qdata.core.market_rules import market_prefix
+
     raw_symbol = str(symbol).upper().strip()
     code = raw_symbol.split(".", 1)[0]
-    prefix = "sh" if code.startswith("6") else "sz"
+    prefix = market_prefix(raw_symbol)
     params = {"symbol": f"{prefix}{code}", "scale": "240", "ma": "no", "datalen": "1000"}
     last_error: Exception | None = None
     sina_retries = int(os.environ.get("QDATA_SINA_RETRIES", "2"))
