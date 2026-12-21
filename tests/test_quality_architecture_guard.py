@@ -225,3 +225,21 @@ def test_ohlcv_tushare_krmb_lot_unit_mismatch_caught_across_all_layers(tmp_path)
     df_cny["volume"] = df_cny["volume"] * 100.0
     clean_issues = check_frame_value_sanity("stock_daily", df_cny)
     assert not any(i.code == "ohlcv_unit_mismatch" for i in clean_issues)
+
+
+def test_generate_quality_report_offline_no_cache_skips_online_datasource(tmp_path):
+    """offline=True + no_cache=True must NOT initialize online DataSourceContext."""
+    import qdata.core.config as qcfg
+    from qdata.data_quality import scoring_core
+
+    old_dir = qcfg.MARKET_DATA_DIR
+    try:
+        qcfg.MARKET_DATA_DIR = tmp_path / "empty_market_data"
+        qcfg.MARKET_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with patch("qdata.data.DataSourceContext.get_data_source", side_effect=AssertionError("must not call online DS in offline mode")):
+            out = scoring_core.generate_quality_report(
+                samples=2, output_dir=str(tmp_path / "out"), no_cache=True, offline=True
+            )
+        assert Path(out).exists()
+    finally:
+        qcfg.MARKET_DATA_DIR = old_dir

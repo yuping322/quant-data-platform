@@ -35,7 +35,7 @@ def generate_quality_report(
     """五维数据质量评分卡，返回 Markdown 格式报告"""
     from qdata.data import DataSourceContext
 
-    if no_cache:
+    if no_cache and not offline:
         ds = DataSourceContext.get_data_source()
         if hasattr(ds, "invalidate_cache"):
             ds.invalidate_cache()
