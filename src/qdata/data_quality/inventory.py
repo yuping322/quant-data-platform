@@ -85,8 +85,10 @@ def _sample_parquet(table_path: Path, max_samples: int = 5) -> tuple[int, set[st
             df = pd.read_parquet(pf)
             total_rows += len(df)
             samples += 1
-            if "symbol" in df.columns:
-                symbols.update(df["symbol"].dropna().astype(str).unique())
+            for id_col in ("symbol", "etf_code", "index_code", "industry_code", "concept_code", "bond_code", "fund_code"):
+                if id_col in df.columns:
+                    symbols.update(df[id_col].dropna().astype(str).unique())
+                    break
         except Exception:
             corrupt += 1
     return total_rows, symbols, samples, corrupt
@@ -283,14 +285,32 @@ def build_inventory(root: Path | None = None) -> dict[str, Any]:
             )
             anomalies.append({"table": tname, "layer": layer_name, "issue": detail, "severity": sev})
 
+    from qdata.data_quality.freshness import FORWARD_LOOKING_TABLES
+
     for tname, info in all_market.items():
         layer_name = info.get("layer", "daily")
         if layer_name not in _DAYS_SINCE_CUTOFFS:
             continue
         ds = _days_since(info.get("last_date"))
+        if ds is None:
+            continue
+        if ds < 0:
+            if tname not in FORWARD_LOOKING_TABLES:
+                anomalies.append({
+                    "table": tname,
+                    "layer": layer_name,
+                    "issue": f"future_date ({info['last_date']})",
+                    "severity": "medium",
+                })
+            continue
         cutoff = _DAYS_SINCE_CUTOFFS[layer_name]
-        if ds is not None and ds > cutoff:
-            anomalies.append({"table": tname, "layer": layer_name, "issue": f"stale ({ds}d since {info['last_date']})", "severity": "low"})
+        if ds > cutoff and tname not in FORWARD_LOOKING_TABLES:
+            anomalies.append({
+                "table": tname,
+                "layer": layer_name,
+                "issue": f"stale ({ds}d since {info['last_date']})",
+                "severity": "low",
+            })
 
     factor_years_int = sorted(int(y) for y in factors if y.isdigit())
     if factor_years_int:

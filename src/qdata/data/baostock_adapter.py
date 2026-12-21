@@ -113,16 +113,11 @@ class BaoStockDataSource(AbstractDataSource):
         - 000001 / 000001.SZ / sz000001 / sh.600000 / 000001.XSHE / 600000.XSHG 等
         """
         from ..core.field_mapping import normalize_symbol
+        from ..core.market_rules import market_prefix
 
         canonical = normalize_symbol(symbol)  # 000001.SZ
         code = canonical.split(".", maxsplit=1)[0]
-        if code.startswith("6"):
-            return f"sh.{code}"
-        if code.startswith(("0", "3")):
-            return f"sz.{code}"
-        if code.startswith("8"):
-            return f"bj.{code}"
-        return f"sz.{code}"
+        return f"{market_prefix(canonical)}.{code}"
 
     def _normalize_index_symbol(self, symbol: str) -> str:
         """指数代码标准化"""

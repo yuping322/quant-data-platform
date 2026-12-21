@@ -312,14 +312,13 @@ def score_completeness() -> dict[str, Any]:
     results["source_params"] = {k: v[1] for k, v in _SOURCE_PARAMS.items()}
     results["source_params_available"] = source_available
 
-    # Score calculation
-    # Completeness = how many tables have data
+    # Score calculation (canonical lake names with legacy aliases)
     expected_tables = {
         "stock_daily",
         "stock_valuation",
         "index_daily",
-        "stock_basic",
-        "trade_calendar",
+        "stock_info",
+        "trading_calendar",
         "fina_indicator",
         "financial_income",
         "financial_balance",
@@ -329,13 +328,21 @@ def score_completeness() -> dict[str, Any]:
         "money_flow",
         "margin_trading",
         "dragon_tiger",
-        "macro_bond_yield",
+        "bond_yield",
         "industry_daily",
         "index_valuation",
         "north_money",
     }
+    legacy_alias_map = {
+        "stock_basic": "stock_info",
+        "trade_calendar": "trading_calendar",
+        "finance_indicators": "fina_indicator",
+        "macro_bond_yield": "bond_yield",
+    }
     found_tables = {
-        name for name, st in table_stats.items() if st.get("rows", 0) > 0
+        legacy_alias_map.get(name, name)
+        for name, st in table_stats.items()
+        if st.get("rows", 0) > 0
     }
     coverage = len(found_tables & expected_tables) / len(expected_tables)
 
@@ -349,6 +356,8 @@ def score_completeness() -> dict[str, Any]:
         "score": round(score, 4),
         "weight": 0.25,
         "coverage": coverage,
+        "expected_table_count": len(expected_tables),
+        "found_expected_count": len(found_tables & expected_tables),
         "date_score": date_score,
         "tables": table_stats,
         "source_params": results.get("source_params", {}),
@@ -492,15 +501,74 @@ def score_freshness() -> dict[str, Any]:
     }
 
 
-def score_consistency(n_symbols: int = 30) -> dict[str, Any]:
+def _load_local_stock_daily_tail(
+    symbols: list[str],
+    market_root: Any = None,
+    max_days: int = 30,
+) -> dict[str, pd.DataFrame]:
+    """Load recent stock_daily rows for given symbols purely from local Parquet shards."""
+    from qdata.data_quality._layout import get_market_data_dir, list_table_parquet_files
+
+    sd_dir = get_market_data_dir(market_root) / "daily" / "stock_daily"
+    if not sd_dir.exists():
+        return {}
+    files = list_table_parquet_files(sd_dir)
+    if not files:
+        return {}
+    sym_set = set(symbols)
+    frames: list[pd.DataFrame] = []
+    # Read from newest shards backwards until we have enough rows
+    for pf in reversed(files[-max_days:]):
+        try:
+            df = pd.read_parquet(pf, columns=["symbol", "date", "close"])
+        except Exception:
+            try:
+                df = pd.read_parquet(pf)
+            except Exception:
+                continue
+        if df.empty or "symbol" not in df.columns or "close" not in df.columns:
+            continue
+        sub = df[df["symbol"].astype(str).isin(sym_set)]
+        if not sub.empty:
+            frames.append(sub)
+    if not frames:
+        return {}
+    merged = pd.concat(frames, ignore_index=True)
+    if "date" in merged.columns:
+        merged = merged.sort_values(["symbol", "date"])
+    out: dict[str, pd.DataFrame] = {}
+    for sym, grp in merged.groupby(merged["symbol"].astype(str)):
+        out[str(sym)] = grp.tail(max_days)
+    return out
+
+
+def score_consistency(
+    n_symbols: int = 30,
+    *,
+    offline: bool = False,
+    market_root: Any = None,
+) -> dict[str, Any]:
     """Score 4: 一致性 — 检查连续交易日是否有异常跳变.
 
-    数据来源: 本地缓存 (通过 DataSourceContext.get_data_source().get_stock_daily())
-    原理: 读取本地日线数据，检查相邻交易日涨跌幅是否超过 20%（异常跳变）
+    offline=True 时直接读取本地 stock_daily Parquet 分片，零网络调用。
     """
     from qdata.data import DataSourceContext
 
-    symbols = get_random_symbols(n_symbols, seed=47)
+    symbols: list[str] = []
+    if offline or market_root is not None:
+        from qdata.data_quality._layout import get_market_data_dir, list_table_parquet_files
+
+        sd_dir = get_market_data_dir(market_root) / "daily" / "stock_daily"
+        sd_files = list_table_parquet_files(sd_dir) if sd_dir.exists() else []
+        if sd_files:
+            try:
+                sample_df = pd.read_parquet(sd_files[-1], columns=["symbol"])
+                uniq = sorted(sample_df["symbol"].dropna().astype(str).unique().tolist())
+                symbols = uniq[:n_symbols]
+            except Exception:
+                symbols = []
+    if not symbols:
+        symbols = get_random_symbols(n_symbols, seed=47)
     if not symbols:
         return {"score": 0.0, "weight": 0.10, "error": "无法获取股票"}
 
@@ -510,16 +578,23 @@ def score_consistency(n_symbols: int = 30) -> dict[str, Any]:
     checked_symbols = 0
 
     try:
-        ds = DataSourceContext.get_data_source()
+        local_map = _load_local_stock_daily_tail([str(s) for s in symbols], market_root=market_root) if (
+            offline or market_root is not None
+        ) else {}
+        ds = None if (offline or market_root is not None) else DataSourceContext.get_data_source()
         end_date = datetime.now().strftime("%Y-%m-%d")
         for sym in symbols:
-            df = ds.get_stock_daily(str(sym), end_date=end_date, count=30)
+            sym_s = str(sym)
+            if ds is None:
+                df = local_map.get(sym_s)
+            else:
+                df = ds.get_stock_daily(sym_s, end_date=end_date, count=30)
             if df is None or df.empty or len(df) < 2:
                 no_data_count += 1
                 continue
             checked_symbols += 1
             closes = df["close"].values
-            limit_thr = _board_limit_threshold(str(sym))
+            limit_thr = _board_limit_threshold(sym_s)
             for i in range(1, len(closes)):
                 total_checks += 1
                 prev, curr = closes[i - 1], closes[i]

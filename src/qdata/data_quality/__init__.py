@@ -23,6 +23,7 @@ Submodules:
 
 from __future__ import annotations
 
+from ._layout import discover_lake_tables, extract_date_range, extract_latest_date
 from ._new_stack_shim import build_new_stack_sources
 from .availability import SourceStatus, check_sources
 from .comparator import (
@@ -40,9 +41,7 @@ from .consistency import (
     check_historical_consistency,
     check_timeseries_correlation,
 )
-from ._layout import discover_lake_tables, extract_date_range, extract_latest_date
 from .contract_guard import ContractViolationError, assert_table_contract
-from .value_rules import check_frame_value_sanity, check_parquet_physical_health, check_primary_key_duplicates
 from .coverage import ALL_TABLES, TABLES, TABLES_EXTRA, check_table
 from .coverage import report as coverage_report
 from .freshness import FreshnessInfo, get_freshness, is_stale, score_for_days_since, status_for_days_since
@@ -79,6 +78,7 @@ from .trust import (
     grade_from_score,
 )
 from .validation import run_validation
+from .value_rules import check_frame_value_sanity, check_parquet_physical_health, check_primary_key_duplicates
 from .verify import (
     ALL_FIELDS,
     TABLE_DIRS,
@@ -111,16 +111,13 @@ __all__ = [
     "SourceRegistry",
     "SourceStatus",
     "assert_table_contract",
-    "check_frame_value_sanity",
-    "check_parquet_physical_health",
-    "check_primary_key_duplicates",
-    "discover_lake_tables",
-    "extract_date_range",
-    "extract_latest_date",
     "available_sources",
     "build_inventory",
     "build_new_stack_sources",
+    "check_frame_value_sanity",
     "check_historical_consistency",
+    "check_parquet_physical_health",
+    "check_primary_key_duplicates",
     "check_source_warnings",
     "check_sources",
     "check_table",
@@ -130,6 +127,9 @@ __all__ = [
     "coverage_report",
     "create_source",
     "cross_validate_api",
+    "discover_lake_tables",
+    "extract_date_range",
+    "extract_latest_date",
     "fetch_from_sources",
     "format_trust_matrix",
     "generate_quality_report",

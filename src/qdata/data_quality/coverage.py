@@ -118,8 +118,10 @@ def check_table(
             df = pd.read_parquet(fp)
             total += len(df)
             seen_cols.update(df.columns)
-            if "symbol" in df.columns:
-                symbols.update(df["symbol"].dropna().astype(str).unique())
+            for id_col in ("symbol", "etf_code", "index_code", "industry_code", "concept_code", "bond_code", "fund_code"):
+                if id_col in df.columns:
+                    symbols.update(df[id_col].dropna().astype(str).unique())
+                    break
             for col in key_cols:
                 if col in df.columns:
                     nonnull_counts[col] += int(df[col].notna().sum())

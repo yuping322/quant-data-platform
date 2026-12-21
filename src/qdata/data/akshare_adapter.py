@@ -1205,13 +1205,12 @@ class AKShareDataSource(AbstractDataSource, ESGMixin):
         """
         self._require_available()
         try:
-            # Normalize symbol for East Money format (add .SZ or .SH suffix)
+            # Normalize symbol for East Money format (add .SZ / .SH / .BJ suffix)
             ak_symbol = self._normalize_symbol(symbol)
-            if not ak_symbol.endswith(".SZ") and not ak_symbol.endswith(".SH"):
-                if ak_symbol.startswith("6"):
-                    ak_symbol = ak_symbol + ".SH"
-                else:
-                    ak_symbol = ak_symbol + ".SZ"
+            if not ak_symbol.endswith((".SZ", ".SH", ".BJ")):
+                from ..core.market_rules import market_prefix
+
+                ak_symbol = f"{ak_symbol}.{market_prefix(symbol).upper()}"
 
             # Use East Money API which has better data coverage
             with bypass_proxy():

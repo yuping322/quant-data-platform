@@ -690,6 +690,8 @@ def load_stock_dict_from_api() -> dict[str, str]:
                 sym = f"{code}.XSHG"
             elif code.startswith(("0", "3")):
                 sym = f"{code}.XSHE"
+            elif code.startswith(("8", "43", "83", "87", "92")):
+                sym = f"{code}.BJSE"
             else:
                 continue
             result[name] = sym

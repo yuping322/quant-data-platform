@@ -172,7 +172,8 @@ def generate_quality_report(
 
         if key == "completeness":
             lines.append("\n**评分公式**: 综合评分 = 表覆盖率×60% + 交易日覆盖×40%")
-            lines.append("\n- **表覆盖率**: 发现多少张预期表 / 共17张预期表")
+            exp_cnt = r.get("expected_table_count", 18)
+            lines.append(f"\n- **表覆盖率**: 发现多少张预期表 / 共{exp_cnt}张预期表")
             lines.append("- **交易日覆盖**: stock_daily 分区数 / 252 (年化交易日)")
             lines.append("\n### 数据源参数")
             lines.append("\n| 数据源 | 参数要求 | 状态 |")
@@ -327,10 +328,20 @@ def generate_quality_report(
             lines.append("\n**时间范围**: 取各表中最新分区的日期")
             lines.append("\n| 表名 | 最新数据日期 | 距今天数 | 得分 | 备注 |")
             lines.append("|------|--------------|----------|------|------|")
+            from .freshness import FORWARD_LOOKING_TABLES
+
             for tname, ld in r.get("latest_dates", {}).items():
                 days = r.get("days_ago", {}).get(tname, "?")
+                note = _KNOWN_STALE.get(tname, "")
                 if isinstance(days, int):
-                    if days <= 2:
+                    if days < 0:
+                        if tname in FORWARD_LOOKING_TABLES:
+                            score_str = "100%"
+                            note = note or "前瞻性表 (含未来计划日期)"
+                        else:
+                            score_str = "0%"
+                            note = note or "⚠️ 未来日期异常"
+                    elif days <= 2:
                         score_str = "100%"
                     elif days <= 7:
                         score_str = "80%"
@@ -342,7 +353,6 @@ def generate_quality_report(
                         score_str = "0%"
                 else:
                     score_str = "?"
-                note = _KNOWN_STALE.get(tname, "")
                 lines.append(f"| {tname} | {ld} | {days} 天 | {score_str} | {note} |")
 
         elif key == "consistency":

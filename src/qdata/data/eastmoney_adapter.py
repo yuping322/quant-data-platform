@@ -746,12 +746,10 @@ class EastMoneyDataSource(AbstractDataSource):
     ) -> pd.DataFrame:
         self._require_available()
         try:
+            from ..core.market_rules import market_prefix
+
             norm_symbol = self._normalize_symbol(symbol)
-            sina_symbol = (
-                f"sh{norm_symbol}"
-                if norm_symbol.startswith("6")
-                else f"sz{norm_symbol}"
-            )
+            sina_symbol = f"{market_prefix(symbol)}{norm_symbol}"
             table_map = {
                 "income": "利润表",
                 "balance": "资产负债表",

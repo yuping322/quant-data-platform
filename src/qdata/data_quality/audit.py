@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from qdata.core.field_mapping import normalize_symbol as _norm_symbol
@@ -119,6 +120,42 @@ def _check_source(cols: set[str], schema_def: dict[str, str],
 
 import re as _re
 
+def _arrow_type_for_col(col: str, schema_def: dict[str, str]) -> pa.DataType:
+    """Resolve concrete Arrow DataType for a missing or Arrow-null column."""
+    kind = str(schema_def.get(col, "")).lower()
+    if kind == "date" or (not kind and col.endswith("_date")):
+        return pa.date32()
+    if kind in ("float", "float64", "double", "number"):
+        return pa.float64()
+    if kind in ("int", "int64", "integer"):
+        return pa.int64()
+    if kind in ("bool", "boolean"):
+        return pa.bool_()
+    return pa.string()
+
+
+def _check_arrow_null_type(
+    issues: list[Issue],
+    table: str,
+    partition: str,
+    pf: pq.ParquetFile,
+) -> None:
+    """Flag Arrow null-typed columns that break DuckDB/Spark/PyArrow schema union."""
+    null_cols = [f.name for f in pf.schema_arrow if pa.types.is_null(f.type)]
+    if null_cols:
+        issues.append(
+            Issue(
+                table,
+                partition,
+                "arrow_null_type",
+                "medium",
+                f"arrow null-typed columns: {null_cols}",
+                fixable=True,
+                before=null_cols,
+            )
+        )
+
+
 _SSE_PRIVATE_CB_RE = _re.compile(r"^99[A-Z0-9]{4}\.SH$")
 
 
@@ -198,6 +235,7 @@ def audit_partition(table: str, meta: Any, partition: str,
     _check_schema(issues, table, partition, cols, sd)
     _check_renames(issues, table, partition, cols, sd)
     _check_date_type(issues, table, partition, pf, sd)
+    _check_arrow_null_type(issues, table, partition, pf)
     _check_source(cols, sd, issues, table, partition)
     for ph in check_parquet_physical_health(ppath):
         if ph.code != "unreadable":
@@ -322,30 +360,81 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
         audit_log.append(dict(table=table, partition=partition, fix_type="recompress_zstd",
                               before="non-zstd", after="zstd", timestamp=ts, path=str(ppath))); fixes += 1
 
-    # add missing cols
+    # add missing cols (typed via schema_def so Parquet never gets Arrow null type)
+    sd_fix = spec.schema if spec is not None else {}
     missing = set()
     for i in issues:
         if i.check == "missing_columns" and not i.fix_applied and isinstance(i.before, list):
             missing.update(i.before)
     if missing:
-        sd = TABLES.get(table).schema
-        add = [c for c in sd if c not in df.columns]
-        for c in add: df[c] = pd.NA
-        if add: audit_log.append(dict(table=table, partition=partition, fix_type="add_missing_columns",
-                                       before="[missing]", after=add, timestamp=ts, path=str(ppath))); fixes += 1
+        add = [c for c in sd_fix if c not in df.columns]
+        for c in add:
+            df[c] = pd.NA
+        if add:
+            audit_log.append({
+                "table": table,
+                "partition": partition,
+                "fix_type": "add_missing_columns",
+                "before": "[missing]",
+                "after": add,
+                "timestamp": ts,
+                "path": str(ppath),
+            })
+            fixes += 1
 
-    if fixes == 0: return 0
+    # cast Arrow null-typed columns to concrete schema types
+    null_type_cols: list[str] = []
+    for i in issues:
+        if i.check == "arrow_null_type" and not i.fix_applied and isinstance(i.before, list):
+            null_type_cols.extend(c for c in i.before if c in df.columns)
+    if null_type_cols:
+        audit_log.append({
+            "table": table,
+            "partition": partition,
+            "fix_type": "cast_arrow_null_type",
+            "before": sorted(set(null_type_cols)),
+            "after": {c: str(_arrow_type_for_col(c, sd_fix)) for c in sorted(set(null_type_cols))},
+            "timestamp": ts,
+            "path": str(ppath),
+        })
+        fixes += 1
+
+    if fixes == 0:
+        return 0
     tmp = ppath.with_suffix(ppath.suffix + ".tmp." + uuid.uuid4().hex[:8])
     try:
-        df.to_parquet(tmp, index=False, compression="zstd")
+        pa_table = pa.Table.from_pandas(df, preserve_index=False)
+        # Ensure zero Arrow null-typed columns survive into Parquet
+        if any(pa.types.is_null(f.type) for f in pa_table.schema):
+            new_arrays = []
+            new_fields = []
+            for idx_col, field in enumerate(pa_table.schema):
+                if pa.types.is_null(field.type):
+                    target_type = _arrow_type_for_col(field.name, sd_fix)
+                    new_arrays.append(pa.nulls(pa_table.num_rows, type=target_type))
+                    new_fields.append(pa.field(field.name, target_type))
+                else:
+                    new_arrays.append(pa_table.column(idx_col))
+                    new_fields.append(field)
+            pa_table = pa.Table.from_arrays(new_arrays, schema=pa.schema(new_fields))
+        pq.write_table(pa_table, tmp, compression="zstd")
         os.replace(tmp, ppath)
     except Exception:
-        if tmp.exists(): tmp.unlink()
+        if tmp.exists():
+            tmp.unlink()
         raise
 
     for i in issues:
-        if i.check in ("column_rename", "symbol_format", "_source_pollution",
-                       "extra_columns", "missing_columns", "date_type", "non_zstd_compression"):
+        if i.check in (
+            "column_rename",
+            "symbol_format",
+            "_source_pollution",
+            "extra_columns",
+            "missing_columns",
+            "date_type",
+            "non_zstd_compression",
+            "arrow_null_type",
+        ):
             i.fix_applied = True
     return fixes
 
