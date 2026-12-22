@@ -792,23 +792,62 @@ class DataFetcher:
         if sina_only:
             # 新浪接口只提供未复权行情，绝不把原始价格伪装成 qfq/hfq。
             needed = ["none"]
+        fast_tencent = os.environ.get("QDATA_FAST_TENCENT", "").lower() in {
+            "1", "true", "yes"
+        }
         inc_start, inc_end = self._incremental_range("stock_daily", ctx)
+        from ..core.store.normalize import compute_missing_derived_fields as _cmdf
+
         for adj in needed:
+            if (
+                ctx.is_single_day
+                and len(ctx.symbols) > 1
+                and not sina_only
+                and not fast_tencent
+            ):
+                try:
+                    raw = self._ds.get_stock_daily(
+                        list(ctx.symbols),
+                        start_date=ctx.end_date_str,
+                        end_date=ctx.end_date_str,
+                        adjust=adj,
+                    )
+                    if isinstance(raw, dict) and raw:
+                        bulk_df = self._flatten_symbol_dict(raw, "stock_daily")
+                        if not bulk_df.empty:
+                            bulk_df["adjust"] = adj
+                            bulk_df = self._normalizer.normalize(
+                                "stock_daily", bulk_df, {"adjust": adj}
+                            )
+                            bulk_df = _cmdf(bulk_df)
+                            self._upsert_write("stock_daily", bulk_df)
+                            rows = len(bulk_df)
+                            total += rows
+                            logger.info(
+                                "  stock_daily adjust=%s (bulk %s): %d rows",
+                                adj,
+                                ctx.end_date_str,
+                                rows,
+                            )
+                            continue
+                except Exception as e:
+                    logger.debug(
+                        "  stock_daily bulk fetch adjust=%s failed, falling back: %s",
+                        adj,
+                        e,
+                    )
+
             # 区间回补也按单标的并发请求，而不是把 30 个标的交给 adapter
             # 内部串行循环。腾讯 fallback 对当前网络可用，吞吐量提升一个数量级；
             # _fetch_and_store_concurrent 会保留失败标的，后续质量报告可判定覆盖率。
             def _fetch_one(sym, sd, ed, _adj=adj):
                 if sina_only:
                     return _fetch_sina_daily(sym, sd, ed)
-                if os.environ.get("QDATA_FAST_TENCENT", "").lower() in {
-                    "1", "true", "yes"
-                }:
+                if fast_tencent:
                     return _fetch_tencent_daily(sym, sd, ed, _adj)
                 return self._ds.get_stock_daily(
                     sym, start_date=sd, end_date=ed, adjust=_adj
                 )
-
-            from ..core.store.normalize import compute_missing_derived_fields as _cmdf
 
             stock_workers = int(
                 os.environ.get("QDATA_STOCK_DAILY_WORKERS", str(FETCH_MAX_WORKERS))
@@ -830,6 +869,49 @@ class DataFetcher:
                 "  stock_daily: total %d rows (adjust=%s)", total, ",".join(needed)
             )
         return total
+
+    @register_handler("adj_factor")
+    def _fetch_adj_factor(self, ctx: FetchContext) -> int:
+        if self._should_skip("adj_factor", ctx):
+            return 0
+        symbols = (
+            ctx.symbols if ctx.symbols is not None else self._load_full_symbols()
+        )
+        if not symbols:
+            logger.info("adj_factor: no symbols, skip")
+            return 0
+        if ctx.is_single_day and len(symbols) > 1:
+            try:
+                raw = self._ds.get_adj_factor(
+                    list(symbols),
+                    start_date=ctx.end_date_str,
+                    end_date=ctx.end_date_str,
+                )
+                if isinstance(raw, dict) and raw:
+                    bulk_df = self._flatten_symbol_dict(raw, "adj_factor")
+                    if not bulk_df.empty:
+                        bulk_df = self._normalizer.normalize("adj_factor", bulk_df)
+                        self._upsert_write("adj_factor", bulk_df)
+                        logger.info(
+                            "  adj_factor (bulk %s): %d rows",
+                            ctx.end_date_str,
+                            len(bulk_df),
+                        )
+                        return len(bulk_df)
+            except Exception as e:
+                logger.debug(
+                    "  adj_factor bulk fetch failed, falling back: %s", e
+                )
+        inc_start, inc_end = self._incremental_range("adj_factor", ctx)
+        return self._fetch_and_store(
+            "adj_factor",
+            lambda s, sd, ed: self._ds.get_adj_factor(
+                s, start_date=sd, end_date=ed
+            ),
+            symbols,
+            start_date=inc_start,
+            end_date=inc_end,
+        )
 
     def _needed_stock_daily_adjusts(self, ctx: FetchContext) -> list[str]:
         """Return which adjust types still need to be fetched for stock_daily."""

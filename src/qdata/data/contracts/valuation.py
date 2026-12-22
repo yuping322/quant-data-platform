@@ -20,6 +20,7 @@ TABLES = [
             ),
         ),
         concurrent_fetch=True,
+        route_category="valuation",
         api_expose=False,
     ),
     TableDef(

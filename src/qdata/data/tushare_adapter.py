@@ -114,8 +114,10 @@ class TushareDataSource(AbstractDataSource):
                 sleep_sec=self._RATE_LIMIT_SLEEP_SEC,
                 max_retries=self._RATE_LIMIT_MAX_RETRIES,
             )
-        except ImportError:
-            raise RuntimeError("tushare 未安装。运行: pip install tushare")
+        except ImportError as exc:
+            raise RuntimeError(
+                f"tushare 导入失败 ({exc})。运行: pip install tushare six"
+            ) from exc
 
     _RATE_LIMIT_PATTERNS = ("频率超限", "rate limit", "Too Many Requests")
     _RATE_LIMIT_SLEEP_SEC = 1.2
@@ -341,8 +343,8 @@ class TushareDataSource(AbstractDataSource):
         batch_df["symbol"] = batch_df["ts_code"].apply(
             lambda x: f"{x.split('.')[0].upper()}.{x.split('.')[1].upper()}"
         )
-        # 复权处理
-        if adjust in ("qfq", "hfq"):
+        # 复权处理（单日批次锚到当日 = 最新交易日：qfq OHLC == raw OHLC，无需多拉一次 adj_factor）
+        if adjust == "hfq":
             try:
                 adj_df = self._pro.adj_factor(trade_date=self._normalize_date(date))
                 if adj_df is not None and not adj_df.empty:
@@ -350,17 +352,10 @@ class TushareDataSource(AbstractDataSource):
                         adj_df[["ts_code", "adj_factor"]], on="ts_code", how="left"
                     )
                     batch_df["adj_factor"] = batch_df["adj_factor"].astype(float)
-                    if adjust == "qfq":
-                        # 单日批次锚到当日 = 最新交易日：qfq OHLC == raw OHLC（不缩放）
-                        # 旧实现 `price * adj_factor / adj_factor.max()` 是横截面缩放，
-                        # 不是标准前复权，并且 `adj_factor.max()` 在 adj 数据异常时
-                        # 会让 qfq/hfq 各只剩 1 行写入（07-02/07-03 已观察）。
-                        pass
-                    else:  # hfq
-                        for col in ["open", "high", "low", "close"]:
-                            batch_df[col] = (
-                                batch_df[col].astype(float) * batch_df["adj_factor"]
-                            )
+                    for col in ["open", "high", "low", "close"]:
+                        batch_df[col] = (
+                            batch_df[col].astype(float) * batch_df["adj_factor"]
+                        )
                     batch_df = batch_df.drop(columns=["adj_factor"])
             except Exception as e:
                 logger.debug("batch adj_factor failed: %s", e)
@@ -373,19 +368,24 @@ class TushareDataSource(AbstractDataSource):
             batch_df["amount"] = batch_df["amount"] * 1000
         if "volume" in batch_df.columns:
             batch_df["volume"] = batch_df["volume"] * 100
-        # 拆分为每股票一个 DataFrame
+        # 预先排序、设置索引并删列一次，避免 5500 次重复 pandas 索引构建触发路由 10s 超时
+        batch_df = batch_df.sort_values("date", kind="mergesort")
+        sym_arr = batch_df["symbol"].tolist()
+        indexed = batch_df.drop(
+            columns=["ts_code", "symbol"], errors="ignore"
+        ).set_index("date")
+        indexed.index = _pd.DatetimeIndex(indexed.index)
+        pos_map: dict[str, list[int]] = {}
+        for idx_i, sym_val in enumerate(sym_arr):
+            pos_map.setdefault(sym_val, []).append(idx_i)
         result = {}
         for s in symbols:
-            s_df = batch_df[batch_df["symbol"] == s].copy()
-            if s_df.empty:
+            positions = pos_map.get(s)
+            if not positions:
                 continue
-            s_df = s_df.set_index("date")
-            s_df.index = _pd.DatetimeIndex(s_df.index)
-            s_df = s_df.sort_index()
-            s_df = s_df.drop(columns=["ts_code", "symbol"], errors="ignore")
-            if count is not None and len(s_df) > count:
-                s_df = s_df.tail(count)
-            result[s] = s_df
+            if count is not None and len(positions) > count:
+                positions = positions[-count:]
+            result[s] = indexed.iloc[positions]
         return result
 
     def get_stock_minute(
@@ -3171,8 +3171,51 @@ class TushareDataSource(AbstractDataSource):
             return pd.DataFrame()
 
     def get_adj_factor(
-        self, symbol: str, start_date: str | None = None, end_date: str | None = None
-    ) -> pd.DataFrame:
+        self,
+        symbol: str | list[str],
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame | dict[str, pd.DataFrame]:
+        if isinstance(symbol, list):
+            if start_date and start_date == end_date:
+                try:
+                    self._ensure_pro()
+                    batch = self._pro.adj_factor(
+                        trade_date=self._normalize_date(start_date)
+                    )
+                    if batch is not None and not batch.empty:
+                        batch = batch.rename(columns={"trade_date": "date"})
+                        batch["date"] = pd.to_datetime(batch["date"])
+                        batch["symbol"] = batch["ts_code"].apply(
+                            lambda x: f"{x.split('.')[0].upper()}.{x.split('.')[1].upper()}"
+                        )
+                        batch = batch.sort_values("date", kind="mergesort")
+                        sym_arr = batch["symbol"].tolist()
+                        indexed = batch.drop(
+                            columns=["ts_code", "symbol"], errors="ignore"
+                        ).set_index("date")
+                        indexed.index = pd.DatetimeIndex(indexed.index)
+                        pos_map: dict[str, list[int]] = {}
+                        for idx_i, sym_val in enumerate(sym_arr):
+                            pos_map.setdefault(sym_val, []).append(idx_i)
+                        result: dict[str, pd.DataFrame] = {}
+                        for s in symbol:
+                            key = self._normalize_symbol(s)
+                            positions = pos_map.get(key)
+                            if not positions:
+                                continue
+                            result[s] = indexed.iloc[positions]
+                        return result
+                except Exception as e:
+                    if classify_error(e) is ErrorType.RETRYABLE:
+                        raise
+                    logger.debug(
+                        "Batch get_adj_factor failed, falling back to per-symbol: %s",
+                        e,
+                    )
+            return {
+                s: self.get_adj_factor(s, start_date, end_date) for s in symbol
+            }
         try:
             self._ensure_pro()
             ts_symbol = self._normalize_symbol(symbol)
@@ -4091,6 +4134,7 @@ SOURCE_SPEC = SourceSpec(
     name="tushare",
     adapter_type=TushareDataSource,
     bindings=(
+        SourceBinding(contract="adj_factor", priority=0, method="get_adj_factor"),
         SourceBinding(contract="analyst_forecast", priority=1000, method="get_analyst_forecast", role="backup"),
         SourceBinding(contract="analyst_report", priority=1, method="get_analyst_report"),
         SourceBinding(contract="call_auction", priority=1, method="get_call_auction"),

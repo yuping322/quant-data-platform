@@ -27,8 +27,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tushare = ["tushare>=1.4.29"]
-all-sources = ["tushare>=1.4.29"]
+tushare = ["tushare>=1.4.29", "six>=1.16.0"]
+all-sources = ["tushare>=1.4.29", "six>=1.16.0"]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
