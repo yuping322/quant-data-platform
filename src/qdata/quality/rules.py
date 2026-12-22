@@ -41,9 +41,9 @@ CRITICAL_NON_ALL_NULL_COLS: dict[str, tuple[str, ...]] = {
 }
 
 _UNIT_HEURISTICS: tuple[tuple[str, float, str], ...] = (
-    ("amount", AMOUNT_MIN_YUAN, "amount < 1 元，疑似单位错误（分/厘）"),
-    ("volume", VOLUME_MIN_SHARES, "volume < 100 股，疑似手→股未换算"),
-    ("market_cap", MARKET_CAP_MIN_YUAN, "market_cap < 1e8 元，疑似万元→元未换算"),
+    ("amount", AMOUNT_MIN_YUAN, "amount < 1 元, 疑似单位错误 (分/厘)"),
+    ("volume", VOLUME_MIN_SHARES, "volume < 100 股, 疑似手→股未换算"),
+    ("market_cap", MARKET_CAP_MIN_YUAN, "market_cap < 1e8 元, 疑似万元→元未换算"),
 )
 
 
@@ -156,7 +156,10 @@ def check_frame_value_sanity(
                             ValueRuleIssue(
                                 code=f"ohlcv_{pcol}_outside_range",
                                 severity="warning",
-                                detail=f"OHLCV invariant violated: {pcol} outside [low, high] on {bad_env} rows",
+                                detail=(
+                                    f"OHLCV invariant violated: {pcol} outside "
+                                    f"[low, high] on {bad_env} rows"
+                                ),
                                 affected_rows=bad_env,
                                 column=pcol,
                             )
@@ -249,7 +252,11 @@ def check_frame_value_sanity(
                     )
                 )
         elif {"close", "pre_close", "date"}.issubset(df.columns):
-            code_col = "etf_code" if "etf_code" in df.columns else ("symbol" if "symbol" in df.columns else None)
+            code_col = (
+                "etf_code"
+                if "etf_code" in df.columns
+                else ("symbol" if "symbol" in df.columns else None)
+            )
             if code_col is not None and len(df) >= 2:
                 tmp = df[[code_col, "date", "close", "pre_close"]].copy()
                 tmp["_c"] = pd.to_numeric(tmp["close"], errors="coerce")
@@ -307,7 +314,10 @@ def check_frame_value_sanity(
                     ValueRuleIssue(
                         code="market_cap_unit_mismatch",
                         severity="warning",
-                        detail=f"unit anomaly: stock_valuation.market_cap median={med:.2f} looks like 万元 instead of 元",
+                        detail=(
+                            f"unit anomaly: stock_valuation.market_cap median={med:.2f} "
+                            "looks like 万元 instead of 元"
+                        ),
                         affected_rows=len(mc),
                         column="market_cap",
                     )
@@ -334,7 +344,7 @@ def check_primary_key_integrity(
             ValueRuleIssue(
                 code="pk_missing_column",
                 severity="critical",
-                detail=f"主键列缺失：{missing}",
+                detail=f"主键列缺失: {missing}",
                 affected_rows=len(missing),
                 column=missing[0],
             )
@@ -356,7 +366,7 @@ def check_primary_key_integrity(
             ValueRuleIssue(
                 code="pk_null",
                 severity="critical",
-                detail=f"主键列 {present} 存在空值，这些行会被丢弃",
+                detail=f"主键列 {present} 存在空值, 这些行会被丢弃",
                 affected_rows=n_null,
                 column=",".join(present),
             )
@@ -414,7 +424,7 @@ def check_date_bounds(
             ValueRuleIssue(
                 code="date_out_of_range",
                 severity="warning",
-                detail=f"{date_col} 晚于 {tomorrow.date()}（未来日期）",
+                detail=f"{date_col} 晚于 {tomorrow.date()} (未来日期)",
                 affected_rows=n_future,
                 column=date_col,
             )

@@ -145,6 +145,10 @@ def refresh_manifest(
     updated = dict(existing)
     updated.update(stats)
     updated["updated_at_utc"] = now_utc
+    if isinstance(updated.get("summary"), dict):
+        updated["summary"] = {**updated["summary"], **stats}
+    if "generated_at" in updated:
+        updated["generated_at"] = now_utc
 
     if not dry_run:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)

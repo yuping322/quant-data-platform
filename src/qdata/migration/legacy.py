@@ -14,8 +14,8 @@ from typing import Any
 import pandas as pd
 
 from qdata.catalog import Catalog
-from qdata.core.store.parquet import is_valid_parquet_file
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
+from qdata.core.store.parquet import is_valid_parquet_file
 from qdata.ingestion import Materializer
 from qdata.providers import FieldState, legacy_bindings
 from qdata.quality import QualityLedger, contract_gate, dataset_gate

@@ -172,17 +172,15 @@ def _run_inprocess_data_subcmd(*args: str) -> tuple[int, str, str] | None:
 
 
 def _run_subcmd(*args: str, timeout: int = 300) -> tuple[int, str, str]:
-    """Run subcommand via uv/analysis-v2, or in-process fallback in standalone qdata."""
+    """Run subcommand via in-process standalone fallback, analysis-v2 CLI, or qdata.cli."""
     import shutil
 
-    if shutil.which("uv"):
-        cmd = ["uv", "run", "analysis-v2", *args]
-    elif shutil.which("analysis-v2"):
+    inproc = _run_inprocess_data_subcmd(*args)
+    if inproc is not None:
+        return inproc
+    if shutil.which("analysis-v2"):
         cmd = ["analysis-v2", *args]
     else:
-        inproc = _run_inprocess_data_subcmd(*args)
-        if inproc is not None:
-            return inproc
         cmd = [sys.executable, "-m", "qdata.cli", *args]
     proc = subprocess.run(
         cmd,

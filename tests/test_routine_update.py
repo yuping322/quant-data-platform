@@ -110,7 +110,19 @@ def test_scan_and_refresh_manifest_preserves_metadata(tmp_path: Path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
-            {"schema_version": "2.3.1", "version": "v2.4.0", "shard_redline_mb": 7.5}
+            {
+                "schema_version": "2.3.1",
+                "version": "v2.4.0",
+                "shard_redline_mb": 7.5,
+                "generated_at": "2026-12-20T02:30:00Z",
+                "summary": {
+                    "total_tables": 1,
+                    "total_files": 1,
+                    "total_rows": 1,
+                    "max_shard_mb": 0.1,
+                    "compression": "zstd",
+                },
+            }
         ),
         encoding="utf-8",
     )
@@ -128,6 +140,12 @@ def test_scan_and_refresh_manifest_preserves_metadata(tmp_path: Path):
     assert saved["total_files"] == 2
     assert saved["total_rows"] == 8
     assert "updated_at_utc" in saved
+    assert saved["generated_at"] == saved["updated_at_utc"]
+    assert saved["summary"]["compression"] == "zstd"
+    assert saved["summary"]["total_tables"] == 2
+    assert saved["summary"]["total_files"] == 2
+    assert saved["summary"]["total_rows"] == 8
+    assert saved["summary"]["max_shard_mb"] == saved["max_shard_mb"]
 
 
 def test_cli_dry_run_real_doctor_gate_healthy(tmp_path: Path):
@@ -195,11 +213,54 @@ def test_doctor_gate_failure_returns_nonzero(
 def test_workflow_file_exists_and_contains_expected_triggers():
     assert WORKFLOW_PATH.exists()
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert 'cron: "0 11 * * 1-5"' in text
-    assert 'cron: "0 2 * * 6"' in text
+    assert 'cron: "17 11 * * 1-5"' in text
+    assert 'cron: "17 2 * * 6"' in text
     assert "workflow_dispatch:" in text
     assert "QDATA_TUSHARE_TOKEN" in text
     assert "ANALYSIS_TUSHARE_TOKEN" in text
     assert "QDATA_ALLOWED_SOURCES: tushare" in text
     assert "RCLONE_CONF" in text
     assert "scripts/routine_update.py" in text
+
+
+def test_workflow_yaml_structure_and_guards():
+    import yaml
+
+    doc = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict)
+    # PyYAML 1.1 parses bare `on:` as boolean True.
+    triggers = doc.get("on") or doc.get(True)
+    assert isinstance(triggers, dict)
+    crons = [entry["cron"] for entry in triggers["schedule"]]
+    assert crons == ["17 11 * * 1-5", "17 2 * * 6"]
+
+    # Job-level env must never reference `runner.*` (causes 0s parse failure on GitHub).
+    job = doc["jobs"]["update-lake"]
+    job_env = job.get("env", {})
+    for key, value in job_env.items():
+        assert "runner." not in str(value), f"job env {key} must not reference runner.*"
+
+    steps = job["steps"]
+    by_name = {step.get("name"): step for step in steps}
+
+    # RCLONE_CONF must be passed via step env:, never interpolated in a heredoc.
+    rclone_step = by_name["Install and configure rclone"]
+    assert "RCLONE_CONF" in rclone_step.get("env", {})
+    assert "${{ secrets.RCLONE_CONF }}" not in rclone_step.get("run", "")
+
+    validate_step = by_name["Validate required secrets"]
+    assert "RCLONE_CONF" in validate_step.get("env", {})
+    assert "${{ secrets.RCLONE_CONF }}" not in validate_step.get("run", "")
+
+    # Both pull and push must exclude rollback/backup folders.
+    for step_name in (
+        "Pull Google Drive data lake into runner workspace",
+        "Push updated Parquet shards & manifest.json back to Google Drive",
+    ):
+        run_cmd = by_name[step_name]["run"]
+        assert "_rollback*/**" in run_cmd
+        assert "_backup*/**" in run_cmd
+
+    # Failure alert step must exist with if: failure().
+    failure_steps = [s for s in steps if str(s.get("if", "")).strip() == "failure()"]
+    assert failure_steps, "expected a failure alert step with if: failure()"

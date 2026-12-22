@@ -16,9 +16,9 @@ from .rules import (
 __all__ = [
     "CRITICAL_NON_ALL_NULL_COLS",
     "EXPECTED_COMPRESSION",
-    "GateResult",
     "MAX_SHARD_SIZE_MB",
     "OHLCV_TABLES",
+    "GateResult",
     "QualityLedger",
     "ValueRuleIssue",
     "check_date_bounds",

@@ -386,3 +386,42 @@ def test_doctor_collect_report_standalone_no_parse_error(tmp_path, monkeypatch):
     assert not rep.fields_check.extra.get("parse_error")
     assert not rep.freshness_check.extra.get("parse_error")
     assert rep.verdict == "HEALTHY"
+
+
+def test_doctor_collect_report_standalone_with_uv_on_path(tmp_path, monkeypatch):
+    """Regression: doctor.collect_report() stays HEALTHY even when `uv` is on PATH."""
+    import shutil
+
+    import qdata.core.config as qcfg
+    from qdata.core.store.parquet import write_atomic_parquet
+    from qdata.data_quality import doctor
+
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2026-12-21")],
+                "is_trading_day": [True],
+                "fetch_date": [pd.Timestamp("2026-12-21")],
+                "_source": ["tushare"],
+            }
+        ),
+        meta_dir / "trading_calendar.parquet",
+        schema={
+            "date": "date",
+            "is_trading_day": "bool",
+            "fetch_date": "date",
+            "_source": "string",
+        },
+    )
+    monkeypatch.setattr(qcfg, "MARKET_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None
+    )
+
+    rep = doctor.collect_report(max_lag_hours=48)
+    assert not rep.schema_check.extra.get("parse_error")
+    assert not rep.fields_check.extra.get("parse_error")
+    assert not rep.freshness_check.extra.get("parse_error")
+    assert rep.verdict == "HEALTHY"
