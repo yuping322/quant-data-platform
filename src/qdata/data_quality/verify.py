@@ -148,13 +148,11 @@ class CacheSource:
 def cross_validate_api(
     symbols: list[str], tables: list[str], tolerance: float = 0.05
 ) -> dict[str, Any]:
-    from qdata.data.akshare_adapter import AKShareDataSource
-    from qdata.data.eastmoney_adapter import EastMoneyDataSource
+    from qdata.data.tushare_adapter import TushareDataSource
 
     sources = {}
     for name, cls in [
-        ("AKShare", AKShareDataSource),
-        ("EastMoney", EastMoneyDataSource),
+        ("Tushare", TushareDataSource),
     ]:
         try:
             sources[name] = cls()

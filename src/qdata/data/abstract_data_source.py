@@ -2967,22 +2967,10 @@ class DataSourceContext:
         Raises:
             RuntimeError: 数据源不存在或不支持实时行情
         """
-        if source == "mootdx":
-            from .mootdx_adapter import MootdxDataSource
+        from qdata.core.exceptions import DataSourceUnavailableError
 
-            ds = MootdxDataSource(**kwargs)
-        else:
-            from qdata.core.exceptions import DataSourceUnavailableError
-
-            msg = f"数据源 '{source}' 不存在或不支持实时行情。当前仅 'mootdx' 可用"
-            raise DataSourceUnavailableError(msg)
-
-        if not isinstance(ds, RealTimeMixin):
-            from qdata.core.exceptions import DataSourceUnavailableError
-
-            msg = f"数据源 '{source}' 未实现 RealTimeMixin，无法提供实时行情"
-            raise DataSourceUnavailableError(msg)
-        return ds
+        msg = f"数据源 '{source}' 不存在或不支持实时行情（冷备实时适配器已归档移除）"
+        raise DataSourceUnavailableError(msg)
 
     @classmethod
     @contextmanager

@@ -121,18 +121,6 @@ def test_all_symbols_txt_has_no_bogus_920_sh():
     assert any(s.startswith("920") and s.endswith(".BJ") for s in lines)
 
 
-def test_baostock_normalize_bse_all_prefixes():
-    """BaoStock adapter must route 43/83/87/92/.BJ to bj.<code>."""
-    from qdata.data.baostock_adapter import BaoStockDataSource
-
-    ds = BaoStockDataSource.__new__(BaoStockDataSource)
-    assert ds._normalize_symbol("920002.BJ") == "bj.920002"
-    assert ds._normalize_symbol("430047.BJ") == "bj.430047"
-    assert ds._normalize_symbol("830799") == "bj.830799"
-    assert ds._normalize_symbol("600519.SH") == "sh.600519"
-    assert ds._normalize_symbol("000001.SZ") == "sz.000001"
-
-
 def test_audit_detects_and_fixes_arrow_null_type(tmp_path):
     """audit_partition flags Arrow null-typed columns and fix_partition casts them to concrete types."""
     from datetime import datetime
@@ -283,11 +271,9 @@ def test_quality_physical_health_ssot_detects_arrow_null_type(tmp_path):
 
 
 def test_symbol_and_market_prefix_ssot_handles_bse_920_etf_51_bshare_900_and_bjse():
-    """Framework SSoT: market_prefix, normalize_symbol, JoinQuant, and TickFlow agree on 920xxx/900xxx/510xxx/.BJSE."""
+    """Framework SSoT: market_prefix and normalize_symbol agree on 920xxx/900xxx/510xxx/.BJSE."""
     from qdata.core.field_mapping import normalize_symbol
     from qdata.core.market_rules import market_prefix
-    from qdata.data.joinquant_adapter import JoinQuantDataSource
-    from qdata.data.tickflow_adapter import _symbol_to_tickflow
 
     assert market_prefix("920002") == "bj"
     assert market_prefix("900901") == "sh"
@@ -301,15 +287,6 @@ def test_symbol_and_market_prefix_ssot_handles_bse_920_etf_51_bshare_900_and_bjs
     assert normalize_symbol("920002") == "920002.BJ"
     assert normalize_symbol("900901") == "900901.SH"
     assert normalize_symbol("510300") == "510300.SH"
-
-    assert JoinQuantDataSource._to_jq_symbol("920002") == "920002.BJSE"
-    assert JoinQuantDataSource._to_jq_symbol("900901") == "900901.XSHG"
-    assert JoinQuantDataSource._to_jq_symbol("510300") == "510300.XSHG"
-    assert JoinQuantDataSource._to_jq_symbol("920002.BJ") == "920002.BJSE"
-
-    assert _symbol_to_tickflow("920002") == "920002.BJ"
-    assert _symbol_to_tickflow("900901") == "900901.SH"
-    assert _symbol_to_tickflow("510300") == "510300.SH"
 
 
 def test_write_table_uses_zstd_and_no_arrow_null(tmp_path):

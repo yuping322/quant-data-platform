@@ -437,10 +437,7 @@ class AutoDataSource(AbstractDataSource):
                     self._sources[source_name] = snapshot.source_factories[
                         source_name
                     ]()
-                elif source_name == "jk2bt":
-                    from .jk2bt_data_adapter import Jk2btDataAdapter
 
-                    self._sources[source_name] = Jk2btDataAdapter()
             except Exception as e:
                 logger.warning("Failed to initialize %s: %s", source_name, e)
                 self._init_errors[source_name] = str(e)

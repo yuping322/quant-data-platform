@@ -108,44 +108,9 @@ from .storage import (
     StorageDataSource,  # 唯一非懒加载的（纯 parquet 读取，无 akshare 依赖）
 )
 
-# JoinQuant 适配器（如果 jqdatasdk/jqdata 可用）
-try:
-    from .joinquant_adapter import JoinQuantDataSource
-except ImportError:
-    JoinQuantDataSource = None  # type: ignore
-
-# Lixinger / BigQuant / Mootdx — 懒加载
-LixingerDataSource = None
-BigQuantDataSource = None
-MootdxDataSource = None
-NewsNowDataSource = None
-
-# BigQuant 适配器（通过 CLI）
-try:
-    from .bigquant_data_adapter import BigQuantDataSource
-except ImportError:
-    BigQuantDataSource = None  # type: ignore
-
-# 理杏仁适配器（如果存在）
-try:
-    from .lixinger_adapter import LixingerDataSource
-except ImportError:
-    LixingerDataSource = None  # type: ignore
-
-# Mootdx 通达信实时数据源适配器
-try:
-    from .mootdx_adapter import MootdxDataSource
-except ImportError:
-    MootdxDataSource = None  # type: ignore
-
-# 数据源适配器（懒加载 - 避免导入 akshare 触发 py_mini_racer dlsym 崩溃）
+# 生产数据源适配器（仅保留 Tushare Pro 与本地 StorageDataSource）
 _ADAPTER_CLASSES = {
-    "AKShareDataSource": "akshare_adapter",
-    "EastMoneyDataSource": "eastmoney_adapter",
-    "BaoStockDataSource": "baostock_adapter",
     "TushareDataSource": "tushare_adapter",
-    "EFinanceDataSource": "efinance_adapter",
-    "NewsNowDataSource": "newsnow_adapter",
 }
 
 # 自动初始化数据源（延迟到首次调用 API 时执行）
@@ -167,44 +132,10 @@ def _ensure_initialized() -> None:
         def _init_and_register(name: str, ds_instance) -> None:
             DataSourceContext.set_data_source(ds_instance)
 
-        if DEFAULT_DATA_SOURCE == "akshare":
-            from .akshare_adapter import AKShareDataSource
-
-            _init_and_register("akshare", AKShareDataSource())
-        elif DEFAULT_DATA_SOURCE == "eastmoney":
-            from .eastmoney_adapter import EastMoneyDataSource
-
-            _init_and_register("eastmoney", EastMoneyDataSource())
-        elif DEFAULT_DATA_SOURCE == "baostock":
-            from .baostock_adapter import BaoStockDataSource
-
-            _init_and_register("baostock", BaoStockDataSource())
-        elif DEFAULT_DATA_SOURCE == "tushare":
+        if DEFAULT_DATA_SOURCE == "tushare":
             from .tushare_adapter import TushareDataSource
 
             _init_and_register("tushare", TushareDataSource())
-        elif DEFAULT_DATA_SOURCE == "efinance":
-            from .efinance_adapter import EFinanceDataSource
-
-            _init_and_register("efinance", EFinanceDataSource())
-        elif DEFAULT_DATA_SOURCE == "lixinger" and LixingerDataSource is not None:
-            _init_and_register("lixinger", LixingerDataSource())
-        elif DEFAULT_DATA_SOURCE == "jk2bt":
-            from .jk2bt_data_adapter import Jk2btDataAdapter
-
-            _init_and_register("jk2bt", Jk2btDataAdapter())
-        elif DEFAULT_DATA_SOURCE == "joinquant" and JoinQuantDataSource is not None:
-            _init_and_register("joinquant", JoinQuantDataSource())
-        elif DEFAULT_DATA_SOURCE == "bigquant" and BigQuantDataSource is not None:
-            _init_and_register("bigquant", BigQuantDataSource())
-        elif DEFAULT_DATA_SOURCE == "mootdx" and MootdxDataSource is not None:
-            from ..core.config import MOOTDX_BESTIP, MOOTDX_TIMEOUT
-
-            _init_and_register(
-                "mootdx", MootdxDataSource(bestip=MOOTDX_BESTIP, timeout=MOOTDX_TIMEOUT)
-            )
-        elif DEFAULT_DATA_SOURCE == "newsnow":
-            _init_and_register("newsnow", NewsNowDataSource())
         elif DEFAULT_DATA_SOURCE == "storage":
             from qdata.schemas import TABLES
 

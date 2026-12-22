@@ -1678,12 +1678,6 @@ class StorageDataSource(AbstractDataSource):
                 return pd.read_parquet(snapshot_path)
             except Exception:
                 pass
-        try:
-            from .akshare_adapter import AKShareDataSource
-
-            return AKShareDataSource().get_market_anomalies()
-        except Exception:
-            pass
         return pd.DataFrame()
 
     def get_new_high_low_stat(self) -> pd.DataFrame:
@@ -1697,12 +1691,6 @@ class StorageDataSource(AbstractDataSource):
                 return pd.read_parquet(snapshot_path)
             except Exception:
                 pass
-        try:
-            from .akshare_adapter import AKShareDataSource
-
-            return AKShareDataSource().get_new_high_low_stat()
-        except Exception:
-            pass
         return pd.DataFrame()
 
     def get_revenue_composition(
@@ -1799,19 +1787,9 @@ class StorageDataSource(AbstractDataSource):
         source_id: str = "wallstreetcn-quick",
         limit: int = 50,
     ) -> pd.DataFrame:
-        """拉取金融新闻（委托 NewsNowDataSource 实时拉取）。"""
-        try:
-            from qdata.data.newsnow_adapter import NewsNowDataSource as _NN
-        except ImportError:
-            logger.warning("NewsNowDataSource not available")
-            return pd.DataFrame()
-        _nn = _NN()
-        try:
-            df = _nn.get_news_data(source_id, limit=limit)
-            return df if df is not None else pd.DataFrame()
-        except Exception as e:
-            logger.warning("get_news_data(%s) failed: %s", source_id, e)
-            return pd.DataFrame()
+        """拉取金融新闻（无本地实时新闻源时返回空 DataFrame）。"""
+        logger.debug("get_news_data(%s, limit=%d): no live news adapter configured", source_id, limit)
+        return pd.DataFrame()
 
     def get_peer_comparison(
         self, symbol: str, comparison_type: str = "growth"

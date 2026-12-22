@@ -95,18 +95,12 @@ class _SourceAdapter:
 
 
 def build_new_stack_sources() -> dict[str, Callable[[], Any]]:
-    """Build lazy constructors for at least two independent market data sources."""
-    def _make_akshare() -> _SourceAdapter:
-        from qdata.data.akshare_adapter import AKShareDataSource
-
-        return _SourceAdapter("akshare", AKShareDataSource())
-
+    """Build lazy constructors for configured market data sources."""
     def _make_tushare() -> _SourceAdapter:
         from qdata.data.tushare_adapter import TushareDataSource
 
         return _SourceAdapter("tushare", TushareDataSource())
 
     return {
-        "akshare": _make_akshare,
         "tushare": _make_tushare,
     }

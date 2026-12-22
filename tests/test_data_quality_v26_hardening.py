@@ -99,7 +99,7 @@ def test_new_stack_shim_builds_two_lazy_sources():
     from qdata.data_quality._new_stack_shim import build_new_stack_sources
 
     built = build_new_stack_sources()
-    assert set(built) == {"akshare", "tushare"}
+    assert set(built) == {"tushare"}
     assert all(callable(v) for v in built.values())
 
 

@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -e '.[dev,akshare,tushare]'
+      - run: pip install -e '.[dev,tushare]'
       - name: Fail if provider tests silently skip here
         run: python -m pytest -q -m "not live" -p no:cacheprovider -rs
 

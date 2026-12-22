@@ -31,16 +31,7 @@ from qdata.data.adapter_discovery import (
 # 跳到下一个候选，属于"配置了但从未真正生效"的历史遗留死配置。
 # AutoRegistry 的 binding 校验（_is_trivial_not_implemented + 直接实现检查）
 # 就是为了捕获这类问题而设计的，因此这里不复现它们，只如实记录。
-_KNOWN_DEAD_PRIORITY_ENTRIES = {
-    ("get_daily_basic", "akshare"),
-    ("get_daily_basic", "eastmoney"),
-    ("get_theme_basket", "eastmoney"),
-    ("get_theme_list", "eastmoney"),
-    ("resolve_symbol_themes", "eastmoney"),
-    ("get_index_components", "efinance"),
-    ("get_news_flash", "newsnow"),
-    ("get_realtime_news", "newsnow"),
-}
+_KNOWN_DEAD_PRIORITY_ENTRIES: set[tuple[str, str]] = set()
 
 
 @pytest.fixture(scope="module")
@@ -49,18 +40,7 @@ def snapshot():
     return AutoRegistry.get().build()
 
 
-_ROUTED_SOURCES = {
-    "akshare",
-    "baostock",
-    "eastmoney",
-    "efinance",
-    "joinquant",
-    "lixinger",
-    "mootdx",
-    "newsnow",
-    "tickflow",
-    "tushare",
-}
+_ROUTED_SOURCES = {"tushare"}
 
 
 def test_all_ten_routed_sources_accounted_for(snapshot):
@@ -125,17 +105,7 @@ def test_no_binding_targets_a_known_dead_entry():
     if blocked:
         pytest.skip(f"需要可选 provider SDK 才能校验死绑定: {sorted(blocked)}")
 
-    from qdata.data.akshare_adapter import AKShareDataSource
-    from qdata.data.eastmoney_adapter import EastMoneyDataSource
-    from qdata.data.efinance_adapter import EFinanceDataSource
-    from qdata.data.newsnow_adapter import NewsNowDataSource
-
-    adapters = {
-        "akshare": AKShareDataSource,
-        "eastmoney": EastMoneyDataSource,
-        "efinance": EFinanceDataSource,
-        "newsnow": NewsNowDataSource,
-    }
+    adapters: dict[str, type] = {}
     for method, source in _KNOWN_DEAD_PRIORITY_ENTRIES:
         cls = adapters[source]
         impl = vars(cls).get(method)
