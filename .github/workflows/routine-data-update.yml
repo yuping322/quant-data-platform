@@ -27,6 +27,11 @@ on:
         required: false
         default: false
         type: boolean
+      ref:
+        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or v1.0.1)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: routine-data-lake-update
@@ -57,8 +62,19 @@ jobs:
           echo "LOCAL_LAKE_DIR=${RUNNER_TEMP}/Shared_Quant_Market_Data_FullA" >> "$GITHUB_ENV"
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
-      - name: Checkout repository
+      - name: Checkout pinned release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'v1.0.1' }}
+
+      - name: Log checked-out release
+        env:
+          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'v1.0.1' }}
+        run: |
+          SHA="$(git rev-parse --short HEAD)"
+          echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
+          echo "RUN_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "Running pinned ref: ${RESOLVED_REF} (${SHA})"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -165,6 +181,9 @@ jobs:
           if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
             {
               echo "### Routine Data Lake Update Summary"
+              echo ""
+              echo "- **Release Ref**: \`${RUN_REF:-unknown}\` (\`${RUN_SHA:-unknown}\`)"
+              echo ""
               echo '```json'
               cat "${REPORT_JSON}"
               echo '```'
@@ -194,6 +213,7 @@ jobs:
             echo "Routine data lake update failed."
             echo ""
             echo "- **Run**: ${RUN_URL}"
+            echo "- **Release Ref**: \`${RUN_REF:-unknown}\` (\`${RUN_SHA:-unknown}\`)"
             echo "- **Event / Mode**: \`${GITHUB_EVENT_NAME}\` / \`${RUN_MODE}\`"
             echo "- **Time (UTC)**: ${NOW_UTC}"
             if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then

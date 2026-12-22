@@ -264,3 +264,10 @@ def test_workflow_yaml_structure_and_guards():
     # Failure alert step must exist with if: failure().
     failure_steps = [s for s in steps if str(s.get("if", "")).strip() == "failure()"]
     assert failure_steps, "expected a failure alert step with if: failure()"
+
+    # Checkout must stay pinned to a release tag (never floating main).
+    checkout_steps = [s for s in steps if s.get("uses") == "actions/checkout@v4"]
+    assert len(checkout_steps) == 1
+    pinned_ref = str(checkout_steps[0].get("with", {}).get("ref", ""))
+    assert "ROUTINE_UPDATE_REF" in pinned_ref
+    assert "v1.0.1" in pinned_ref
