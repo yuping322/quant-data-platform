@@ -215,3 +215,122 @@ def test_inventory_counts_non_symbol_entity_ids(tmp_path):
     assert len(syms) == 3
     assert samples == 1
     assert corrupt == 0
+
+
+def test_write_atomic_parquet_zstd_default_no_arrow_null_and_date32_coercion(tmp_path):
+    """Framework SSoT: write_atomic_parquet defaults to ZSTD, eliminates ALL Arrow null types, and coerces string dates to date32."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from qdata.core.store.parquet import AtomicWriter, write_atomic_parquet
+
+    assert AtomicWriter(tmp_path).compression == "zstd"
+
+    df = pd.DataFrame(
+        {
+            "symbol": ["600000.SH", "920002.BJ"],
+            "pub_date": ["2025-04-30", "2025-08-30"],
+            "list_date": [None, None],
+            "exp_return": [None, None],
+            "extra_all_null": [None, None],
+        }
+    )
+    schema = {
+        "symbol": "string",
+        "pub_date": "date",
+        "list_date": "date",
+        "exp_return": "float64",
+    }
+    out = tmp_path / "canonical.parquet"
+    write_atomic_parquet(df, out, schema=schema)
+
+    pf = pq.ParquetFile(out)
+    # 1. Default compression is ZSTD
+    codecs = {
+        pf.metadata.row_group(rg).column(c).compression.upper()
+        for rg in range(pf.metadata.num_row_groups)
+        for c in range(pf.metadata.num_columns)
+    }
+    assert codecs == {"ZSTD"}
+    # 2. Zero Arrow null columns (even for untyped extra columns)
+    assert [f.name for f in pf.schema_arrow if pa.types.is_null(f.type)] == []
+    # 3. Concrete types match schema + fallback
+    assert pf.schema_arrow.field("pub_date").type == pa.date32()
+    assert pf.schema_arrow.field("list_date").type == pa.date32()
+    assert pf.schema_arrow.field("exp_return").type == pa.float64()
+    assert pf.schema_arrow.field("extra_all_null").type == pa.string()
+
+
+def test_quality_physical_health_ssot_detects_arrow_null_type(tmp_path):
+    """Framework SSoT: Layer-1 quality.physical.check_parquet_physical_health catches Arrow null columns."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from qdata.quality.physical import check_parquet_physical_health
+
+    p = tmp_path / "has_null.parquet"
+    tbl = pa.table(
+        {
+            "symbol": pa.array(["000001.SZ"], type=pa.string()),
+            "trustee": pa.array([None], type=pa.null()),
+        }
+    )
+    pq.write_table(tbl, p, compression="zstd")
+
+    issues = check_parquet_physical_health(p)
+    codes = {i.code for i in issues}
+    assert "arrow_null_type" in codes
+
+
+def test_symbol_and_market_prefix_ssot_handles_bse_920_etf_51_bshare_900_and_bjse():
+    """Framework SSoT: market_prefix, normalize_symbol, JoinQuant, and TickFlow agree on 920xxx/900xxx/510xxx/.BJSE."""
+    from qdata.core.field_mapping import normalize_symbol
+    from qdata.core.market_rules import market_prefix
+    from qdata.data.joinquant_adapter import JoinQuantDataSource
+    from qdata.data.tickflow_adapter import _symbol_to_tickflow
+
+    assert market_prefix("920002") == "bj"
+    assert market_prefix("900901") == "sh"
+    assert market_prefix("510300") == "sh"
+    assert market_prefix("159915") == "sz"
+    assert market_prefix("430047") == "bj"
+    assert market_prefix("835305.BJSE") == "bj"
+
+    assert normalize_symbol("835305.BJSE") == "835305.BJ"
+    assert normalize_symbol("920002.BJSE") == "920002.BJ"
+    assert normalize_symbol("920002") == "920002.BJ"
+    assert normalize_symbol("900901") == "900901.SH"
+    assert normalize_symbol("510300") == "510300.SH"
+
+    assert JoinQuantDataSource._to_jq_symbol("920002") == "920002.BJSE"
+    assert JoinQuantDataSource._to_jq_symbol("900901") == "900901.XSHG"
+    assert JoinQuantDataSource._to_jq_symbol("510300") == "510300.XSHG"
+    assert JoinQuantDataSource._to_jq_symbol("920002.BJ") == "920002.BJSE"
+
+    assert _symbol_to_tickflow("920002") == "920002.BJ"
+    assert _symbol_to_tickflow("900901") == "900901.SH"
+    assert _symbol_to_tickflow("510300") == "510300.SH"
+
+
+def test_write_table_uses_zstd_and_no_arrow_null(tmp_path):
+    """Framework SSoT: core.utils.write_table routes through write_atomic_parquet (ZSTD + no Arrow null)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from qdata.core.utils import write_table
+
+    p = tmp_path / "out.parquet"
+    write_table(pd.DataFrame({"a": [1, 2], "empty_col": [None, None]}), str(p))
+    pf = pq.ParquetFile(p)
+    codecs = {
+        pf.metadata.row_group(0).column(c).compression.upper()
+        for c in range(pf.metadata.num_columns)
+    }
+    assert codecs == {"ZSTD"}
+    assert [f.name for f in pf.schema_arrow if pa.types.is_null(f.type)] == []
+
+
+def test_staging_import_has_no_hardcoded_personal_home():
+    """Framework hygiene: staging_import.py must not hardcode /Users/yuping."""
+    src = Path("src/qdata/data_download/staging_import.py").read_text(encoding="utf-8")
+    assert "/Users/yuping" not in src

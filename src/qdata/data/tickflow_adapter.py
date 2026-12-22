@@ -152,20 +152,12 @@ def _symbol_to_tickflow(symbol: str) -> str:
         }
         return f"{code}.{suffix_map.get(suffix, suffix)}"
     # 纯数字代码，根据首字符判断
+    from qdata.core.market_rules import market_prefix
+
     code = symbol
-    # 深证指数: 399xxx = SZ
     if code.startswith("399"):
         return f"{code}.SZ"
-    # 沪市股票: 6xxxxx = SH
-    if code.startswith("6"):
-        return f"{code}.SH"
-    # 深市股票: 0xxxxx = SZ (包括000001平安银行)
-    if code.startswith("0") or code.startswith("3"):
-        return f"{code}.SZ"
-    # 北交所: 8/4/9xxxxx = BJ
-    if code.startswith("8") or code.startswith("4") or code.startswith("9"):
-        return f"{code}.BJ"
-    return f"{code}.SZ"
+    return f"{code}.{market_prefix(code, uppercase=True)}"
 
 
 def _symbol_from_tickflow(symbol: str) -> str:

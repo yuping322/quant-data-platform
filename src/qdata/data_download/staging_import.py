@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -108,10 +109,16 @@ def _normalise_valuation(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+DEFAULT_STAGING_SOURCE_ROOT = Path(
+    os.environ.get("QDATA_STAGING_SOURCE_ROOT")
+    or (Path.home() / ".short-alpha-admission" / "shared" / "qsearch-data")
+)
+
+
 def import_recent_staging(
     start_date: str,
     end_date: str,
-    source_root: str | Path = "/Users/yuping/.short-alpha-admission/shared/qsearch-data",
+    source_root: str | Path = DEFAULT_STAGING_SOURCE_ROOT,
     base_dir: str | Path = DEFAULT_BASE_DIR,
 ) -> ImportReport:
     root = Path(source_root)
@@ -187,7 +194,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="导入本地 Tushare staging 的最近区间数据")
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
-    parser.add_argument("--source-root", default="/Users/yuping/.short-alpha-admission/shared/qsearch-data")
+    parser.add_argument("--source-root", default=str(DEFAULT_STAGING_SOURCE_ROOT))
     parser.add_argument("--output", default=str(CACHE_DIR / "recent_staging_import_report.json"))
     args = parser.parse_args()
     report = import_recent_staging(args.start, args.end, args.source_root)

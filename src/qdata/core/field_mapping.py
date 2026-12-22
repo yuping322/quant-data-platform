@@ -108,25 +108,22 @@ def normalize_symbol(s: str) -> str:
             return s[2:] + exchange
         if s.startswith(prefix + ".") and len(s) > 3 and s[3:].isdigit():
             return s[3:] + exchange
-    # 后缀格式: 000001.XSHE -> 000001.SZ
-    for suffix, exchange in [(".XSHE", ".SZ"), (".XSHG", ".SH")]:
+    # 后缀格式: 000001.XSHE -> 000001.SZ, 600000.XSHG -> 600000.SH, 835305.BJSE -> 835305.BJ
+    for suffix, exchange in [(".XSHE", ".SZ"), (".XSHG", ".SH"), (".BJSE", ".BJ")]:
         if s.endswith(suffix):
-            code = s[:-5]
+            code = s[: -len(suffix)]
             if code.isdigit():
                 return code + exchange
     # 标准格式已带 .SH/.SZ/.BJ：归一化大小写
     if re.match(r"^\d{6}\.(SH|SZ|BJ)$", s):
         return s
-    # 纯数字格式: 首位推断交易所
+    # 纯数字格式: 委托给 market_prefix SSoT（6/5/90->SH, 8/4/92->BJ, 0/1/2/3->SZ）
     if s.isdigit() and len(s) >= 6:
+        from qdata.core.market_rules import market_prefix
+
         code = s[:6]
-        if code.startswith(("6", "5")):
-            return code + ".SH"
-        if code.startswith(("0", "3", "2")):
-            return code + ".SZ"
-        # 北交所代码以 4/8/9 开头（920xxx 新三板精选层 + 老三板 4xx/8xx）
-        if code.startswith(("8", "4", "9")):
-            return code + ".BJ"
+        if code.startswith(("6", "5", "90", "0", "1", "2", "3", "8", "4", "92")):
+            return f"{code}.{market_prefix(code, uppercase=True)}"
     raise ValueError(
         f"无法解析 symbol 格式: {s!r}。期望格式: 600000.SH / 000001.SZ 或 6位数字代码"
     )

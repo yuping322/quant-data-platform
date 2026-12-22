@@ -134,28 +134,6 @@ def _arrow_type_for_col(col: str, schema_def: dict[str, str]) -> pa.DataType:
     return pa.string()
 
 
-def _check_arrow_null_type(
-    issues: list[Issue],
-    table: str,
-    partition: str,
-    pf: pq.ParquetFile,
-) -> None:
-    """Flag Arrow null-typed columns that break DuckDB/Spark/PyArrow schema union."""
-    null_cols = [f.name for f in pf.schema_arrow if pa.types.is_null(f.type)]
-    if null_cols:
-        issues.append(
-            Issue(
-                table,
-                partition,
-                "arrow_null_type",
-                "medium",
-                f"arrow null-typed columns: {null_cols}",
-                fixable=True,
-                before=null_cols,
-            )
-        )
-
-
 _SSE_PRIVATE_CB_RE = _re.compile(r"^99[A-Z0-9]{4}\.SH$")
 
 
@@ -235,10 +213,14 @@ def audit_partition(table: str, meta: Any, partition: str,
     _check_schema(issues, table, partition, cols, sd)
     _check_renames(issues, table, partition, cols, sd)
     _check_date_type(issues, table, partition, pf, sd)
-    _check_arrow_null_type(issues, table, partition, pf)
     _check_source(cols, sd, issues, table, partition)
     for ph in check_parquet_physical_health(ppath):
         if ph.code != "unreadable":
+            before_val = (
+                [f.name for f in pf.schema_arrow if pa.types.is_null(f.type)]
+                if ph.code == "arrow_null_type"
+                else None
+            )
             issues.append(
                 Issue(
                     table,
@@ -246,7 +228,8 @@ def audit_partition(table: str, meta: Any, partition: str,
                     ph.code,
                     "high" if ph.severity == "critical" else "medium",
                     ph.detail,
-                    fixable=(ph.code == "non_zstd_compression"),
+                    fixable=(ph.code in ("non_zstd_compression", "arrow_null_type")),
+                    before=before_val,
                 )
             )
     if is_latest:

@@ -851,8 +851,10 @@ def write_table(df: pd.DataFrame, path: str) -> None:
     local_path = Path(path)
     local_path.parent.mkdir(parents=True, exist_ok=True)
     if local_path.suffix == ".parquet":
+        from .store.parquet import write_atomic_parquet
+
         normalized = normalize_for_storage(df)
-        normalized.to_parquet(local_path, index=False)
+        write_atomic_parquet(normalized, local_path, compression="zstd")
     elif local_path.suffix == ".csv":
         df.to_csv(local_path, index=False)
     else:

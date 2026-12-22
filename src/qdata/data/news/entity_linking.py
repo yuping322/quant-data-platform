@@ -857,7 +857,7 @@ def link_news_to_stocks(
     src_col = source_id_col or ("source_id" if "source_id" in df.columns else None)
 
     symbols_list: list[list[str]] = []
-    for idx, row in df.iterrows():
+    for _idx, row in df.iterrows():
         title = row.get("title", "")
         if not title or pd.isna(title):
             symbols_list.append([])

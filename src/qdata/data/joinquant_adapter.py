@@ -157,14 +157,13 @@ class JoinQuantDataSource(AbstractDataSource):
         聚宽格式: 000001.XSHE (深圳), 600000.XSHG (上海), 835305.BJSE (北交)
         """
         if "." not in symbol:
-            # 纯数字代码，根据规则判断交易所
-            if (
-                symbol.startswith("6")
-                or symbol.startswith("5")
-                or symbol.startswith("9")
-            ):
+            # 纯数字代码，统一委托 market_prefix SSoT（920xxx->BJSE, 900/6/5->XSHG, 0/1/2/3->XSHE）
+            from qdata.core.market_rules import market_prefix
+
+            prefix = market_prefix(symbol)
+            if prefix == "sh":
                 return f"{symbol}.XSHG"
-            if symbol.startswith("8") or symbol.startswith("4"):
+            if prefix == "bj":
                 return f"{symbol}.BJSE"
             return f"{symbol}.XSHE"
 

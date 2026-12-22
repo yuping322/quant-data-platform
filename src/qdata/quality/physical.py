@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .rules import ValueRuleIssue
@@ -60,6 +61,17 @@ def check_parquet_physical_health(
                         detail=f"Expected {expected_compression} compression, found {non_expected}",
                     )
                 )
+        null_cols = [
+            f.name for f in pf.schema_arrow if pa.types.is_null(f.type)
+        ]
+        if null_cols:
+            issues.append(
+                ValueRuleIssue(
+                    code="arrow_null_type",
+                    severity="warning",
+                    detail=f"Arrow null-typed columns (all-null without concrete type): {null_cols}",
+                )
+            )
     except Exception as exc:
         issues.append(
             ValueRuleIssue(

@@ -25,11 +25,33 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════
 
 
+def _schema_to_arrow_type(type_str: str | None) -> pa.DataType:
+    """Map canonical qdata schema type string to a concrete non-null PyArrow type."""
+    if not type_str:
+        return pa.string()
+    t = str(type_str).lower()
+    if t == "date":
+        return pa.date32()
+    if t == "datetime":
+        return pa.timestamp("ns")
+    if t in ("float", "float64", "double"):
+        return pa.float64()
+    if t == "float32":
+        return pa.float32()
+    if t in ("int", "int64", "bigint"):
+        return pa.int64()
+    if t == "int32":
+        return pa.int32()
+    if t in ("bool", "boolean"):
+        return pa.bool_()
+    return pa.string()
+
+
 def write_atomic_parquet(
     data: pd.DataFrame,
     target_path: str | Path,
     schema: dict[str, str] | None = None,
-    compression: str = "snappy",
+    compression: str = "zstd",
     row_group_size: int = 100_000,
 ) -> Path:
     """Write a DataFrame to Parquet with atomic replace + type normalization.
@@ -74,13 +96,11 @@ def write_atomic_parquet(
             col_name = table.field(col_idx).name
             target_type = None
 
-            # null → string: schema says string but pyarrow inferred null for all-null column
-            if (
-                pa.types.is_null(col_type)
-                and schema
-                and schema.get(col_name) == "string"
-            ):
-                target_type = pa.string()
+            # null → concrete Arrow type (eliminates Arrow null columns across ALL schemas/tables)
+            if pa.types.is_null(col_type):
+                target_type = _schema_to_arrow_type(
+                    schema.get(col_name) if schema else None
+                )
 
             # large_string → string (cross-partition schema consistency)
             if pa.types.is_large_string(col_type):
@@ -111,7 +131,7 @@ def write_atomic_parquet(
                     table.column(col_idx).cast(target_type),
                 )
 
-        # Schema-aware: convert timestamp[*] to date32 for "date" columns
+        # Schema-aware: coerce timestamp[*]/string/int "date" columns to canonical date32
         if schema:
             for col_idx in range(table.num_columns):
                 col_name = table.field(col_idx).name
@@ -129,6 +149,25 @@ def write_atomic_parquet(
                             pa.field(col_name, pa.date32()),
                             table.column(col_idx).cast(pa.date32()),
                         )
+                    elif (
+                        pa.types.is_string(col_type)
+                        or pa.types.is_large_string(col_type)
+                        or pa.types.is_integer(col_type)
+                    ):
+                        raw_series = table.column(col_idx).to_pandas()
+                        parsed = pd.to_datetime(raw_series, errors="coerce")
+                        if parsed.notna().any() or raw_series.isna().all():
+                            logger.debug(
+                                "Coercing date column '%s' from %s to date32",
+                                col_name,
+                                col_type,
+                            )
+                            date_arr = pa.array(parsed.dt.date, type=pa.date32())
+                            table = table.set_column(
+                                col_idx,
+                                pa.field(col_name, pa.date32()),
+                                date_arr,
+                            )
 
         pq.write_table(
             table,
@@ -141,6 +180,10 @@ def write_atomic_parquet(
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise OSError(f"Failed to write parquet file '{target_path}': {e}") from e
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return target_path
 
 
@@ -539,7 +582,7 @@ class AtomicWriter:
     def __init__(
         self,
         base_dir: str | Path,
-        compression: str = "snappy",
+        compression: str = "zstd",
         row_group_size: int = 100_000,
         strict_level: Literal["none", "warn", "error"] = "error",
         **kwargs,

@@ -136,11 +136,14 @@ class ConsensusSnapshotDownloader:
             return 0
 
         df = pd.DataFrame(records)
-        # 写入 Hive 风格分区 Parquet
+        # 写入 Hive 风格分区 Parquet（统一走 write_atomic_parquet 保障 ZSTD + 无 Arrow null）
+        from ..core.store.parquet import write_atomic_parquet
+
         (self.snapshot_dir / date_partition).mkdir(parents=True, exist_ok=True)
-        normalize_for_storage(df).to_parquet(
+        write_atomic_parquet(
+            normalize_for_storage(df),
             self.snapshot_dir / date_partition / "analyst_forecast.parquet",
-            index=False,
+            compression="zstd",
         )
         logger.info(
             "Written %d records to consensus_snapshots/%s", len(df), date_partition,

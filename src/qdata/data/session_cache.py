@@ -810,7 +810,7 @@ class SessionDataSource:
                     )
                 )
 
-        for name, table, date_col, freq, flat_file, extra_where, expand_sym in tables:
+        for name, table, date_col, freq, flat_file, extra_where, _expand_sym in tables:
             try:
                 df = self._engine.batch_load(
                     table=table,
@@ -936,7 +936,7 @@ class SessionDataSource:
             symbol_data = self._raw_cache.get(table, {})
             if not symbol_data:
                 continue
-            for sym, raw_df in list(symbol_data.items()):
+            for _sym, raw_df in list(symbol_data.items()):
                 if raw_df is None or raw_df.empty:
                     continue
                 try:

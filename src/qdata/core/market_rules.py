@@ -40,10 +40,11 @@ def board_limit_threshold(symbol: str) -> float:
 def market_prefix(symbol: str, *, uppercase: bool = False) -> str:
     """Return canonical A-share exchange prefix (``bj``/``sh``/``sz``) for a symbol or 6-digit code.
 
-    Respects explicit ``.BJ``/``.SH``/``.SZ`` suffixes first, then falls back to code prefix rules:
-    - BSE: ``8/43/83/87/92`` -> ``bj``
-    - SSE: ``6/68`` (and ``5`` ETFs/funds if suffixed) -> ``sh``
-    - SZSE: everything else -> ``sz``
+    Respects explicit ``.BJ``/``.SH``/``.SZ`` (and JoinQuant ``.BJSE``/``.XSHG``/``.XSHE``)
+    suffixes first, then falls back to canonical 6-digit code prefix rules:
+    - BSE: ``8/4/92`` -> ``bj`` (43/83/87/920xxx)
+    - SSE: ``6/5/90`` -> ``sh`` (60/68 stocks, 51/56/58 ETFs & funds, 900 B-shares)
+    - SZSE: ``0/1/2/3`` and everything else -> ``sz``
     """
     s = str(symbol).strip().upper()
     if s.endswith(".BJ") or s.endswith(".BJSE"):
@@ -54,9 +55,9 @@ def market_prefix(symbol: str, *, uppercase: bool = False) -> str:
         prefix = "sz"
     else:
         code = s.split(".", maxsplit=1)[0]
-        if code.startswith(("8", "43", "83", "87", "92")):
+        if code.startswith(("8", "4", "92")):
             prefix = "bj"
-        elif code.startswith(("6", "68")):
+        elif code.startswith(("6", "5", "90")):
             prefix = "sh"
         else:
             prefix = "sz"
