@@ -334,3 +334,55 @@ def test_staging_import_has_no_hardcoded_personal_home():
     """Framework hygiene: staging_import.py must not hardcode /Users/yuping."""
     src = Path("src/qdata/data_download/staging_import.py").read_text(encoding="utf-8")
     assert "/Users/yuping" not in src
+
+
+def test_qdata_cli_module_is_directly_executable():
+    """Regression: python -m qdata.cli --help must succeed via qdata/cli/__main__.py."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "qdata.cli", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "usage:" in proc.stdout.lower()
+
+
+def test_doctor_collect_report_standalone_no_parse_error(tmp_path, monkeypatch):
+    """Regression: standalone doctor.collect_report() works with zero parse_error."""
+    import shutil
+
+    import qdata.core.config as qcfg
+    from qdata.core.store.parquet import write_atomic_parquet
+    from qdata.data_quality import doctor
+
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2026-12-21")],
+                "is_trading_day": [True],
+                "fetch_date": [pd.Timestamp("2026-12-21")],
+                "_source": ["tushare"],
+            }
+        ),
+        meta_dir / "trading_calendar.parquet",
+        schema={
+            "date": "date",
+            "is_trading_day": "bool",
+            "fetch_date": "date",
+            "_source": "string",
+        },
+    )
+    monkeypatch.setattr(qcfg, "MARKET_DATA_DIR", tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    rep = doctor.collect_report(max_lag_hours=48)
+    assert not rep.schema_check.extra.get("parse_error")
+    assert not rep.fields_check.extra.get("parse_error")
+    assert not rep.freshness_check.extra.get("parse_error")
+    assert rep.verdict == "HEALTHY"
