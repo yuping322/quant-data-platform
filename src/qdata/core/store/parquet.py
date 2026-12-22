@@ -25,9 +25,13 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════
 
 
-def _schema_to_arrow_type(type_str: str | None) -> pa.DataType:
-    """Map canonical qdata schema type string to a concrete non-null PyArrow type."""
+def _schema_to_arrow_type(
+    type_str: str | None, col_name: str | None = None
+) -> pa.DataType:
+    """Map canonical qdata schema type string (or *_date heuristic) to a concrete non-null PyArrow type."""
     if not type_str:
+        if col_name and col_name.endswith("_date"):
+            return pa.date32()
         return pa.string()
     t = str(type_str).lower()
     if t == "date":
@@ -99,7 +103,7 @@ def write_atomic_parquet(
             # null → concrete Arrow type (eliminates Arrow null columns across ALL schemas/tables)
             if pa.types.is_null(col_type):
                 target_type = _schema_to_arrow_type(
-                    schema.get(col_name) if schema else None
+                    schema.get(col_name) if schema else None, col_name=col_name
                 )
 
             # large_string → string (cross-partition schema consistency)

@@ -5708,10 +5708,10 @@ def get_etf_hist_sina(
     注意: 新浪ETF历史没有amount字段，volume单位是手
     """
     try:
+        from qdata.core.market_rules import market_prefix
+
         ak_symbol = symbol.split(".", maxsplit=1)[0] if "." in symbol else symbol
-        prefix = (
-            "sh" if ak_symbol.startswith("5") or ak_symbol.startswith("1") else "sz"
-        )
+        prefix = market_prefix(symbol)
         sina_symbol = f"{prefix}{ak_symbol}"
 
         sd = start_date.replace("-", "")[:8] if start_date else "20200101"
