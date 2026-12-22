@@ -69,3 +69,10 @@ def test_every_module_level_import_is_declared():
             if name not in declared and not name.startswith("_"):
                 undeclared.setdefault(name, str(path.relative_to(SRC.parent.parent)))
     assert not undeclared, f"imported at module scope but not declared in pyproject.toml: {undeclared}"
+
+
+def test_package_version_matches_pyproject():
+    import qdata
+
+    expected = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    assert qdata.__version__ == expected

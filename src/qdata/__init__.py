@@ -7,8 +7,8 @@ details and are never imported by the read-only client.
 
 from __future__ import annotations
 
-__version__ = "1.0.0.dev2"
+__version__ = "1.0.0"
 
 from .api import DataClient, DataQuery, DataResult, ResultStatus, open_client
 
-__all__ = ["__version__", "DataClient", "DataQuery", "DataResult", "ResultStatus", "open_client"]
+__all__ = ["DataClient", "DataQuery", "DataResult", "ResultStatus", "__version__", "open_client"]
