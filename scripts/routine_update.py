@@ -25,10 +25,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pyarrow.parquet as pq
 
 logger = logging.getLogger("qdata.routine_update")
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def _default_market_data_dir() -> Path:
@@ -45,8 +47,26 @@ def _default_market_data_dir() -> Path:
 def _configure_env(market_data_dir: Path, source: str) -> None:
     os.environ["QDATA_MARKET_DATA_DIR"] = str(market_data_dir)
     os.environ["ANALYSIS_V2_MARKET_DATA_DIR"] = str(market_data_dir)
+    # Bridge bare TUSHARE_TOKEN -> QDATA_TUSHARE_TOKEN & ANALYSIS_TUSHARE_TOKEN
+    # because qdata.core.config.get_env() and TushareDataSource read prefixed names.
+    bare_token = os.environ.get("TUSHARE_TOKEN", "").strip()
+    if bare_token:
+        os.environ.setdefault("QDATA_TUSHARE_TOKEN", bare_token)
+        os.environ.setdefault("ANALYSIS_TUSHARE_TOKEN", bare_token)
     if source:
-        os.environ.setdefault("QDATA_DEFAULT_DATA_SOURCE", source)
+        os.environ["QDATA_DEFAULT_DATA_SOURCE"] = source
+        # Restrict AutoDataSource to the pinned source so overseas runners never
+        # stall on overseas-blocked scrapers (e.g. eastmoney / akshare).
+        os.environ.setdefault("QDATA_ALLOWED_SOURCES", source)
+
+
+def _post_close_shanghai_date(now_utc: datetime | None = None) -> str | None:
+    """Return YYYY-MM-DD in Asia/Shanghai if it is a weekday at/after 16:00 CST."""
+    now = now_utc or datetime.now(timezone.utc)
+    now_sh = now.astimezone(_SHANGHAI_TZ)
+    if now_sh.weekday() < 5 and now_sh.hour >= 16:
+        return now_sh.strftime("%Y-%m-%d")
+    return None
 
 
 def _table_key_from_path(market_data_dir: Path, parquet_file: Path) -> str:
@@ -153,6 +173,7 @@ def refresh_manifest(
 
 def run_fetch(
     *,
+    market_data_dir: Path,
     mode: str,
     date: str | None,
     days: int,
@@ -166,6 +187,7 @@ def run_fetch(
             "status": "dry_run",
             "mode": mode,
             "date": date,
+            "post_close_today_cst": _post_close_shanghai_date(),
             "days": days,
             "tables": tables,
         }
@@ -173,7 +195,8 @@ def run_fetch(
     from qdata.data.router import AutoDataSource
     from qdata.data_download.fetcher import DataFetcher
 
-    fetcher = DataFetcher()
+    # Explicitly pass base_dir so import-time DEFAULT_BASE_DIR cannot override it.
+    fetcher = DataFetcher(base_dir=str(market_data_dir))
     result: dict[str, Any] = {"mode": mode, "ok": True}
     try:
         if date:
@@ -185,6 +208,17 @@ def run_fetch(
         elif mode == "daily":
             ok = bool(fetcher.auto_update(symbols=None, force=force))
             result["auto_update"] = {"ok": ok}
+            # auto_update() caps at `yesterday`; after 16:00 Asia/Shanghai on a
+            # weekday, also fetch today's post-close bar on the same evening.
+            today_cst = _post_close_shanghai_date()
+            if today_cst:
+                ok_today = bool(
+                    fetcher.fetch_daily(
+                        today_cst, symbols=None, force=force, tables=tables
+                    )
+                )
+                result["fetch_today_post_close"] = {"date": today_cst, "ok": ok_today}
+                ok = ok and ok_today
             result["ok"] = ok
         elif mode == "weekly":
             ok = bool(fetcher.auto_update(symbols=None, force=force))
@@ -371,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             args.source,
         )
         fetch_res = run_fetch(
+            market_data_dir=market_data_dir,
             mode=args.mode,
             date=args.date,
             days=args.days,

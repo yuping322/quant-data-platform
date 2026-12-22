@@ -1,9 +1,10 @@
-"""Tests for scripts/routine_update.py and .github/workflows/routine-data-update.yml."""
+"""Tests for scripts/routine_update.py, QDATA_ALLOWED_SOURCES, and workflow."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -34,6 +35,68 @@ def _write_sample_parquet(path: Path, n_rows: int) -> None:
     )
     table = pa.Table.from_pandas(df, preserve_index=False)
     pq.write_table(table, path, compression="zstd")
+
+
+def test_configure_env_bridges_tushare_token_and_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_routine_module()
+    monkeypatch.setenv("TUSHARE_TOKEN", "tok_test_123")
+    monkeypatch.delenv("QDATA_TUSHARE_TOKEN", raising=False)
+    monkeypatch.delenv("ANALYSIS_TUSHARE_TOKEN", raising=False)
+    monkeypatch.delenv("QDATA_ALLOWED_SOURCES", raising=False)
+
+    mod._configure_env(tmp_path, "tushare")
+    import os
+
+    assert os.environ["QDATA_TUSHARE_TOKEN"] == "tok_test_123"
+    assert os.environ["ANALYSIS_TUSHARE_TOKEN"] == "tok_test_123"
+    assert os.environ["QDATA_DEFAULT_DATA_SOURCE"] == "tushare"
+    assert os.environ["QDATA_ALLOWED_SOURCES"] == "tushare"
+
+
+def test_auto_data_source_respects_qdata_allowed_sources(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Pinning QDATA_ALLOWED_SOURCES=tushare must block eastmoney/akshare init."""
+    monkeypatch.setenv("QDATA_ALLOWED_SOURCES", "tushare")
+    from qdata.data.router import AutoDataSource
+
+    ds = AutoDataSource()
+    try:
+        assert "eastmoney" not in ds._sources
+        assert "akshare" not in ds._sources
+        assert "baostock" not in ds._sources
+        assert "storage" in ds._sources
+        # All initialized sources must be strictly within {tushare, storage}
+        assert set(ds._sources.keys()).issubset({"tushare", "storage"})
+    finally:
+        AutoDataSource._shutdown_call_pool()
+
+
+def test_post_close_shanghai_date_logic():
+    mod = _load_routine_module()
+    # Tuesday 2026-12-22 11:00 UTC == 19:00 Asia/Shanghai (post-close)
+    assert (
+        mod._post_close_shanghai_date(
+            datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc)
+        )
+        == "2026-12-22"
+    )
+    # Tuesday 2026-12-22 05:00 UTC == 13:00 Asia/Shanghai (mid-session -> None)
+    assert (
+        mod._post_close_shanghai_date(
+            datetime(2026, 12, 22, 5, 0, tzinfo=timezone.utc)
+        )
+        is None
+    )
+    # Saturday 2026-12-26 11:00 UTC == 19:00 Asia/Shanghai (weekend -> None)
+    assert (
+        mod._post_close_shanghai_date(
+            datetime(2026, 12, 26, 11, 0, tzinfo=timezone.utc)
+        )
+        is None
+    )
 
 
 def test_scan_and_refresh_manifest_preserves_metadata(tmp_path: Path):
@@ -135,6 +198,8 @@ def test_workflow_file_exists_and_contains_expected_triggers():
     assert 'cron: "0 11 * * 1-5"' in text
     assert 'cron: "0 2 * * 6"' in text
     assert "workflow_dispatch:" in text
-    assert "TUSHARE_TOKEN" in text
+    assert "QDATA_TUSHARE_TOKEN" in text
+    assert "ANALYSIS_TUSHARE_TOKEN" in text
+    assert "QDATA_ALLOWED_SOURCES: tushare" in text
     assert "RCLONE_CONF" in text
     assert "scripts/routine_update.py" in text

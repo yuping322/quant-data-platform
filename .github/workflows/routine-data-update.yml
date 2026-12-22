@@ -41,7 +41,10 @@ jobs:
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      ANALYSIS_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       QDATA_DEFAULT_DATA_SOURCE: tushare
+      QDATA_ALLOWED_SOURCES: tushare
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
       LOCAL_LAKE_DIR: ${{ runner.temp }}/Shared_Quant_Market_Data_FullA
 

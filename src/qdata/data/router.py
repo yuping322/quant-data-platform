@@ -409,8 +409,23 @@ class AutoDataSource(AbstractDataSource):
             all_sources.update(strategy.get("backup", []))
 
         snapshot = AutoRegistry.get().build()
+        import os as _os
+
+        allowed_raw = _os.environ.get("QDATA_ALLOWED_SOURCES", "").strip()
+        allowed_sources = (
+            {s.strip().lower() for s in allowed_raw.split(",") if s.strip()}
+            if allowed_raw
+            else None
+        )
 
         for source_name in all_sources:
+            if allowed_sources is not None and source_name.lower() not in allowed_sources:
+                logger.info(
+                    "%s adapter skipped by QDATA_ALLOWED_SOURCES=%s",
+                    source_name,
+                    allowed_raw,
+                )
+                continue
             try:
                 spec = snapshot.source_specs.get(source_name)
                 if spec is not None:
