@@ -460,3 +460,107 @@ def test_detect_and_fix_schema_drift_on_coarse_and_flat_files(tmp_path: Path):
     repaired = pd.read_parquet(gdp_path)
     assert len(repaired) == 2
     assert len(pd.to_datetime(repaired["date"]).dt.strftime("%Y-%m-%d").unique()) == 2
+
+
+def test_has_partition_fallback_hive_and_meta_table_info(tmp_path: Path):
+    """has_partition finds legacy Hive partitions in fallback layers, and table_info counts meta files."""
+    div_legacy = tmp_path / "event" / "dividend" / "ex_date=2025-06-10"
+    div_legacy.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "ex_date": pd.to_datetime(["2025-06-10"]),
+                "cash_div": [0.5],
+            }
+        ),
+        div_legacy / "data.parquet",
+        schema=TABLES.get("dividend").schema,
+    )
+
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    assert sm.has_partition("dividend", "2025-06-10") is True
+    assert sm.has_partition("dividend", "2025-06-11") is False
+
+    sm.write_meta(
+        "stock_info", pd.DataFrame({"symbol": ["000001.SZ"], "name": ["平安银行"]})
+    )
+    info = sm.table_info("stock_info")
+    assert info["files"] == 1
+    assert info["size_bytes"] > 0
+
+
+def test_get_stock_daily_dual_layout_merges_coarse_and_hive(tmp_path: Path):
+    """Single-symbol get_stock_daily must merge coarse shards + legacy Hive dirs (never drop coarse history)."""
+    sd_dir = tmp_path / "daily" / "stock_daily"
+    sd_dir.mkdir(parents=True)
+    # Historical coarse shard
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": pd.to_datetime(["2025-12-31"]),
+                "open": [10.0],
+                "high": [10.5],
+                "low": [9.8],
+                "close": [10.2],
+                "volume": [1000.0],
+                "amount": [10200.0],
+                "adjust": ["none"],
+            }
+        ),
+        sd_dir / "2025.parquet",
+        schema=TABLES.get("stock_daily").schema,
+    )
+    # Recent legacy Hive dir
+    hive_dir = sd_dir / "date=2026-01-05"
+    hive_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "open": [10.2],
+                "high": [10.8],
+                "low": [10.1],
+                "close": [10.6],
+                "volume": [1200.0],
+                "amount": [12600.0],
+                "adjust": ["none"],
+            }
+        ),
+        hive_dir / "data.parquet",
+        schema=TABLES.get("stock_daily").schema,
+    )
+
+    ds = StorageDataSource(base_dir=str(tmp_path))
+    df = ds.get_stock_daily(
+        "000001.SZ", start_date="2025-01-01", end_date="2026-01-10", adjust="qfq"
+    )
+    assert len(df) == 2
+    assert set(df.index.strftime("%Y-%m-%d")) == {"2025-12-31", "2026-01-05"}
+
+
+def test_scan_table_fallback_layer_resolution(tmp_path: Path, monkeypatch):
+    """data_quality.scan.scan_table resolves fallback-layer and flat-file tables even when called with registered layer."""
+    import duckdb
+    from qdata.data_quality import _layout
+    from qdata.data_quality.scan import scan_table
+
+    gdp_p = tmp_path / "macro" / "gdp_data.parquet"
+    gdp_p.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame({"date": pd.to_datetime(["2026-09-30"]), "gdp_yoy": [5.4]}),
+        gdp_p,
+        schema=TABLES.get("gdp_data").schema,
+    )
+    monkeypatch.setattr(_layout, "get_market_data_dir", lambda: tmp_path)
+
+    con = duckdb.connect()
+    try:
+        res = scan_table(con, "gdp_data", layer="daily")
+    finally:
+        con.close()
+    assert "error" not in res
+    assert res["layer"] == "macro"
+    assert res["rows"] == 1

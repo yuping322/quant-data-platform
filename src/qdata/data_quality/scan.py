@@ -97,14 +97,24 @@ def scan_table(
     """Return null-rate report for a single table."""
     from qdata.data_quality._layout import get_market_data_dir
 
-    layer_root = get_market_data_dir() / layer
+    market_dir = get_market_data_dir()
+    layer_root = market_dir / layer
     base_path = layer_root / table_name
     if not base_path.exists():
         single_file = layer_root / f"{table_name}.parquet"
         if single_file.exists():
             base_path = single_file
         else:
-            return {"table": table_name, "layer": layer, "error": "path_not_found"}
+            from qdata.core.store.parquet import PartitionManager
+
+            resolved_layer, resolved_loc, _ = PartitionManager(
+                market_dir
+            ).resolve_table_location(table_name, layer)
+            if resolved_loc is not None and resolved_loc.exists():
+                layer = resolved_layer
+                base_path = resolved_loc
+            else:
+                return {"table": table_name, "layer": layer, "error": "path_not_found"}
 
     partition_col = _partition_col(base_path)
     partition_value: str | None = None
@@ -121,7 +131,9 @@ def scan_table(
         files = [files[-1]]
         partition_value = files[0].stem
 
-    paths_str = ", ".join(f"'{p.resolve()}'" for p in files)
+    paths_str = ", ".join(
+        "'" + str(p.resolve()).replace("'", "''") + "'" for p in files
+    )
     base_sql = f"SELECT * FROM read_parquet([{paths_str}], union_by_name=true)"
     subquery_sql = f"({base_sql})"
 

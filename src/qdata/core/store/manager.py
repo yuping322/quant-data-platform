@@ -1003,9 +1003,12 @@ class StoreManager:
         schema_def = self._get_table_meta(table)
         if schema_def is None:
             return False
-        # Fast path: legacy Hive directory
+        # Fast path: legacy Hive directory (in primary or fallback layer)
+        resolved_layer, _, _ = self._partition.resolve_table_location(
+            table, schema_def.storage_layer
+        )
         legacy_dir = self._partition.raw_partition_path(
-            table, schema_def.storage_layer, schema_def.partition_by, partition_value
+            table, resolved_layer, schema_def.partition_by, partition_value
         )
         from .parquet import is_valid_parquet_file
 
@@ -1093,6 +1096,12 @@ class StoreManager:
                 table, schema_def.storage_layer, schema_def.partition_by, pv
             )
             for f in files:
+                if f not in unique_files and f.exists():
+                    unique_files[f] = f.stat().st_size
+        if not unique_files:
+            for f in self._partition.list_partition_files(
+                table, schema_def.storage_layer, None
+            ):
                 if f not in unique_files and f.exists():
                     unique_files[f] = f.stat().st_size
         total_files = len(unique_files)

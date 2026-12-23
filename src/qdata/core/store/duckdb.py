@@ -290,24 +290,55 @@ class DuckDBEngine:
             return pd.DataFrame()
 
         where_clause = self._build_where_clause(where) if where else ""
-        paths_str = ", ".join(
-            f"'{self._resolve_cached(p).replace(chr(39), chr(39) + chr(39))}'"
-            for p in paths
-        )
+        hive_paths = [p for p in paths if "=" in p.parent.name]
+        coarse_paths = [p for p in paths if "=" not in p.parent.name]
 
-        sql = f"SELECT {', '.join(columns) if columns else '*'} FROM read_parquet([{paths_str}], hive_partitioning=true, union_by_name=true)"
-        if where_clause:
-            sql += f" WHERE {where_clause}"
-        if order_by:
-            sql += f" ORDER BY {', '.join(order_by)}"
-        if limit is not None:
-            sql += f" LIMIT {limit}"
+        def _fmt_paths(ps: list[Path]) -> str:
+            return ", ".join(
+                f"'{self._resolve_cached(x).replace(chr(39), chr(39) + chr(39))}'"
+                for x in ps
+            )
+
+        if hive_paths and coarse_paths:
+            from_clause = (
+                f"(SELECT * FROM read_parquet([{_fmt_paths(coarse_paths)}], hive_partitioning=false, union_by_name=true) "
+                f"UNION ALL BY NAME "
+                f"SELECT * FROM read_parquet([{_fmt_paths(hive_paths)}], hive_partitioning=true, union_by_name=true))"
+            )
+        elif hive_paths:
+            from_clause = f"read_parquet([{_fmt_paths(hive_paths)}], hive_partitioning=true, union_by_name=true)"
+        else:
+            from_clause = f"read_parquet([{_fmt_paths(coarse_paths)}], hive_partitioning=false, union_by_name=true)"
+
+        def _build_sql(select_cols: list[str] | None) -> str:
+            q = f"SELECT {', '.join(select_cols) if select_cols else '*'} FROM {from_clause}"
+            if where_clause:
+                q += f" WHERE {where_clause}"
+            if order_by:
+                q += f" ORDER BY {', '.join(order_by)}"
+            if limit is not None:
+                q += f" LIMIT {limit}"
+            return q
+
+        sql = _build_sql(columns)
+        try:
+            df = self._execute(sql)
+        except duckdb.BinderException as exc:
+            if not columns or "not found in FROM clause" not in str(exc):
+                raise
+            # Intersect requested plain column names with columns actually present on disk
+            avail_df = self._execute(f"DESCRIBE SELECT * FROM {from_clause}")
+            avail_cols = set(avail_df["column_name"].tolist()) if not avail_df.empty else set()
+            filtered_cols = [c for c in columns if c in avail_cols]
+            if not filtered_cols:
+                return pd.DataFrame()
+            df = self._execute(_build_sql(filtered_cols))
 
         schema = _infer_schema_from_path(paths[0])
         if schema is not None and columns:
             col_set = set(columns)
             schema = {k: v for k, v in schema.items() if k in col_set}
-        return compat_after_read(self._execute(sql), schema=schema)
+        return compat_after_read(df, schema=schema)
 
     def exists(
         self,

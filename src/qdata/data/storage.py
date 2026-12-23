@@ -306,8 +306,11 @@ class StorageDataSource(AbstractDataSource):
             return out
 
         date_parts = _list_date_partitions()
-        if not date_parts:
-            # Coarse parquet layout (quarterly/yearly shards) — read via StoreManager
+        has_coarse = bool(
+            self._manager._partition.list_coarse_files("stock_daily", "daily")
+        )
+        if has_coarse or not date_parts:
+            # Coarse or dual (coarse + Hive) layout — read via StoreManager (DuckDB merges both)
             required_cols = [
                 sym_col,
                 "date",
