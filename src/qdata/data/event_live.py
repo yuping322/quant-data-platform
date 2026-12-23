@@ -75,6 +75,10 @@ def _write_to_cache(table: str, date: str, df: pd.DataFrame) -> None:
     """
     from qdata.core.store.parquet import PartitionManager, write_atomic_parquet  # noqa: PLC0415
 
+    from qdata.schemas import TABLES as _TABLES  # noqa: PLC0415
+
+    schema_def = _TABLES.get(table)
+    schema_map = dict(schema_def.schema) if schema_def is not None else {"date": "date"}
     pm = PartitionManager(MARKET_DATA_DIR)
     if pm.has_coarse_layout(table, "daily"):
         bucket = pm.resolve_coarse_bucket_path(table, "daily", "date", date)
@@ -82,16 +86,18 @@ def _write_to_cache(table: str, date: str, df: pd.DataFrame) -> None:
         out_df = df.copy()
         if "date" not in out_df.columns:
             out_df["date"] = date
+        out_df["date"] = pd.to_datetime(out_df["date"], errors="coerce")
         if bucket.exists():
             existing = pd.read_parquet(bucket)
             if "date" in existing.columns:
-                existing = existing[existing["date"].astype(str).str[:10] != date[:10]]
+                existing["date"] = pd.to_datetime(existing["date"], errors="coerce")
+                existing = existing[existing["date"].dt.strftime("%Y-%m-%d") != date[:10]]
             out_df = pd.concat([existing, out_df], ignore_index=True)
-        write_atomic_parquet(out_df, bucket)
+        write_atomic_parquet(out_df, bucket, schema=schema_map)
         return
     target = MARKET_DATA_DIR / "daily" / table / f"date={date}"
     target.mkdir(parents=True, exist_ok=True)
-    write_atomic_parquet(df, target / "data.parquet")
+    write_atomic_parquet(df, target / "data.parquet", schema=schema_map)
 
 
 def fetch(

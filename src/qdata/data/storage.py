@@ -121,7 +121,11 @@ def _index_code_variants(code: str) -> list[str]:
     if "." in code:
         # Already has suffix: 000300.SH -> [000300.SH, 000300.SZ]
         code_upper = code.upper()
-        return [code_upper, code_upper.replace(".SH", ".SZ").replace(".SZ", ".SH")]
+        if code_upper.endswith(".SH"):
+            return [code_upper, f"{code_upper[:-3]}.SZ"]
+        if code_upper.endswith(".SZ"):
+            return [code_upper, f"{code_upper[:-3]}.SH"]
+        return [code_upper]
     # Pure number: 000300 -> [000300, 000300.SH, 000300.SZ]
     return [code, f"{code}.SH", f"{code}.SZ"]
 
@@ -394,7 +398,13 @@ class StorageDataSource(AbstractDataSource):
         if not os.path.isdir(date_dir):
             return pd.DataFrame()
 
-        parq = sorted(_glob.glob(os.path.join(date_dir, "*.parquet")))
+        from pathlib import Path as _Path
+        from qdata.core.store.parquet import is_valid_parquet_file
+
+        parq = sorted(
+            p for p in _glob.glob(os.path.join(date_dir, "*.parquet"))
+            if is_valid_parquet_file(_Path(p))
+        )
         if not parq:
             return pd.DataFrame()
         data_parquet = os.path.join(date_dir, "data.parquet")
@@ -616,8 +626,14 @@ class StorageDataSource(AbstractDataSource):
         for _code in index_codes:
             frames = []
             for dt_str in date_parts:
+                from pathlib import Path as _Path
+                from qdata.core.store.parquet import is_valid_parquet_file
+
                 part_dir = os.path.join(base, f"date={dt_str}")
-                parq = sorted(glob.glob(os.path.join(part_dir, "*.parquet")))
+                parq = sorted(
+                    p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
+                    if is_valid_parquet_file(_Path(p))
+                )
                 if not parq:
                     continue
                 # 适配 tushare dump 的 ts_code 列名（schema 期望 index_code，
@@ -1445,8 +1461,14 @@ class StorageDataSource(AbstractDataSource):
         for _code in etf_codes:
             frames = []
             for dt_str in date_parts:
+                from pathlib import Path as _Path
+                from qdata.core.store.parquet import is_valid_parquet_file
+
                 part_dir = os.path.join(base, f"date={dt_str}")
-                parq = sorted(glob.glob(os.path.join(part_dir, "*.parquet")))
+                parq = sorted(
+                    p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
+                    if is_valid_parquet_file(_Path(p))
+                )
                 if not parq:
                     continue
                 # 不传 columns=[...]: parquet 文件本身不发包含 date 列
@@ -1829,7 +1851,7 @@ def _norm_filter_value(col: pd.Series, value: Any) -> Any:
 
     if not isinstance(value, str):
         return value
-    if col.dtype.name in ("date", "datetime64[ns]"):
+    if col.dtype.name == "date" or pd.api.types.is_datetime64_any_dtype(col.dtype):
         return pd.Timestamp(value)
     sample = col.dropna().iloc[0] if not col.dropna().empty else None
     if isinstance(sample, (pd.Timestamp, datetime.datetime, datetime.date)):
@@ -1860,8 +1882,17 @@ def _pd_read(table_name: str, date_col: str, where: dict) -> pd.DataFrame:
     coarse_files = sorted(
         str(fp) for fp in base.glob("*.parquet") if is_valid_parquet_file(fp)
     )
+    from pathlib import Path as _Path
+
     dir_entries = [
-        (d, sorted(glob.glob(os.path.join(str(base), d, "*.parquet"))))
+        (
+            d,
+            sorted(
+                p
+                for p in glob.glob(os.path.join(str(base), d, "*.parquet"))
+                if is_valid_parquet_file(_Path(p))
+            ),
+        )
         for d in sorted(os.listdir(str(base)))
         if os.path.isdir(os.path.join(str(base), d))
     ]

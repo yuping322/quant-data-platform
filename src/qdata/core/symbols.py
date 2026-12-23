@@ -174,13 +174,17 @@ def _read_codes_from_meta(list_dirs: list, code_cols: tuple[str, ...]) -> list[s
     for list_dir in list_dirs:
         if not list_dir.exists():
             continue
-        parquet_files = list(list_dir.rglob("*.parquet"))
+        from .store.parquet import is_valid_parquet_file
+
+        parquet_files = [
+            p for p in sorted(list_dir.rglob("*.parquet")) if is_valid_parquet_file(p)
+        ]
         if not parquet_files:
             continue
         df = pd.concat([pd.read_parquet(p) for p in parquet_files], ignore_index=True)
         for col in code_cols:
             if col in df.columns:
-                codes.update(df[col].dropna().unique())
+                codes.update(str(v) for v in df[col].dropna().unique())
                 break
     return sorted(codes)
 
@@ -193,6 +197,7 @@ SUPPORTED_UNIVERSES: frozenset[str] = frozenset(
 def get_symbols_for_universe(
     universe: str,
     max_symbols: int | None = None,
+    market_data_dir: Path | None = None,
 ) -> list[str]:
     """Resolve symbol list for a given universe type.
 
@@ -233,24 +238,26 @@ def get_symbols_for_universe(
     if universe == "futures":
         return list(COMMODITY_FUTURES_AKS_CODES)
 
+    data_dir = Path(market_data_dir) if market_data_dir is not None else MARKET_DATA_DIR
+
     if universe == "etf":
         return _read_codes_from_meta(
-            [MARKET_DATA_DIR / "meta" / "etf_list"], ("etf_code", "ts_code")
+            [data_dir / "meta" / "etf_list"], ("etf_code", "ts_code")
         )
 
     if universe == "fund":
         # ETF 也是基金：fund_nav/fund_portfolio 的 universe 取两表并集
         return _read_codes_from_meta(
             [
-                MARKET_DATA_DIR / "meta" / "fund_list",
-                MARKET_DATA_DIR / "meta" / "etf_list",
+                data_dir / "meta" / "fund_list",
+                data_dir / "meta" / "etf_list",
             ],
             ("fund_code", "etf_code", "ts_code"),
         )
 
     if universe == "cbond":
         return _read_codes_from_meta(
-            [MARKET_DATA_DIR / "meta" / "convert_bond_list"], ("bond_code",)
+            [data_dir / "meta" / "convert_bond_list"], ("bond_code",)
         )
 
     if universe in ("all", "all_symbols"):

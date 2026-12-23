@@ -143,6 +143,7 @@ class ConsensusSnapshotDownloader:
         write_atomic_parquet(
             normalize_for_storage(df),
             self.snapshot_dir / date_partition / "analyst_forecast.parquet",
+            schema={"date": "date"},
             compression="zstd",
         )
         logger.info(
@@ -153,8 +154,8 @@ class ConsensusSnapshotDownloader:
     def _load_all_symbols(self) -> list[str]:
         """加载全量股票列表"""
         try:
-            from ..core.symbols import get_all_symbols
-            return get_all_symbols()
+            from ..core.symbols import get_symbols_for_universe
+            return get_symbols_for_universe("all")
         except Exception:
             from ..core.config import ALL_SYMBOLS_FILE
             if ALL_SYMBOLS_FILE.exists():

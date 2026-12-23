@@ -34,6 +34,7 @@ TABLES = [
     ),
     TableDef(
         name="audit_opinion",
+        route_category="financials",
         schema={
             "symbol": "string",
             "report_date": "date",
@@ -141,6 +142,7 @@ TABLES = [
     ),
     TableDef(
         name="disclosure_date",
+        route_category="financials",
         schema={
             "symbol": "string",
             "report_date": "date",
@@ -171,6 +173,7 @@ TABLES = [
             "_source": "string",
         },
         primary_key=["symbol", "ex_date"],
+        nullable_pk_cols=("ex_date",),
         partition_by="ex_date",
         sync=(
             SyncSpec(
@@ -187,6 +190,7 @@ TABLES = [
     ),
     TableDef(
         name="dividend_detail",
+        route_category="financials",
         schema={
             "symbol": "string",
             "ex_date": "date",
@@ -199,6 +203,7 @@ TABLES = [
             "_source": "string",
         },
         primary_key=["symbol", "ex_date"],
+        nullable_pk_cols=("ex_date",),
         partition_by="ex_date",
         ttl_hours=720,
         storage_layer="event",
@@ -207,6 +212,7 @@ TABLES = [
     ),
     TableDef(
         name="fina_indicator",
+        route_category="financials",
         schema={
             "symbol": "string",
             "report_date": "date",
@@ -625,6 +631,7 @@ TABLES = [
     ),
     TableDef(
         name="revenue_composition",
+        route_category="financials",
         schema={
             "symbol": "string",
             "report_date": "date",

@@ -63,8 +63,8 @@ class TestFetchAndStoreNormalization:
     @pytest.fixture
     def fetcher(self):
         with (
-            patch("qdata.data_download.fetcher.AutoDataSource") as mock_ds,
-            patch("qdata.data_download.fetcher.DataNormalizer") as mock_norm,
+            patch("qdata.data_download.fetcher.AutoDataSource"),
+            patch("qdata.data_download.fetcher.DataNormalizer"),
             patch("qdata.data_download.fetcher.StoreManager") as mock_mgr,
         ):
             mock_mgr_instance = MagicMock()
@@ -156,7 +156,7 @@ class TestFetchAndStoreNormalization:
         start_dt = datetime(2024, 3, 15)
         end_dt = datetime(2024, 4, 20)
 
-        with patch.object(fetcher, "_fetch_and_store_concurrent", wraps=fetcher._fetch_and_store_concurrent) as conc:
+        with patch.object(fetcher, "_fetch_and_store_concurrent", wraps=fetcher._fetch_and_store_concurrent):
             # 强行走并发路径: max_workers=2
             fetcher._fetch_and_store(
                 "stock_daily",

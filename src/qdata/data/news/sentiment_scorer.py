@@ -916,25 +916,7 @@ def demo():
         "审计发现财务造假，公司面临退市风险",
     ]
 
-    # 尝试从远程 API 获取真实标题
-    try:
-        from qdata.data.newsnow_adapter import create_newsnow_data_source
-
-        ds = create_newsnow_data_source("https://newsnow.busiyi.world")
-        if ds.is_available():
-            source_ids = ["wallstreetcn-quick", "cls", "zhihu", "weibo", "36kr"]
-            all_titles: list[str] = []
-            for sid in source_ids:
-                if len(all_titles) >= 10:
-                    break
-                news = ds.get_news_data(sid, limit=5)
-                if not news.empty:
-                    titles = news["title"].dropna().tolist()
-                    all_titles.extend(titles)
-            if all_titles:
-                test_titles = all_titles[:10]
-    except Exception:
-        pass
+    # 使用内置示例标题演示情感评分（newsnow_adapter 已在 v3.8 移除）
 
     _print_scores(test_titles)
 

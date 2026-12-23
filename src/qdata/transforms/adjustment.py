@@ -63,36 +63,49 @@ def apply_adjustment(
     if anchor is None:
         return prices.copy(), None
 
+    tmp_factor_col = "__qdata_adj_factor__"
+    tmp_order_col = "__qdata_orig_order__"
+
     f = factors[[key, date_col, factor_col]].copy()
     f[date_col] = pd.to_datetime(f[date_col], errors="coerce")
-    f = f.dropna(subset=[date_col]).drop_duplicates([key, date_col]).sort_values([key, date_col])
+    f[tmp_factor_col] = pd.to_numeric(f[factor_col], errors="coerce")
+    f = (
+        f[[key, date_col, tmp_factor_col]]
+        .dropna(subset=[date_col])
+        .drop_duplicates([key, date_col], keep="last")
+        .sort_values([key, date_col])
+    )
 
     out = prices.copy()
-    original_dates = out[date_col]
+    original_dates = out[date_col].to_numpy()
+    out[tmp_order_col] = range(len(out))
     out[date_col] = pd.to_datetime(out[date_col], errors="coerce")
 
     merged = out.merge(f, on=[key, date_col], how="left")
-    # A price day with no factor row inherits the nearest known factor; the
-    # series is piecewise constant between corporate actions.
-    merged[factor_col] = merged.groupby(key, dropna=False)[factor_col].ffill().bfill()
+    # Sort chronologically by (key, date_col) before ffill/bfill so unsorted
+    # caller frames still inherit factors in true time order, then restore order.
+    merged = merged.sort_values([key, date_col, tmp_order_col], kind="mergesort")
+    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].ffill().bfill()
+    merged = merged.sort_values(tmp_order_col, kind="mergesort").reset_index(drop=True)
 
     anchor_ts = pd.Timestamp(anchor)
-    anchor_map = (
-        f.loc[f[date_col] == anchor_ts].set_index(key)[factor_col].to_dict()
-        if (f[date_col] == anchor_ts).any()
-        else f.sort_values(date_col).groupby(key)[factor_col].last().to_dict()
-    )
+    if (f[date_col] == anchor_ts).any():
+        anchor_map = f.loc[f[date_col] == anchor_ts].set_index(key)[tmp_factor_col].to_dict()
+    else:
+        grouped = f.sort_values(date_col).groupby(key)[tmp_factor_col]
+        anchor_map = (grouped.last() if mode == "qfq" else grouped.first()).to_dict()
     anchor_series = merged[key].map(anchor_map)
-    # Instruments absent from the anchor day fall back to their own factor,
-    # which makes the ratio 1.0 instead of silently producing NaN prices.
-    anchor_series = anchor_series.fillna(merged[factor_col])
-    ratio = (merged[factor_col] / anchor_series).fillna(1.0)
+    # Instruments absent from the anchor day (or with non-positive anchor factor)
+    # fall back to their own factor, avoiding NaN/inf adjusted prices.
+    anchor_series = anchor_series.where(anchor_series > 0).fillna(merged[tmp_factor_col])
+    anchor_series = anchor_series.where(anchor_series > 0)
+    ratio = (merged[tmp_factor_col] / anchor_series).fillna(1.0)
 
     for col in fields:
         if col in merged.columns:
             merged[col] = pd.to_numeric(merged[col], errors="coerce") * ratio
-    merged = merged.drop(columns=[factor_col])
-    merged[date_col] = original_dates.to_numpy()
+    merged = merged.drop(columns=[tmp_factor_col, tmp_order_col])
+    merged[date_col] = original_dates
     return merged, anchor
 
 

@@ -23,10 +23,6 @@ from qdata.core.symbols import SUPPORTED_UNIVERSES
 
 MAIN_ADAPTERS = [
     ("qdata.data.tushare_adapter", "TushareDataSource"),
-    ("qdata.data.akshare_adapter", "AKShareDataSource"),
-    ("qdata.data.baostock_adapter", "BaoStockDataSource"),
-    ("qdata.data.eastmoney_adapter", "EastMoneyDataSource"),
-    ("qdata.data.efinance_adapter", "EFinanceDataSource"),
 ]
 
 # 无 provider_method 但有合法带外写入路径的表（显式台账，新增需附理由）

@@ -16,13 +16,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-try:
-    from ..newsnow_adapter import NewsNowDataSource
-except ImportError:
-    try:
-        from qdata.data.newsnow_adapter import NewsNowDataSource
-    except ImportError:
-        NewsNowDataSource = None  # type: ignore
+NewsNowDataSource = None  # type: ignore  # cold adapter removed in v3.8
 
 from .entity_linking import link_news_to_stocks
 from .sentiment_scorer import aggregate_daily_sentiment as _agg_daily

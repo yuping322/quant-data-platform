@@ -20,6 +20,8 @@ from typing import Any
 
 import pandas as pd
 
+from qdata.core.store.parquet import write_atomic_parquet
+
 # A version directory is only trustworthy when this file is present; it is
 # written last inside the staging directory, before the directory is renamed
 # into place, so its presence proves every sibling file was flushed.
@@ -116,7 +118,7 @@ class CanonicalStore:
         temp = Path(tempfile.mkdtemp(prefix="version-", dir=staging_parent))
         try:
             data_path = temp / "data.parquet"
-            self.normalize(data).to_parquet(data_path, index=False, compression="zstd")
+            write_atomic_parquet(self.normalize(data), data_path, compression="zstd")
             checksum = self._checksum(data_path)
             version_id = f"v_{checksum[:24]}"
             final = self.version_dir(dataset, partition_value, version_id)
@@ -132,7 +134,7 @@ class CanonicalStore:
                 }
 
             if field_state is not None:
-                field_state.to_parquet(temp / "field_state.parquet", index=False, compression="zstd")
+                write_atomic_parquet(field_state, temp / "field_state.parquet", compression="zstd")
             (temp / "provenance.json").write_text(
                 json.dumps(
                     {

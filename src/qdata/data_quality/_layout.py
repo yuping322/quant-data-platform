@@ -25,7 +25,7 @@ DEFAULT_DATE_COLS: tuple[str, ...] = (
     "list_date",
 )
 _NUM_RE = re.compile(r"(\d+)")
-_CONFLICT_COPY_RE = re.compile(r"\s+\(\d+\)$")
+_CONFLICT_COPY_RE = re.compile(r"(\s\(\d+\)|conflicted copy)", re.IGNORECASE)
 
 
 def get_market_data_dir(root: Path | None = None) -> Path:

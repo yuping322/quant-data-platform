@@ -57,6 +57,7 @@ TABLES = [
     ),
     TableDef(
         name="stk_limit_price",
+        route_category="daily",
         schema={
             "symbol": "string",
             "date": "date",
@@ -140,6 +141,7 @@ TABLES = [
     ),
     TableDef(
         name="stock_monthly",
+        route_category="daily_ohlcv",
         schema={
             "symbol": "string",
             "date": "date",
@@ -177,6 +179,7 @@ TABLES = [
     ),
     TableDef(
         name="stock_weekly",
+        route_category="daily_ohlcv",
         schema={
             "symbol": "string",
             "date": "date",

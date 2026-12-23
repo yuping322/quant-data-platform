@@ -30,7 +30,7 @@ def _schema_to_arrow_type(
 ) -> pa.DataType:
     """Map canonical qdata schema type string (or *_date heuristic) to a concrete non-null PyArrow type."""
     if not type_str:
-        if col_name and col_name.endswith("_date"):
+        if col_name and (col_name == "date" or col_name.endswith("_date")):
             return pa.date32()
         return pa.string()
     t = str(type_str).lower()
@@ -360,6 +360,10 @@ class PartitionManager:
         if stem == f"{year}_{month:02d}":
             return True
         return False
+
+    def has_coarse_layout(self, table: str, storage_layer: str) -> bool:
+        """Return True if table uses coarse layout (default layout or existing coarse shards)."""
+        return self.layout == "coarse" or bool(self.list_coarse_files(table, storage_layer))
 
     def list_coarse_files(self, table: str, storage_layer: str) -> list[Path]:
         candidate_layers = [storage_layer] + [

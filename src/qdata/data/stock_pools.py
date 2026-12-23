@@ -131,23 +131,41 @@ def _filter_by_market_cap(
 
     Falls back to unfiltered list if valuation data is unavailable for that date.
     """
+    if not symbols:
+        return []
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     val_dir = MARKET_DATA_DIR / "daily" / "stock_valuation"
     partition_dir = val_dir / f"date={date}"
-    if not partition_dir.exists():
-        return symbols
-    parquet_files = list(partition_dir.glob("*.parquet"))
+    is_coarse = False
+    if partition_dir.exists():
+        parquet_files = sorted(
+            p for p in partition_dir.glob("*.parquet") if is_valid_parquet_file(p)
+        )
+    else:
+        parquet_files = sorted(
+            p for p in val_dir.glob("*.parquet") if is_valid_parquet_file(p)
+        )
+        is_coarse = True
     if not parquet_files:
         logger.warning(
-            "Valuation data not found in %s, skipping market-cap filter", partition_dir
+            "Valuation data not found in %s, skipping market-cap filter",
+            partition_dir if not is_coarse else val_dir,
         )
         return symbols
-    path = parquet_files[0]
 
     con = duckdb.connect()
     try:
         placeholders = ", ".join("?" for _ in symbols)
-        _tbl = f"read_parquet('{path}')"
+        paths_str = ", ".join(
+            f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in parquet_files
+        )
+        _tbl = f"read_parquet([{paths_str}], union_by_name=true)"
         _cond = f"symbol IN ({placeholders})"
+        params: list = [*symbols]
+        if is_coarse:
+            _cond = f"CAST(date AS DATE) = CAST(? AS DATE) AND {_cond}"
+            params = [date, *symbols]
         # ruff: noqa: S608
         sql = (
             f"SELECT symbol, market_cap, circulating_market_cap "
@@ -158,7 +176,7 @@ def _filter_by_market_cap(
             f"ORDER BY circulating_market_cap ASC "
             f"LIMIT ?"
         )
-        rows = con.execute(sql, [*symbols, max_cap, top_n]).fetchall()
+        rows = con.execute(sql, [*params, max_cap, top_n]).fetchall()
         return [r[0] for r in rows]
     except Exception:
         logger.warning("Failed to query market-cap data for %s", date)

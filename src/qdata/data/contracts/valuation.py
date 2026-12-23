@@ -60,6 +60,8 @@ TABLES = [
     ),
     TableDef(
         name="index_daily_basic",
+        universe="indices",
+        route_category="valuation",
         schema={
             "index_code": "string",
             "date": "date",
@@ -77,6 +79,7 @@ TABLES = [
     ),
     TableDef(
         name="index_valuation",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",

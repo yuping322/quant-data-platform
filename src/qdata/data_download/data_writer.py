@@ -32,12 +32,13 @@ logger = logging.getLogger(__name__)
 _manager: StoreManager | None = None
 
 
-def _get_manager() -> StoreManager:
+def _get_manager(base_dir: str | None = None) -> StoreManager:
+    if base_dir is not None:
+        return StoreManager(base_dir, table_registry=TABLES)
     global _manager
     if _manager is None:
         # 使用 DataFetcher 相同的数据目录
-        base_dir = MARKET_DATA_DIR
-        _manager = StoreManager(base_dir, table_registry=TABLES)
+        _manager = StoreManager(MARKET_DATA_DIR, table_registry=TABLES)
     return _manager
 
 
@@ -46,6 +47,7 @@ def write_aligned(
     data: pd.DataFrame,
     partition_value: str | None = None,
     caller: str | None = None,
+    base_dir: str | None = None,
 ) -> int:
     """统一数据写入网关。
 
@@ -91,7 +93,7 @@ def write_aligned(
         caller, table_name, partition_value, len(data) if data is not None else 0,
     )
 
-    manager = _get_manager()
+    manager = _get_manager(base_dir=base_dir)
 
     schema = get_table_schema(table_name)
     if schema is None:
@@ -230,6 +232,7 @@ def extract_partition_value(
 
 def detect_schema_drift(
     table_name: str,
+    base_dir: str | None = None,
 ) -> dict[str, str]:
     """检测指定表所有分区的 schema 漂移。
 
@@ -245,7 +248,7 @@ def detect_schema_drift(
     """
     import pyarrow.parquet as pq
 
-    manager = _get_manager()
+    manager = _get_manager(base_dir=base_dir)
     schema_def = get_table_schema(table_name)
     if schema_def is None or schema_def.partition_by is None:
         return {}
@@ -290,6 +293,7 @@ def fix_partition_schema(
     table_name: str,
     partition_value: str,
     dry_run: bool = True,
+    base_dir: str | None = None,
 ) -> int:
     """修复单个分区的 schema：读数据 → normalize_for_storage() → write_aligned()
 
@@ -299,11 +303,11 @@ def fix_partition_schema(
         dry_run: True 只报告不写入
 
     Returns:
-        写入的行数（dry_run 时返回预计行数）
+        写入的行数（dry_run 时返回预计行数）
     """
     from pathlib import Path
 
-    manager = _get_manager()
+    manager = _get_manager(base_dir=base_dir)
     schema_def = get_table_schema(table_name)
     if schema_def is None:
         return 0
@@ -344,13 +348,14 @@ def fix_partition_schema(
         return len(df)
 
     # Write through the full pipeline: normalize_for_storage() → AtomicWriter → write_atomic_parquet()
-    rows = write_aligned(table_name, df, partition_value=partition_value)
+    rows = write_aligned(table_name, df, partition_value=partition_value, base_dir=base_dir)
     return rows
 
 
 def fix_all_schema_drift(
     tables: list[str] | None = None,
     dry_run: bool = True,
+    base_dir: str | None = None,
 ) -> dict[str, int]:
     """修复所有表或指定表的 schema 漂移。
 
@@ -372,7 +377,7 @@ def fix_all_schema_drift(
     results: dict[str, int] = {}
 
     for table_name in sorted(tables):
-        drift = detect_schema_drift(table_name)
+        drift = detect_schema_drift(table_name, base_dir=base_dir)
         if not drift:
             continue
 
@@ -382,7 +387,7 @@ def fix_all_schema_drift(
         )
         fixed = 0
         for pv, dt_type in sorted(drift.items()):
-            rows = fix_partition_schema(table_name, pv, dry_run=dry_run)
+            rows = fix_partition_schema(table_name, pv, dry_run=dry_run, base_dir=base_dir)
             if rows > 0:
                 fixed += 1
                 if not dry_run:

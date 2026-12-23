@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
+import numpy as np
 import pandas as pd
 import pandas.api.types as pdt
 import pyarrow as pa
@@ -189,8 +192,38 @@ def normalize_date_columns(
     return result
 
 
-def deduplicate_by_key(df: pd.DataFrame, primary_key: list[str]) -> pd.DataFrame:
-    return df.drop_duplicates(subset=primary_key, keep="last")
+def deduplicate_by_key(
+    df: pd.DataFrame,
+    primary_key: list[str] | tuple[str, ...] | str,
+    keep: Literal["first", "last", False] = "last",
+) -> pd.DataFrame:
+    """Null-safe primary-key deduplication.
+
+    Rows with complete (non-null) primary keys are deduplicated by ``primary_key``.
+    Rows with any null/NaT component in ``primary_key`` (for example unimplemented
+    ``dividend`` proposals where ``ex_date`` is NaT) are deduplicated only by exact
+    full-row equality so distinct events never collapse onto a single null key.
+    """
+    if df.empty or not primary_key:
+        return df
+    pk_cols = [primary_key] if isinstance(primary_key, str) else list(primary_key)
+    pk_present = [c for c in pk_cols if c in df.columns]
+    if not pk_present:
+        return df
+    null_mask = df[pk_present].isna().any(axis=1)
+    if not null_mask.any():
+        return df.drop_duplicates(subset=pk_present, keep=keep)
+    null_arr = null_mask.to_numpy()
+    keep_arr = np.zeros(len(df), dtype=bool)
+    non_null_pos = np.flatnonzero(~null_arr)
+    null_pos = np.flatnonzero(null_arr)
+    if len(non_null_pos):
+        keep_arr[non_null_pos] = (
+            ~df.iloc[non_null_pos].duplicated(subset=pk_present, keep=keep).to_numpy()
+        )
+    if len(null_pos):
+        keep_arr[null_pos] = ~df.iloc[null_pos].duplicated(keep=keep).to_numpy()
+    return df.iloc[np.flatnonzero(keep_arr)]
 
 
 __all__ = [

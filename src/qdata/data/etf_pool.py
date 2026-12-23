@@ -149,17 +149,30 @@ def load_etf_panel(
     if columns is None:
         columns = ["open", "high", "low", "close", "volume", "amount"]
 
-    sym_list = ", ".join(repr(s.upper()) for s in symbols)
+    if not symbols:
+        return pd.DataFrame()
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     col_list = ", ".join(columns)
     etf_dir = MARKET_DATA_DIR / "daily" / "etf_hist"
+    if not etf_dir.exists():
+        return pd.DataFrame()
+    files = sorted(p for p in etf_dir.rglob("*.parquet") if is_valid_parquet_file(p))
+    if not files:
+        return pd.DataFrame()
+    paths_str = ", ".join(f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in files)
+    placeholders = ", ".join("?" for _ in symbols)
+    sym_params = [s.upper() for s in symbols]
 
     con = duckdb.connect()
     try:
         rows = con.execute(
             f"SELECT etf_code AS symbol, date, {col_list} "
-            f"FROM read_parquet('{etf_dir}/**/*.parquet', union_by_name=True) "
-            f"WHERE UPPER(etf_code) IN ({sym_list}) "
-            f"AND date >= '{start}' AND date <= '{end}'"
+            f"FROM read_parquet([{paths_str}], union_by_name=True) "
+            f"WHERE UPPER(etf_code) IN ({placeholders}) "
+            f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
+            f"AND CAST(date AS DATE) <= CAST(? AS DATE)",
+            [*sym_params, start, end],
         ).fetchdf()
     finally:
         con.close()
@@ -186,16 +199,29 @@ def load_etf_close_panel(
     if symbols is None:
         symbols = list(ETF_POOL_27)
 
-    sym_list = ", ".join(repr(s.upper()) for s in symbols)
+    if not symbols:
+        return pd.DataFrame()
+    from qdata.core.store.parquet import is_valid_parquet_file
+
     etf_dir = MARKET_DATA_DIR / "daily" / "etf_hist"
+    if not etf_dir.exists():
+        return pd.DataFrame()
+    files = sorted(p for p in etf_dir.rglob("*.parquet") if is_valid_parquet_file(p))
+    if not files:
+        return pd.DataFrame()
+    paths_str = ", ".join(f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in files)
+    placeholders = ", ".join("?" for _ in symbols)
+    sym_params = [s.upper() for s in symbols]
 
     con = duckdb.connect()
     try:
         rows = con.execute(
             f"SELECT etf_code AS symbol, date, close "
-            f"FROM read_parquet('{etf_dir}/**/*.parquet', union_by_name=True) "
-            f"WHERE UPPER(etf_code) IN ({sym_list}) "
-            f"AND date >= '{start}' AND date <= '{end}'"
+            f"FROM read_parquet([{paths_str}], union_by_name=True) "
+            f"WHERE UPPER(etf_code) IN ({placeholders}) "
+            f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
+            f"AND CAST(date AS DATE) <= CAST(? AS DATE)",
+            [*sym_params, start, end],
         ).fetchdf()
     finally:
         con.close()

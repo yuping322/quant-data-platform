@@ -335,7 +335,9 @@ class DataFetcher:
                 )
                 if cal_df is not None and not cal_df.empty:
                     if "is_trading_day" in cal_df.columns:
-                        trading = cal_df[cal_df["is_trading_day"] == True]["date"]
+                        trading = cal_df[
+                            cal_df["is_trading_day"].astype("boolean").fillna(False)
+                        ]["date"]
                     else:
                         trading = cal_df["date"]
                     self._trading_days_cache = sorted(
@@ -415,7 +417,7 @@ class DataFetcher:
                     data[col] = data[col].astype(float)
                 elif target == "int64" and actual in ("float64", "float32"):
                     data[col] = data[col].fillna(0).astype("int64")
-                elif target == "date" and actual == "datetime64[ns]":
+                elif target == "date" and not pd.api.types.is_datetime64_any_dtype(data[col].dtype):
                     data[col] = pd.to_datetime(data[col], errors="coerce")
             except Exception:
                 pass  # best-effort type enforcement
@@ -1627,7 +1629,9 @@ class DataFetcher:
         combined = pd.concat(all_rows, ignore_index=True)
         pk_cols = [c for c in schema_def.primary_key if c in combined.columns]
         if pk_cols:
-            combined = combined.drop_duplicates(subset=pk_cols, keep="last")
+            from qdata.core.store.validator import deduplicate_by_key
+
+            combined = deduplicate_by_key(combined, pk_cols, keep="last")
         if postprocess is not None:
             combined = postprocess(combined)
             if combined is None or combined.empty:
@@ -3066,8 +3070,11 @@ class DataFetcher:
 
         sig = _inspect.signature(method)
         params = set(sig.parameters.keys())
-        # AutoDataSource 的路由方法是动态生成的 _dispatch(*args, **kwargs)，
-        # 签名里没有 symbol/start_date — 检测到 VAR_POSITIONAL 时按位置传 symbol
+        entity_param = (
+            "symbol"
+            if "symbol" in params
+            else ("index_symbol" if "index_symbol" in params else None)
+        )
         has_varargs = any(
             p.kind == _inspect.Parameter.VAR_POSITIONAL
             for p in sig.parameters.values()
@@ -3083,12 +3090,27 @@ class DataFetcher:
                 if "end_date" in params:
                     kwargs["end_date"] = ctx.end_date_str
 
-                if "symbol" in params or has_varargs:
-                    base_kwargs = {k: v for k, v in kwargs.items() if k != "symbol"}
-                    if "symbol" in params:
+                if entity_param is not None or (has_varargs and not params):
+                    base_kwargs = {
+                        k: v for k, v in kwargs.items() if k != entity_param
+                    }
+                    if entity_param is not None:
+                        _ep = entity_param
                         fetch_fn = lambda s, sd, ed: method(  # noqa: E731
-                            symbol=s,
-                            **{**base_kwargs, "start_date": sd, "end_date": ed},
+                            **{
+                                _ep: s,
+                                **base_kwargs,
+                                **(
+                                    {"start_date": sd}
+                                    if "start_date" in params
+                                    else {}
+                                ),
+                                **(
+                                    {"end_date": ed}
+                                    if "end_date" in params
+                                    else {}
+                                ),
+                            }
                         )
                     else:
                         fetch_fn = lambda s, sd, ed: method(  # noqa: E731
@@ -3137,7 +3159,7 @@ class DataFetcher:
 
     def fetch(
         self,
-        symbols: list[str],
+        symbols: list[str] | None,
         start_date: str | None = None,
         end_date: str | None = None,
         tables: list[str] | None = None,
@@ -3160,6 +3182,9 @@ class DataFetcher:
         # 解析日期
         end_dt = pd.Timestamp(end_date).to_pydatetime() if end_date else datetime.now()
         start_dt = pd.Timestamp(start_date).to_pydatetime() if start_date else None
+
+        if symbols is None:
+            symbols = self._load_full_symbols()
 
         ctx = FetchContext(
             symbols=symbols,
@@ -3253,7 +3278,7 @@ class DataFetcher:
     def fetch_daily(
         self,
         date: str,
-        symbols: list[str],
+        symbols: list[str] | None = None,
         force: bool = False,
         tables: list[str] | None = None,
     ) -> bool:
@@ -3273,6 +3298,7 @@ class DataFetcher:
         max_workers: int = FETCH_MAX_WORKERS,
         daily_only: bool = False,
         repair_gaps: bool = False,
+        tables: list[str] | None = None,
     ) -> bool:
         """自动增量更新：探测缺失数据，只下载新增部分。
 
@@ -3285,7 +3311,9 @@ class DataFetcher:
         """
         from ..core.config import ALL_SYMBOLS_FILE
 
-        end_dt = datetime.now()
+        from zoneinfo import ZoneInfo
+
+        end_dt = datetime.now(ZoneInfo("Asia/Shanghai"))
         yesterday = (end_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
         if symbols is None:
@@ -3318,13 +3346,16 @@ class DataFetcher:
             trading_days = None
 
         all_tables = sorted(set(_table_handlers.keys()) | set(list_tables()))
+        if tables is not None:
+            table_filter = set(tables)
+            all_tables = [t for t in all_tables if t in table_filter]
         overall_ok = True
 
         # ─── Pass 1: 日频分区表 → 填充缺失日期 ─────────────────
         daily_partitioned = [
             t
             for t in all_tables
-            if t in _table_handlers
+            if self._get_handler(t) is not None
             and get_table_schema(t) is not None
             and get_table_schema(t).partition_by is not None
             and get_table_schema(t).frequency == "daily"
@@ -3351,7 +3382,7 @@ class DataFetcher:
                 table_symbols = symbols
                 schema_t = get_table_schema(table)
                 if schema_t is not None and schema_t.universe != "stocks":
-                    table_symbols = get_symbols_for_universe(schema_t.universe)
+                    table_symbols = get_symbols_for_universe(schema_t.universe, market_data_dir=Path(self._base_dir))
                 self.fetch(
                     symbols=table_symbols,
                     start_date=initial_start,
@@ -3441,7 +3472,7 @@ class DataFetcher:
         # ─── Pass 1.8: 日频分区表 → schema drift 检测 + 修复 ────
         from ..data_download.data_writer import fix_all_schema_drift
 
-        drift_results = fix_all_schema_drift(tables=daily_partitioned, dry_run=False)
+        drift_results = fix_all_schema_drift(tables=daily_partitioned, dry_run=False, base_dir=str(self._base_dir))
         total_drift = sum(drift_results.values())
         if total_drift > 0:
             logger.info(
@@ -3456,7 +3487,7 @@ class DataFetcher:
         non_partitioned = [
             t
             for t in all_tables
-            if t in _table_handlers
+            if self._get_handler(t) is not None
             and get_table_schema(t) is not None
             and get_table_schema(t).partition_by is None
             and get_table_schema(t).ttl_hours > 0
@@ -3508,7 +3539,7 @@ class DataFetcher:
         event_partitioned = [
             t
             for t in all_tables
-            if t in _table_handlers
+            if self._get_handler(t) is not None
             and get_table_schema(t) is not None
             and get_table_schema(t).partition_by is not None
             and get_table_schema(t).ttl_hours > 0

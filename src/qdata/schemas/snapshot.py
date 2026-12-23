@@ -4,6 +4,7 @@ from .base import TABLES, CacheTable
 
 INDEX_COMPONENTS = CacheTable(
     name="index_components",
+    universe="indices",
     partition_by="date",
     ttl_hours=720,
     schema={
@@ -24,6 +25,7 @@ TABLES.register(INDEX_COMPONENTS)
 
 INDEX_SPOT = CacheTable(
     name="index_spot",
+    universe="indices",
     partition_by="date",
     ttl_hours=1,
     schema={

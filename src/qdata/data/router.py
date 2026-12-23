@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 import threading
 import time
@@ -345,6 +346,7 @@ class AutoDataSource(AbstractDataSource):
         merge_mode: bool = False,
         merge_cache_ttl: int = 300,
     ):
+        _ensure_routing_initialized()
         self._priority = priority or _DEFAULT_PRIORITY
         self._sources: dict[str, AbstractDataSource] = {}
         self._circuit_breaker = CircuitBreaker()
@@ -482,10 +484,17 @@ class AutoDataSource(AbstractDataSource):
             ]
             return primary + backup
 
-        # Fall back to priority list
+        # Fall back to priority list, filtered to initialized sources
         if method_name in _METHOD_PRIORITY:
-            return _METHOD_PRIORITY[method_name]
-        return self._priority.get(data_type, ["akshare"])
+            candidates = [s for s in _METHOD_PRIORITY[method_name] if s in self._sources]
+            if candidates:
+                return candidates
+        cat_sources = self._priority.get(data_type)
+        if cat_sources:
+            candidates = [s for s in cat_sources if s in self._sources]
+            if candidates:
+                return candidates
+        return [s for s in self._sources if s != "storage"]
 
     def _is_valid_result(self, result: Any) -> bool:
         if result is None:
@@ -509,11 +518,11 @@ class AutoDataSource(AbstractDataSource):
         otherwise None. Call sites should set ``_result_type`` on routed methods
         so empties stay consistent with success-path return types.
         """
-        if result_type == pd.DataFrame:
+        if result_type is pd.DataFrame:
             return pd.DataFrame()
-        if result_type == list:
+        if result_type is list:
             return []
-        if result_type == dict:
+        if result_type is dict:
             return {}
         return None
 
@@ -857,13 +866,8 @@ class AutoDataSource(AbstractDataSource):
         if not dataframes:
             return MergeResult(df=pd.DataFrame())
 
-        trust_order = (
-            "akshare",
-            "eastmoney",
-            "tushare",
-            "baostock",
-            "joinquant",
-            "efinance",
+        trust_order = ("tushare",) + tuple(
+            s for s in dataframes if s != "tushare"
         )
         base_source = ""
         base_df = pd.DataFrame()
@@ -1028,8 +1032,7 @@ class AutoDataSource(AbstractDataSource):
                     break
 
                 except NotImplementedError:
-                    if method_name == func_name:
-                        continue
+                    break
 
                 except Exception as e:
                     error_type = classify_error(e)
@@ -1109,6 +1112,8 @@ def _auto_generate_router_methods():
     for method_name, (cat, extra) in _ROUTER_CATEGORY.items():
 
         def _make_dispatch(name, category, extra_kwargs):
+            orig = getattr(AbstractDataSource, name, None)
+
             def _dispatch(self, *args, **kwargs):
                 merged = {**extra_kwargs, **kwargs}
                 if merged.get("merge") in ("field", "strict") or self._merge_mode:
@@ -1118,6 +1123,10 @@ def _auto_generate_router_methods():
                         )
                 return self._try_sources(category, name, *args, **merged)
 
+            if callable(orig):
+                _dispatch = functools.wraps(orig)(_dispatch)
+            else:
+                _dispatch.__name__ = name
             return _dispatch
 
         setattr(AutoDataSource, method_name, _make_dispatch(method_name, cat, extra))

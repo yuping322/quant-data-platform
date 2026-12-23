@@ -13,6 +13,8 @@ import logging
 import numpy as np
 import pandas as pd
 
+from .validator import deduplicate_by_key
+
 from ..field_mapping import normalize_symbol as _norm_symbol
 
 logger = logging.getLogger(__name__)
@@ -513,7 +515,7 @@ def normalize_for_storage(
     if pk_list:
         pk_present = [c for c in pk_list if c in result.columns]
         if pk_present:
-            result = result.drop_duplicates(subset=pk_present, keep="last")
+            result = deduplicate_by_key(result, pk_present, keep="last")
 
     return result
 
@@ -623,7 +625,7 @@ def compat_after_read(
     if pk_list:
         pk_present = [c for c in pk_list if c in result.columns]
         if pk_present:
-            result = result.drop_duplicates(subset=pk_present, keep="last")
+            result = deduplicate_by_key(result, pk_present, keep="last")
 
     return result
 

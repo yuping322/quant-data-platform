@@ -129,18 +129,16 @@ def _normalize_income(df: pd.DataFrame) -> pd.DataFrame:
         "利息净支出": "net_interest_expense",
         "少数股东损益": "minority_interest",
     }
+    for col in _FIN_INCOME_EN_COLS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
     for old, new in field_map.items():
         if old in df.columns:
             mapped = pd.to_numeric(df[old], errors="coerce")
             if new in df.columns:
-                df[new] = df[new].fillna(mapped)
+                df[new] = pd.to_numeric(df[new], errors="coerce").fillna(mapped)
             else:
                 df[new] = mapped
-    for col in _FIN_INCOME_EN_COLS:
-        if col in df.columns and col not in df.columns.intersection(
-            set(field_map.values())
-        ):
-            df[col] = pd.to_numeric(df[col], errors="coerce")
     for col in [
         "interest_expense",
         "income_tax_expense",
@@ -203,18 +201,16 @@ def _normalize_balance(df: pd.DataFrame) -> pd.DataFrame:
         "应付职工薪酬": "employee_payable",
         "应交税费": "tax_payable",
     }
+    for col in _FIN_BALANCE_EN_COLS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
     for old, new in field_map.items():
         if old in df.columns:
             mapped = pd.to_numeric(df[old], errors="coerce")
             if new in df.columns:
-                df[new] = df[new].fillna(mapped)
+                df[new] = pd.to_numeric(df[new], errors="coerce").fillna(mapped)
             else:
                 df[new] = mapped
-    for col in _FIN_BALANCE_EN_COLS:
-        if col in df.columns and col not in df.columns.intersection(
-            set(field_map.values())
-        ):
-            df[col] = pd.to_numeric(df[col], errors="coerce")
     result = df.sort_index()
     _norm_balance_cache[key] = result
     return result

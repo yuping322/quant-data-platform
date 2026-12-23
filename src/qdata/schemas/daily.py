@@ -93,6 +93,7 @@ STOCK_VALUATION = CacheTable(
 
 INDEX_DAILY = CacheTable(
     name="index_daily",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={
@@ -405,6 +406,7 @@ INDUSTRY_DAILY = CacheTable(
 
 INDEX_VALUATION = CacheTable(
     name="index_valuation",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={
@@ -534,6 +536,7 @@ ADJ_FACTOR = CacheTable(
 
 INDEX_MINUTE = CacheTable(
     name="index_minute",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={
@@ -558,6 +561,7 @@ INDEX_MINUTE = CacheTable(
 
 INDEX_WEIGHT = CacheTable(
     name="index_weight",
+    universe="indices",
     partition_by="date",
     ttl_hours=720,
     schema={
@@ -1029,6 +1033,7 @@ DAILY_BASIC = CacheTable(
 
 INDEX_DAILY_BASIC = CacheTable(
     name="index_daily_basic",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={

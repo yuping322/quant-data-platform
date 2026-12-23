@@ -65,6 +65,11 @@ def run() -> bool:
 
     logger.info("Computing stock_valuation derived columns (ps/pcf/peg)...")
     path = f"'{staging_v_data}'"
+    div_rel = (
+        "../event/dividend/**/*.parquet"
+        if (MARKET_DATA_DIR / "event" / "dividend").exists()
+        else "../meta/dividend/**/*.parquet"
+    )
     con.execute(f"""
         COPY (
             WITH val AS (
@@ -83,7 +88,7 @@ def run() -> bool:
                        / NULLIF(ABS(LAG(net_profit_parent, 4)
                             OVER (PARTITION BY symbol ORDER BY report_date)), 0) * 100
                        AS net_profit_yoy
-                FROM read_parquet('../quarterly/financial_income/**/*.parquet', hive_partitioning=true)
+                FROM read_parquet('../quarterly/financial_income/**/*.parquet', hive_partitioning=true, union_by_name=true)
                 WHERE report_type = 'quarterly'
             ),
             fi_noy AS (
@@ -168,7 +173,7 @@ def run() -> bool:
                     d.symbol AS symbol,
                     d.ex_date::DATE AS ex_date,
                     d.cash_dividend AS cash_dividend
-                FROM read_parquet('../meta/dividend/**/*.parquet',
+                FROM read_parquet('{div_rel}',
                                   hive_partitioning=true, union_by_name=true) d
                 WHERE d.cash_dividend IS NOT NULL AND d.cash_dividend > 0
             ),
@@ -228,7 +233,7 @@ def run() -> bool:
                 AND v.date >= cfr.report_date
                 AND v.date < cfr.next_report_date
             LEFT JOIN dv_1y d1y ON LOWER(v.symbol) = LOWER(d1y.symbol) AND v.date = d1y.date
-        ) TO {path} (FORMAT PARQUET, PARTITION_BY (date), OVERWRITE_OR_IGNORE);
+        ) TO {path} (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (date), OVERWRITE_OR_IGNORE);
     """)
     logger.info("  stock_valuation done (%s)", _elapsed(t0))
 
@@ -269,7 +274,7 @@ def run() -> bool:
             FROM read_parquet('stock_daily/**/*.parquet', hive_partitioning=true, union_by_name=true) cl
             LEFT JOIN read_parquet('daily_basic/**/*.parquet', hive_partitioning=true, union_by_name=true) db
                 ON LOWER(cl.symbol) = LOWER(db.symbol) AND cl.date = db.date
-        ) TO {dpath} (FORMAT PARQUET, PARTITION_BY (date), OVERWRITE_OR_IGNORE);
+        ) TO {dpath} (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (date), OVERWRITE_OR_IGNORE);
     """)
     logger.info("  stock_daily done (%s)", _elapsed(t0))
 

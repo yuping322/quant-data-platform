@@ -224,22 +224,22 @@ def _add_forward_returns(
     logger.info("Reading market data for forward returns (up to %s)...", fetch_end)
 
     try:
+        from qdata.core.store.parquet import is_valid_parquet_file
+
+        paths = [
+            str(pf)
+            for pf in sorted(market_base.glob("*.parquet"))
+            if is_valid_parquet_file(pf)
+        ]
         year_dirs = sorted(market_base.iterdir())
         filtered_dirs = [
             d
             for d in year_dirs
             if d.is_dir() and start_date <= d.name.replace("date=", "") <= fetch_end
         ]
-
-        if not filtered_dirs:
-            logger.error("No market data found")
-            panel["returns"] = np.nan
-            return panel
-
-        paths = []
         for d in filtered_dirs:
-            for pf in d.iterdir():
-                if pf.suffix == ".parquet":
+            for pf in sorted(d.iterdir()):
+                if is_valid_parquet_file(pf):
                     paths.append(str(pf))
 
         if not paths:
@@ -248,15 +248,20 @@ def _add_forward_returns(
             return panel
 
         conn = duckdb.connect()
-        path_list = ", ".join(
-            f"'{p.replace(chr(39), chr(39) + chr(39))}'" for p in paths
-        )
-        close_df = conn.execute(
-            f"SELECT symbol, date, close FROM read_parquet([{path_list}], union_by_name=true) "
-            f"WHERE close IS NOT NULL AND adjust = 'hfq' "
-            f"ORDER BY symbol, date"
-        ).fetchdf()
-        conn.close()
+        try:
+            path_list = ", ".join(
+                f"'{p.replace(chr(39), chr(39) + chr(39))}'" for p in paths
+            )
+            close_df = conn.execute(
+                f"SELECT symbol, date, close FROM read_parquet([{path_list}], hive_partitioning=true, union_by_name=true) "
+                f"WHERE close IS NOT NULL AND adjust = 'hfq' "
+                f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
+                f"AND CAST(date AS DATE) <= CAST(? AS DATE) "
+                f"ORDER BY symbol, date",
+                [start_date, fetch_end],
+            ).fetchdf()
+        finally:
+            conn.close()
 
         if close_df.empty:
             logger.error("Empty market data")
@@ -295,16 +300,23 @@ def _add_forward_returns(
 
 def _find_market_data_dir(cache_root: Path) -> Path | None:
     """Locate the market data stock_daily directory."""
+    parents = cache_root.parents
     candidates = [
+        cache_root / "market_data" / "daily" / "stock_daily",
+        cache_root / "daily" / "stock_daily",
         cache_root.parent / "market_data" / "daily" / "stock_daily",
-        cache_root.parents[1] / "data_cache" / "market_data" / "daily" / "stock_daily",
-        cache_root.parents[2] / "data_cache" / "market_data" / "daily" / "stock_daily",
+    ]
+    if len(parents) > 1:
+        candidates.append(parents[1] / "data_cache" / "market_data" / "daily" / "stock_daily")
+    if len(parents) > 2:
+        candidates.append(parents[2] / "data_cache" / "market_data" / "daily" / "stock_daily")
+    candidates.append(
         Path(__file__).resolve().parent.parent.parent
         / "data_cache"
         / "market_data"
         / "daily"
-        / "stock_daily",
-    ]
+        / "stock_daily"
+    )
     for p in candidates:
         if p.exists():
             return p

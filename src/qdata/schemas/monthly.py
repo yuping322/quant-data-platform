@@ -65,6 +65,7 @@ STOCK_MONTHLY = CacheTable(
 
 INDEX_WEEKLY = CacheTable(
     name="index_weekly",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={
@@ -89,6 +90,7 @@ INDEX_WEEKLY = CacheTable(
 
 INDEX_MONTHLY = CacheTable(
     name="index_monthly",
+    universe="indices",
     partition_by="date",
     ttl_hours=0,
     schema={

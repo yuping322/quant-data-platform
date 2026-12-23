@@ -30,6 +30,7 @@ class CacheTable:
     flatten_fields: list | None = None
     session_cache_flat_file: bool = False
     merge_enabled: bool = False
+    nullable_pk_cols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ class TableDef:
     session_cache_flat_file: bool = False
     universe: str = "stocks"
     merge_enabled: bool = False
+    nullable_pk_cols: tuple[str, ...] = ()
 
     flatten_enabled: bool = False
     flatten_max_lag: int = 0
@@ -157,6 +159,7 @@ def table_def_to_cache_table(td: TableDef, method: str | None) -> CacheTable:
         flatten_fields=td.flatten_fields,
         session_cache_flat_file=td.session_cache_flat_file,
         merge_enabled=td.merge_enabled,
+        nullable_pk_cols=td.nullable_pk_cols,
     )
 
 

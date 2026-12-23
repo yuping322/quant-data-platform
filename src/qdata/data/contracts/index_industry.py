@@ -7,6 +7,7 @@ from qdata.schemas.base import OperationDef, RetrySpec, SyncSpec, TableDef
 TABLES = [
     TableDef(
         name="index_components",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",
@@ -29,6 +30,7 @@ TABLES = [
     ),
     TableDef(
         name="index_daily",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",
@@ -54,6 +56,7 @@ TABLES = [
     ),
     TableDef(
         name="index_minute",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",
@@ -74,6 +77,8 @@ TABLES = [
     ),
     TableDef(
         name="index_monthly",
+        universe="indices",
+        route_category="daily_ohlcv",
         schema={
             "index_code": "string",
             "date": "date",
@@ -92,6 +97,7 @@ TABLES = [
     ),
     TableDef(
         name="index_spot",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",
@@ -123,6 +129,8 @@ TABLES = [
     ),
     TableDef(
         name="index_weekly",
+        universe="indices",
+        route_category="daily_ohlcv",
         schema={
             "index_code": "string",
             "date": "date",
@@ -141,6 +149,7 @@ TABLES = [
     ),
     TableDef(
         name="index_weight",
+        universe="indices",
         schema={
             "index_code": "string",
             "date": "date",

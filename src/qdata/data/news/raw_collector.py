@@ -68,31 +68,8 @@ class RawNewsCollector:
     # ── 各源拉取，统一为公共列形态 ────────────────────────────────
 
     def _fetch_ak_flash(self) -> pd.DataFrame:
-        try:
-            from qdata.data.akshare_adapter import AKShareDataSource
-
-            ds = AKShareDataSource()
-            df = ds.get_news_flash(sources=self.ak_sources)
-            if df is None or df.empty:
-                return pd.DataFrame()
-            pub_ts = df["pub_time"] if "pub_time" in df.columns else None
-            if pub_ts is None:
-                pub_ts = df.get("pub_date")
-            elif "pub_date" in df.columns:
-                pub_ts = pub_ts.fillna(df["pub_date"])
-            return pd.DataFrame(
-                {
-                    "source_id": df["source_id"].astype(str),
-                    "source": df.get("source", df["source_id"]).astype(str),
-                    "title": df.get("title", "").astype(str).str.strip(),
-                    "content": df.get("content", "").astype(str),
-                    "url": df.get("url", "").astype(str) if "url" in df.columns else "",
-                    "pub_ts": pd.to_datetime(pub_ts, errors="coerce"),
-                }
-            )
-        except Exception as e:
-            logger.warning("akshare news_flash fetch failed: %s", e)
-            return pd.DataFrame()
+        # akshare_adapter removed in v3.8 tushare-only slimming
+        return pd.DataFrame()
 
     def _fetch_ts_flash(self) -> pd.DataFrame:
         try:

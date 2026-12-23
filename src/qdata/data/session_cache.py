@@ -40,7 +40,7 @@ from qdata.schemas import build_method_table_map
 from ..core.store import DuckDBEngine
 
 if TYPE_CHECKING:
-    from ..core import FinancialTable, ReportPeriod
+    from ..core.types import FinancialTable, ReportPeriod
 
 from ..core.fin_normalize import (
     _normalize_balance,
@@ -519,9 +519,10 @@ class SessionDataSource:
             import pathlib
             try:
                 table_dir = pathlib.Path(self._engine.base_dir) / "daily" / "stock_daily"
+                from qdata.core.store.parquet import is_valid_parquet_file
                 all_files = sorted(
                     p for p in table_dir.rglob("*.parquet")
-                    if p.suffix == ".parquet" and not p.name.endswith(".tmp")
+                    if is_valid_parquet_file(p)
                 )
                 if all_files:
                     where_clause = {"date": (lookback_start, end_date)}
@@ -556,10 +557,11 @@ class SessionDataSource:
                 )
             try:
                 table_dir = self._engine.base_dir / "daily" / "stock_daily"
+                from qdata.core.store.parquet import is_valid_parquet_file
                 all_files = sorted(
                     p
                     for p in table_dir.rglob("*.parquet")
-                    if p.suffix == ".parquet" and not p.name.endswith(".tmp")
+                    if is_valid_parquet_file(p)
                 )
                 if all_files:
                     where: dict[str, Any] = {"date": (lookback_start, end_date)}
@@ -653,7 +655,7 @@ class SessionDataSource:
             if date_end and file_date > date_end:
                 continue
             for f in d_dir.glob("*.parquet"):
-                if f.name.endswith(".tmp"):
+                if not is_valid_parquet_file(f):
                     continue
                 try:
                     cols = list(col_set) if col_set else None
@@ -661,7 +663,7 @@ class SessionDataSource:
                     # Add Hive partition columns from directory name
                     df["date"] = file_date_str
                     if sym_set and "symbol" in df.columns:
-                        df = df[df["symbol"].str.upper().isin(sym_set)]
+                        df = df[df["symbol"].astype(str).str.upper().isin(sym_set)]
                     if not df.empty:
                         partials.append(df)
                 except Exception:
@@ -708,7 +710,7 @@ class SessionDataSource:
                 df = pd.read_parquet(f)
 
                 if sym_set and "symbol" in df.columns:
-                    df = df[df["symbol"].str.upper().isin(sym_set)]
+                    df = df[df["symbol"].astype(str).str.upper().isin(sym_set)]
 
                 if df.empty:
                     continue
@@ -716,7 +718,18 @@ class SessionDataSource:
                 if "date" not in df.columns and file_date is not None:
                     df["date"] = file_date
 
-                partials.append(df[list(col_set & set(df.columns))])
+                if file_date is None and "date" in df.columns and (date_start is not None or date_end is not None):
+                    dt = pd.to_datetime(df["date"], errors="coerce")
+                    if date_start is not None:
+                        df = df[dt >= date_start]
+                        dt = dt.loc[df.index]
+                    if date_end is not None:
+                        df = df[dt <= date_end]
+                    if df.empty:
+                        continue
+
+                keep_cols = [c for c in df.columns if col_set is None or c in col_set]
+                partials.append(df[keep_cols])
             except Exception:
                 continue
 

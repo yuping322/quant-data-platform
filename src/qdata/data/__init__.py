@@ -255,4 +255,5 @@ __all__ = [
     "LixingerDataSource",
     "get_news_data",
     "get_news_sources",
-] + _API_METHODS
+]
+__all__.extend(_API_METHODS)

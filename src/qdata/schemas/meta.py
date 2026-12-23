@@ -79,6 +79,7 @@ DIVIDEND = CacheTable(
         "_source": "string",
     },
     primary_key=["symbol", "ex_date"],
+    nullable_pk_cols=("ex_date",),
     storage_layer="meta",
     frequency="none",
     provider_method="get_dividend",

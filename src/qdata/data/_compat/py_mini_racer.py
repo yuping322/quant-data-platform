@@ -57,7 +57,6 @@ class _SafeMiniRacer:
             except API_EXCEPTIONS as e:
                 if isinstance(e, _MUST_RERAISE):
                     raise
-                pass
 
 
 def patch_mini_racer() -> None:

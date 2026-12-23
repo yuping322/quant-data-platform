@@ -210,7 +210,7 @@ def run_fetch(
             result["fetch_daily"] = {"date": date, "ok": ok}
             result["ok"] = ok
         elif mode == "daily":
-            ok = bool(fetcher.auto_update(symbols=None, force=force))
+            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
             result["auto_update"] = {"ok": ok}
             # auto_update() caps at `yesterday`; after 16:00 Asia/Shanghai on a
             # weekday, also fetch today's post-close bar on the same evening.
@@ -225,7 +225,7 @@ def run_fetch(
                 ok = ok and ok_today
             result["ok"] = ok
         elif mode == "weekly":
-            ok = bool(fetcher.auto_update(symbols=None, force=force))
+            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
             verify_res = fetcher.verify_completeness(tables=tables, days=days)
             missing_total = sum(
                 int(r.get("missing_count", 0)) for r in (verify_res or [])
@@ -238,7 +238,7 @@ def run_fetch(
             result["fill_gaps"] = fill_report
             result["ok"] = ok
         elif mode == "monthly":
-            ok = bool(fetcher.auto_update(symbols=None, force=force))
+            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
             fetcher.clean(dry_run=False)
             result["auto_update"] = {"ok": ok}
             result["cleaned"] = True

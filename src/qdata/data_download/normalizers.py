@@ -357,7 +357,9 @@ class DataNormalizer:
         # 7. 去重
         pk_cols = [c for c in schema_def.primary_key if c in result.columns]
         if pk_cols:
-            result = result.drop_duplicates(subset=pk_cols, keep="last")
+            from qdata.core.store.validator import deduplicate_by_key
+
+            result = deduplicate_by_key(result, pk_cols, keep="last")
 
         # 8. 统一归一化（补全列、类型转换、去重、列排序）
         #    skip_semantic=True 告诉 normalize_for_storage 跳过别名/symbol/日期/类型强制，

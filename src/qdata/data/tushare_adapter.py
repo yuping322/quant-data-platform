@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import logging
 import os
 import time
@@ -345,20 +347,24 @@ class TushareDataSource(AbstractDataSource):
         )
         # 复权处理（单日批次锚到当日 = 最新交易日：qfq OHLC == raw OHLC，无需多拉一次 adj_factor）
         if adjust == "hfq":
-            try:
-                adj_df = self._pro.adj_factor(trade_date=self._normalize_date(date))
-                if adj_df is not None and not adj_df.empty:
-                    batch_df = batch_df.merge(
-                        adj_df[["ts_code", "adj_factor"]], on="ts_code", how="left"
-                    )
-                    batch_df["adj_factor"] = batch_df["adj_factor"].astype(float)
-                    for col in ["open", "high", "low", "close"]:
-                        batch_df[col] = (
-                            batch_df[col].astype(float) * batch_df["adj_factor"]
-                        )
-                    batch_df = batch_df.drop(columns=["adj_factor"])
-            except Exception as e:
-                logger.debug("batch adj_factor failed: %s", e)
+            adj_df = self._pro.adj_factor(trade_date=self._normalize_date(date))
+            if adj_df is None or adj_df.empty:
+                raise RuntimeError(
+                    f"Tushare adj_factor returned empty for trade_date={date}; "
+                    "refusing to return unadjusted prices as hfq"
+                )
+            batch_df = batch_df.merge(
+                adj_df[["ts_code", "adj_factor"]], on="ts_code", how="left"
+            )
+            batch_df["adj_factor"] = _pd.to_numeric(
+                batch_df["adj_factor"], errors="coerce"
+            )
+            for col in ["open", "high", "low", "close"]:
+                batch_df[col] = (
+                    _pd.to_numeric(batch_df[col], errors="coerce")
+                    * batch_df["adj_factor"]
+                )
+            batch_df = batch_df.drop(columns=["adj_factor"])
         # 数值列类型转换
         for col in ["open", "high", "low", "close", "volume", "amount"]:
             if col in batch_df.columns:
@@ -380,7 +386,7 @@ class TushareDataSource(AbstractDataSource):
             pos_map.setdefault(sym_val, []).append(idx_i)
         result = {}
         for s in symbols:
-            positions = pos_map.get(s)
+            positions = pos_map.get(self._normalize_symbol(s))
             if not positions:
                 continue
             if count is not None and len(positions) > count:
@@ -610,7 +616,7 @@ class TushareDataSource(AbstractDataSource):
     # sale_expense 等），不是 tushare income() 接口的真实字段名（tushare
     # 是 n_income/n_income_attr_p/sell_exp 这一套），rename 从未命中过任何
     # 列，keep_cols 过滤后基本只剩 pub_date。这里改成 tushare 官方文档字段名。
-    _INCOME_COL_MAP = {
+    _INCOME_COL_MAP: ClassVar[dict[str, str]] = {
         "revenue": "operating_revenue",
         "total_revenue": "total_revenue",
         "oper_cost": "operating_cost",
@@ -631,7 +637,7 @@ class TushareDataSource(AbstractDataSource):
     }
 
     # 标准列名映射 - balancesheet 表
-    _BALANCE_COL_MAP = {
+    _BALANCE_COL_MAP: ClassVar[dict[str, str]] = {
         "total_assets": "total_assets",
         "total_liab": "total_liabilities",
         "total_hldr_eqy_inc_min_int": "total_equity",
@@ -650,7 +656,7 @@ class TushareDataSource(AbstractDataSource):
     }
 
     # 标准列名映射 - cashflow 表
-    _CASHFLOW_COL_MAP = {
+    _CASHFLOW_COL_MAP: ClassVar[dict[str, str]] = {
         "n_cashflow_act": "operating_cf",
         "c_fr_sale_sg": "goods_service_cash",
         "n_cashflow_inv_act": "investing_cf",
@@ -668,7 +674,7 @@ class TushareDataSource(AbstractDataSource):
     # fina_indicator（真实字段少一个下划线或叫别的名字），revenue/net_profit
     # 这两个绝对值字段 fina_indicator 根本不提供（它是比率+每股指标表，
     # 绝对值请走 get_financial 的 income 表），一并删除避免误导。
-    _INDICATOR_COL_MAP = {
+    _INDICATOR_COL_MAP: ClassVar[dict[str, str]] = {
         "roe": "roe",
         "roe_waa": "roe",
         "roa": "roa",
@@ -3408,9 +3414,13 @@ class TushareDataSource(AbstractDataSource):
     def get_share_structure(
         self, symbol: str, start_date: str | None = None, end_date: str | None = None
     ) -> pd.DataFrame:
-        # 股本结构: Tushare Pro 无对应接口, 走 cninfo 股本变动 (与 akshare adapter 一致)
+        # 股本结构: Tushare Pro 无对应接口, 若未安装可选 akshare 则静默跳过
         try:
             import akshare as ak
+        except ImportError:
+            logger.debug("get_share_structure skipped: optional akshare not installed")
+            return pd.DataFrame()
+        try:
 
             code = symbol.split(".", maxsplit=1)[0]
             df = ak.stock_share_change_cninfo(
@@ -4124,6 +4134,90 @@ class TushareDataSource(AbstractDataSource):
         raise NotImplementedError
 
 
+    def get_limit_price(
+        self,
+        symbol: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame:
+        """获取个股每日涨跌停价格 (Tushare Pro stk_limit)。"""
+        try:
+            self._ensure_pro()
+            ts_symbol = self._normalize_symbol(symbol)
+            kwargs: dict[str, str] = {"ts_code": ts_symbol}
+            if start_date:
+                kwargs["start_date"] = self._normalize_date(start_date)
+            if end_date:
+                kwargs["end_date"] = self._normalize_date(end_date)
+            df = self._call_pro_with_retry("stk_limit", **kwargs)
+            if df is None or df.empty:
+                return pd.DataFrame()
+            out = pd.DataFrame(
+                {
+                    "symbol": df["ts_code"].astype(str).str.upper()
+                    if "ts_code" in df.columns
+                    else ts_symbol,
+                    "date": pd.to_datetime(df["trade_date"], errors="coerce"),
+                    "limit_up_price": pd.to_numeric(df.get("up_limit"), errors="coerce"),
+                    "limit_down_price": pd.to_numeric(
+                        df.get("down_limit"), errors="coerce"
+                    ),
+                    "_source": "tushare",
+                }
+            )
+            return out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        except Exception as e:
+            if classify_error(e) is ErrorType.RETRYABLE:
+                raise
+            logger.error("get_limit_price for %s: %s", symbol, e)
+            return pd.DataFrame()
+
+    def get_index_daily_basic(
+        self,
+        index_symbol: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame:
+        """获取大盘指数每日指标 (Tushare Pro index_dailybasic)。"""
+        try:
+            self._ensure_pro()
+            ts_code = self._normalize_symbol(index_symbol)
+            kwargs: dict[str, str] = {"ts_code": ts_code}
+            if start_date:
+                kwargs["start_date"] = self._normalize_date(start_date)
+            if end_date:
+                kwargs["end_date"] = self._normalize_date(end_date)
+            df = self._call_pro_with_retry("index_dailybasic", **kwargs)
+            if df is None or df.empty:
+                return pd.DataFrame()
+            out = pd.DataFrame(
+                {
+                    "index_code": df["ts_code"].astype(str).str.upper()
+                    if "ts_code" in df.columns
+                    else ts_code,
+                    "date": pd.to_datetime(df["trade_date"], errors="coerce"),
+                    "pe": pd.to_numeric(df.get("pe"), errors="coerce"),
+                    "pb": pd.to_numeric(df.get("pb"), errors="coerce"),
+                    "total_mv": pd.to_numeric(df.get("total_mv"), errors="coerce"),
+                    "float_mv": pd.to_numeric(df.get("float_mv"), errors="coerce"),
+                    "turnover_rate": pd.to_numeric(
+                        df.get("turnover_rate"), errors="coerce"
+                    ),
+                    "volume_ratio": pd.to_numeric(
+                        df.get("volume_ratio"), errors="coerce"
+                    )
+                    if "volume_ratio" in df.columns
+                    else float("nan"),
+                }
+            )
+            return out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        except Exception as e:
+            if classify_error(e) is ErrorType.RETRYABLE:
+                raise
+            logger.error("get_index_daily_basic for %s: %s", index_symbol, e)
+            return pd.DataFrame()
+
+
 def init_tushare_data_source() -> None:
     from .abstract_data_source import DataSourceContext
 
@@ -4135,39 +4229,127 @@ SOURCE_SPEC = SourceSpec(
     adapter_type=TushareDataSource,
     bindings=(
         SourceBinding(contract="adj_factor", priority=0, method="get_adj_factor"),
+        SourceBinding(contract="stk_limit_price", priority=0, method="get_limit_price"),
+        SourceBinding(contract="index_daily_basic", priority=0, method="get_index_daily_basic"),
+        SourceBinding(contract="ah_premium", priority=0, method="get_ah_premium"),
         SourceBinding(contract="analyst_forecast", priority=1000, method="get_analyst_forecast", role="backup"),
         SourceBinding(contract="analyst_report", priority=1, method="get_analyst_report"),
+        SourceBinding(contract="audit_opinion", priority=0, method="get_audit_opinion"),
+        SourceBinding(contract="block_deal_summary", priority=0, method="get_block_deal_summary"),
+        SourceBinding(contract="block_trade", priority=0, method="get_block_deal"),
+        SourceBinding(contract="bond_yield", priority=0, method="get_bond_yield"),
         SourceBinding(contract="call_auction", priority=1, method="get_call_auction"),
         SourceBinding(contract="commodity_futures_daily", priority=1, method="get_commodity_futures_daily"),
+        SourceBinding(contract="concept_list", priority=0, method="get_concept_list"),
+        SourceBinding(contract="concept_member", priority=0, method="get_concept_constituents"),
+        SourceBinding(contract="concept_sentiment", priority=0, method="get_concept_sentiment"),
+        SourceBinding(contract="convert_bond_hist", priority=0, method="get_convert_bond_hist"),
+        SourceBinding(contract="convert_bond_list", priority=0, method="get_convert_bond_list"),
+        SourceBinding(contract="cpi_data", priority=0, method="get_cpi_data"),
+        SourceBinding(contract="crude_oil", priority=0, method="get_crude_oil"),
+        SourceBinding(contract="currency_exchange_rate", priority=0, method="get_currency_exchange_rate"),
         SourceBinding(contract="daily_basic", priority=0, method="get_daily_basic"),
+        SourceBinding(contract="disclosure_date", priority=0, method="get_disclosure_date"),
+        SourceBinding(contract="dividend", priority=0, method="get_dividend"),
+        SourceBinding(contract="dividend_detail", priority=0, method="get_dividend_detail"),
+        SourceBinding(contract="dragon_tiger", priority=0, method="get_dragon_tiger_list"),
+        SourceBinding(contract="dragon_tiger_detail", priority=0, method="get_dragon_tiger_summary"),
         SourceBinding(contract="eco_calendar", priority=0, method="get_eco_calendar"),
+        SourceBinding(contract="equity_pledge", priority=0, method="get_equity_pledge"),
         SourceBinding(contract="etf_hist", priority=1, method="get_etf_hist"),
+        SourceBinding(contract="etf_list", priority=0, method="get_etf_list"),
+        SourceBinding(contract="fina_indicator", priority=0, method="get_fina_indicator"),
+        SourceBinding(contract="finance_indicators", priority=0, method="get_finance_indicators"),
         SourceBinding(contract="financial_balance", priority=1000, method="get_financial", role="backup"),
         SourceBinding(contract="financial_cashflow", priority=1000, method="get_financial", role="backup"),
         SourceBinding(contract="financial_income", priority=1000, method="get_financial", role="backup"),
+        SourceBinding(contract="foreign_trade", priority=0, method="get_foreign_trade"),
         SourceBinding(contract="fund_list", priority=0, method="get_fund_list"),
         SourceBinding(contract="fund_nav", priority=1, method="get_fund_nav"),
         SourceBinding(contract="fund_portfolio", priority=0, method="get_fund_portfolio"),
+        SourceBinding(contract="gdp_data", priority=0, method="get_gdp"),
+        SourceBinding(contract="get_below_net_asset_stat", priority=0),
         SourceBinding(contract="get_block_trade", priority=0),
+        SourceBinding(contract="get_dividend_plan", priority=0),
+        SourceBinding(contract="get_esg_rating", priority=0),
         SourceBinding(contract="get_fund_share", priority=0),
+        SourceBinding(contract="get_industry_list", priority=0),
+        SourceBinding(contract="get_interactive_qa", priority=1),
+        SourceBinding(contract="get_management_holdings", priority=0),
+        SourceBinding(contract="get_market_anomalies", priority=0),
+        SourceBinding(contract="get_new_high_low_stat", priority=0),
+        SourceBinding(contract="get_news_data", priority=0),
+        SourceBinding(contract="get_peer_comparison", priority=0),
+        SourceBinding(contract="get_policy_news", priority=0),
+        SourceBinding(contract="get_realtime_hot", priority=0),
+        SourceBinding(contract="get_realtime_news", priority=0),
+        SourceBinding(contract="get_stock_comment", priority=0),
+        SourceBinding(contract="get_stock_industry", priority=0),
+        SourceBinding(contract="get_stock_list", priority=0),
+        SourceBinding(contract="get_technical_ranking", priority=0),
         SourceBinding(contract="gold_price", priority=2, method="get_gold_price"),
+        SourceBinding(contract="goodwill", priority=0, method="get_goodwill_data"),
         SourceBinding(contract="index_components", priority=2, method="get_index_components"),
+        SourceBinding(contract="index_daily", priority=0, method="get_index_daily"),
+        SourceBinding(contract="index_minute", priority=0, method="get_index_minute"),
+        SourceBinding(contract="index_monthly", priority=0, method="get_index_monthly"),
+        SourceBinding(contract="index_spot", priority=0, method="get_index_spot"),
+        SourceBinding(contract="index_valuation", priority=0, method="get_index_valuation"),
+        SourceBinding(contract="index_weekly", priority=0, method="get_index_weekly"),
         SourceBinding(contract="index_weight", priority=0, method="get_index_weight"),
         SourceBinding(contract="industry", priority=0, method="get_industry_classification"),
-        SourceBinding(contract="get_interactive_qa", priority=1),
+        SourceBinding(contract="industry_daily", priority=0, method="get_industry_daily"),
+        SourceBinding(contract="industry_news_sentiment", priority=0, method="get_industry_news_sentiment"),
+        SourceBinding(contract="insider_trade", priority=0, method="get_insider_trade"),
+        SourceBinding(contract="institution_holdings", priority=0, method="get_institution_holdings"),
+        SourceBinding(contract="institutional_research", priority=0, method="get_institutional_research"),
+        SourceBinding(contract="is_available", priority=0),
+        SourceBinding(contract="limit_data", priority=0, method="get_limit_list"),
+        SourceBinding(contract="limit_down_pool", priority=0, method="get_limit_down_pool"),
+        SourceBinding(contract="limit_stats", priority=0, method="get_limit_stats"),
+        SourceBinding(contract="limit_up_pool", priority=0, method="get_limit_up_pool"),
+        SourceBinding(contract="lof_list", priority=0, method="get_lof_list"),
+        SourceBinding(contract="m2_supply", priority=0, method="get_m2_supply"),
+        SourceBinding(contract="macro_indicator", priority=0, method="get_macro_indicator"),
         SourceBinding(contract="macro_series", priority=1, method="get_macro_series"),
+        SourceBinding(contract="major_contract", priority=0, method="get_major_contract"),
+        SourceBinding(contract="margin_trading", priority=0, method="get_margin_trading"),
+        SourceBinding(contract="market_spot", priority=0, method="get_market_spot"),
         SourceBinding(contract="money_flow", priority=1000, method="get_money_flow", role="backup"),
+        SourceBinding(contract="name_history", priority=0, method="get_name_history"),
         SourceBinding(contract="news_flash", priority=1, method="get_news_flash"),
+        SourceBinding(contract="news_sentiment_daily", priority=0, method="get_news_sentiment_daily"),
+        SourceBinding(contract="news_sources", priority=0, method="get_news_sources"),
         SourceBinding(contract="north_holdings", priority=0, method="get_north_money_holdings"),
-        SourceBinding(contract="get_policy_news", priority=0),
+        SourceBinding(contract="north_money", priority=0, method="get_north_money"),
+        SourceBinding(contract="performance_express", priority=0, method="get_performance_express"),
+        SourceBinding(contract="performance_forecast", priority=0, method="get_performance_forecast"),
+        SourceBinding(contract="pmi_index", priority=0, method="get_pmi_index"),
+        SourceBinding(contract="ppi_data", priority=0, method="get_ppi_data"),
+        SourceBinding(contract="repurchase", priority=0, method="get_repurchase_data"),
+        SourceBinding(contract="restricted_release", priority=0, method="get_restricted_release"),
+        SourceBinding(contract="revenue_composition", priority=0, method="get_revenue_composition"),
         SourceBinding(contract="share_structure", priority=1, method="get_share_structure"),
+        SourceBinding(contract="shareholder", priority=0, method="get_shareholder_data"),
+        SourceBinding(contract="shareholder_changes", priority=0, method="get_shareholder_changes"),
+        SourceBinding(contract="shibor_rate", priority=0, method="get_shibor_rate"),
+        SourceBinding(contract="social_financing", priority=0, method="get_social_financing"),
+        SourceBinding(contract="st_history", priority=0, method="get_st_stocks"),
         SourceBinding(contract="stock_announcement", priority=1, method="get_stock_announcement"),
         SourceBinding(contract="stock_daily", priority=1, method="get_stock_daily"),
+        SourceBinding(contract="stock_info", priority=0, method="get_stock_info"),
+        SourceBinding(contract="stock_minute", priority=0, method="get_stock_minute"),
+        SourceBinding(contract="stock_monthly", priority=0, method="get_stock_monthly"),
         SourceBinding(contract="stock_pledge_detail", priority=0, method="get_pledge_detail"),
         SourceBinding(contract="stock_valuation", priority=1001, method="get_valuation", role="backup"),
+        SourceBinding(contract="stock_weekly", priority=0, method="get_stock_weekly"),
+        SourceBinding(contract="theme_meta", priority=0, method="get_theme_list"),
+        SourceBinding(contract="theme_stock", priority=0, method="get_theme_basket"),
+        SourceBinding(contract="top10_float_shareholders", priority=0, method="get_top10_float_shareholders"),
+        SourceBinding(contract="top_shareholders", priority=0, method="get_top_shareholders"),
+        SourceBinding(contract="trading_calendar", priority=0, method="get_trading_calendar"),
     ),
 )
-
 
 def create_source() -> TushareDataSource:
     return TushareDataSource()

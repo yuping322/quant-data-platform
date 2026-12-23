@@ -275,6 +275,7 @@ DIVIDEND_DETAIL = CacheTable(
     }
 ,
     primary_key=["symbol", "ex_date"],
+    nullable_pk_cols=("ex_date",),
     storage_layer="event",
     frequency="none",
     provider_method="get_dividend_detail",

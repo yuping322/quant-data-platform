@@ -20,6 +20,7 @@ from ..lock import FileLock
 from .duckdb import DuckDBEngine
 from .parquet import AtomicWriter, PartitionManager
 from .quality_gate import enforce_quality_gate, enforce_row_count_guard
+from .validator import deduplicate_by_key
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +82,15 @@ def _coalesce_merge(
     1:1，避免同 key 重复行导致的笛卡尔积膨胀），本函数内部也会做一次
     防御性去重。
     """
-    existing = existing.drop_duplicates(subset=pk_cols, keep="last")
-    data = data.drop_duplicates(subset=pk_cols, keep="last")
+    ex_null_mask = existing[pk_cols].isna().any(axis=1)
+    dt_null_mask = data[pk_cols].isna().any(axis=1)
+    ex_valid = existing.loc[~ex_null_mask].drop_duplicates(subset=pk_cols, keep="last")
+    dt_valid = data.loc[~dt_null_mask].drop_duplicates(subset=pk_cols, keep="last")
 
     overlap_cols = [
         c for c in data.columns if c in existing.columns and c not in pk_cols
     ]
-    merged = existing.merge(data, on=pk_cols, how="outer", suffixes=("", "__cw_new"))
+    merged = ex_valid.merge(dt_valid, on=pk_cols, how="outer", suffixes=("", "__cw_new"))
 
     for col in overlap_cols:
         new_col = f"{col}__cw_new"
@@ -101,6 +104,16 @@ def _coalesce_merge(
             # 是 no-op。跳过空选区可同时避免这个坑并省一次无意义赋值。
             merged.loc[new_notna, col] = merged.loc[new_notna, new_col]
         merged = merged.drop(columns=[new_col])
+
+    if ex_null_mask.any() or dt_null_mask.any():
+        null_parts = [
+            f for f in (existing.loc[ex_null_mask], data.loc[dt_null_mask]) if not f.empty
+        ]
+        if null_parts:
+            null_merged = pd.concat(null_parts, ignore_index=True).drop_duplicates(
+                keep="last"
+            )
+            merged = pd.concat([merged, null_merged], ignore_index=True)
 
     return merged.reset_index(drop=True)
 
@@ -334,11 +347,14 @@ class StoreManager:
                 if col not in existing.columns:
                     existing[col] = None
 
-            # 丢弃新数据中 PK 列为空的行（无效数据）
+            # 丢弃新数据中非可空 PK 列为空的行（无效数据；声明在 nullable_pk_cols 的列允许为空，如 dividend.ex_date）
             pk = schema_def.primary_key
+            nullable_pk = set(getattr(schema_def, "nullable_pk_cols", ()) or ())
             if pk is not None:
                 pk_cols = [pk] if isinstance(pk, str) else list(pk)
-                data_pk_cols = [c for c in pk_cols if c in data.columns]
+                data_pk_cols = [
+                    c for c in pk_cols if c in data.columns and c not in nullable_pk
+                ]
                 if data_pk_cols:
                     before = len(data)
                     data = data.dropna(subset=data_pk_cols)
@@ -400,9 +416,12 @@ class StoreManager:
                 if pk_cols_present:
                     for frame in (existing, data):
                         for col in pk_cols_present:
-                            frame[col] = frame[col].replace("__NULL__", pd.NA)
-                    existing = existing.dropna(subset=pk_cols_present)
-                    data = data.dropna(subset=pk_cols_present)
+                            if pd.api.types.is_string_dtype(frame[col].dtype) or frame[col].dtype == object:
+                                frame[col] = frame[col].replace("__NULL__", pd.NA)
+                    req_pk = [c for c in pk_cols_present if c not in nullable_pk]
+                    if req_pk:
+                        existing = existing.dropna(subset=req_pk)
+                        data = data.dropna(subset=req_pk)
                     merged = _coalesce_merge(existing, data, pk_cols_present)
                 else:
                     use_coalesce = False
@@ -425,9 +444,12 @@ class StoreManager:
                     pk_cols_present = [c for c in pk_cols if c in merged.columns]
                     if pk_cols_present:
                         for col in pk_cols_present:
-                            merged[col] = merged[col].replace("__NULL__", pd.NA)
-                        merged = merged.dropna(subset=pk_cols_present)
-                    merged = merged.drop_duplicates(subset=pk_cols_present, keep="last")
+                            if pd.api.types.is_string_dtype(merged[col].dtype) or merged[col].dtype == object:
+                                merged[col] = merged[col].replace("__NULL__", pd.NA)
+                        req_pk = [c for c in pk_cols_present if c not in nullable_pk]
+                        if req_pk:
+                            merged = merged.dropna(subset=req_pk)
+                    merged = deduplicate_by_key(merged, pk_cols_present, keep="last")
 
             # 行数护栏：对比的是本次写入后的最终行数（merge 完成后），不是
             # 本次新到的增量行数——单 symbol/小范围的合法增量更新 merge 后
@@ -603,11 +625,14 @@ class StoreManager:
                 )
             # 不裁剪到 schema 列，保留所有列进行 merge
 
-            # 丢弃新数据中 PK 列为空的行（无效数据）
+            # 丢弃新数据中非可空 PK 列为空的行（无效数据；声明在 nullable_pk_cols 的列允许为空，如 dividend.ex_date）
             pk = schema_def.primary_key
+            nullable_pk = set(getattr(schema_def, "nullable_pk_cols", ()) or ())
             if pk is not None:
                 pk_cols = [pk] if isinstance(pk, str) else list(pk)
-                data_pk_cols = [c for c in pk_cols if c in data.columns]
+                data_pk_cols = [
+                    c for c in pk_cols if c in data.columns and c not in nullable_pk
+                ]
                 if data_pk_cols:
                     before = len(data)
                     data = data.dropna(subset=data_pk_cols)
@@ -626,9 +651,12 @@ class StoreManager:
                 pk_cols_present = [c for c in pk_cols if c in merged.columns]
                 if pk_cols_present:
                     for col in pk_cols_present:
-                        merged[col] = merged[col].replace("__NULL__", pd.NA)
-                    merged = merged.dropna(subset=pk_cols_present)
-                merged = merged.drop_duplicates(subset=pk_cols_present, keep="last")
+                        if pd.api.types.is_string_dtype(merged[col].dtype) or merged[col].dtype == object:
+                            merged[col] = merged[col].replace("__NULL__", pd.NA)
+                    req_pk = [c for c in pk_cols_present if c not in nullable_pk]
+                    if req_pk:
+                        merged = merged.dropna(subset=req_pk)
+                merged = deduplicate_by_key(merged, pk_cols_present, keep="last")
 
             self._staging_commit(
                 table,
@@ -950,8 +978,10 @@ class StoreManager:
         legacy_dir = self._partition.raw_partition_path(
             table, schema_def.storage_layer, schema_def.partition_by, partition_value
         )
+        from .parquet import is_valid_parquet_file
+
         if legacy_dir.exists() and any(
-            f for f in legacy_dir.glob("*.parquet") if not f.name.endswith(".tmp")
+            is_valid_parquet_file(f) for f in legacy_dir.glob("*.parquet")
         ):
             return True
         if schema_def.partition_by is None:
@@ -1070,8 +1100,10 @@ class StoreManager:
         if not table_dir.exists():
             return {"table": table, "skipped": True, "reason": "not_found"}
 
+        from .parquet import is_valid_parquet_file
+
         before_files = [
-            f for f in table_dir.rglob("*.parquet") if not f.name.endswith(".tmp")
+            f for f in table_dir.rglob("*.parquet") if is_valid_parquet_file(f)
         ]
         if not before_files:
             return {"table": table, "skipped": True, "reason": "empty"}
@@ -1153,7 +1185,7 @@ class StoreManager:
         self._engine._clear_path_cache()
 
         after_files = [
-            f for f in table_dir.rglob("*.parquet") if not f.name.endswith(".tmp")
+            f for f in table_dir.rglob("*.parquet") if is_valid_parquet_file(f)
         ]
         after_bytes = sum(f.stat().st_size for f in after_files)
         return {

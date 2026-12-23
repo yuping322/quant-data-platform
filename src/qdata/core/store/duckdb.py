@@ -11,7 +11,7 @@ import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FuturesTimeoutError
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import duckdb
 import pandas as pd
@@ -79,7 +79,7 @@ def _infer_schema_from_path(path: "Path") -> dict[str, str] | None:
 
 
 class DuckDBEngine:
-    _path_cache: dict[str, str] = {}
+    _path_cache: ClassVar[dict[str, str]] = {}
     _path_cache_lock = threading.Lock()
 
     def __init__(
@@ -133,7 +133,7 @@ class DuckDBEngine:
                 agg_paths = (
                     sorted(agg_base.rglob("*.parquet")) if agg_base.exists() else []
                 )
-            agg_paths = [p for p in agg_paths if p.suffix == ".parquet"]
+            agg_paths = [p for p in agg_paths if is_valid_parquet_file(p)]
             if agg_paths:
                 result = self.query_by_paths(agg_paths, where, columns, order_by, limit)
                 if result is not None and len(result) > 0:
@@ -147,11 +147,7 @@ class DuckDBEngine:
                 raw_paths = [flat_file]
             else:
                 return pd.DataFrame()
-            raw_paths = [
-                p
-                for p in raw_paths
-                if p.suffix == ".parquet" and not p.name.endswith(".tmp")
-            ]
+            raw_paths = [p for p in raw_paths if is_valid_parquet_file(p)]
             if raw_paths:
                 return self.query_by_paths(raw_paths, where, columns, order_by, limit)
             return pd.DataFrame()
@@ -201,7 +197,7 @@ class DuckDBEngine:
             return pd.DataFrame()
 
         parquet_files = sorted(
-            f for f in base.rglob("*.parquet") if not f.name.endswith(".tmp")
+            f for f in base.rglob("*.parquet") if is_valid_parquet_file(f)
         )
         if not parquet_files:
             return pd.DataFrame()
@@ -465,7 +461,7 @@ class DuckDBEngine:
             if dp.is_dir():
                 files = sorted(dp.glob("*.parquet"))
                 for f in files:
-                    if f.name.endswith(".tmp"):
+                    if not is_valid_parquet_file(f):
                         continue
                     if "part_remaining" in f.name:
                         continue
@@ -487,7 +483,9 @@ class DuckDBEngine:
                 parts.append(flat)
                 logger.info("_discover_files fallback: flat %s", flat)
             else:
-                fallback = sorted(table_path.rglob("*.parquet"))
+                fallback = sorted(
+                    p for p in table_path.rglob("*.parquet") if is_valid_parquet_file(p)
+                )
                 if fallback:
                     logger.warning(
                         "_discover_files found 0 Hive partitions, "
@@ -578,7 +576,7 @@ class DuckDBEngine:
                 paths = sorted(
                     p
                     for p in table_path.rglob("*.parquet")
-                    if not p.name.endswith(".tmp") and "part_remaining" not in p.name
+                    if is_valid_parquet_file(p) and "part_remaining" not in p.name
                 )
             else:
                 paths = self._discover_files(
