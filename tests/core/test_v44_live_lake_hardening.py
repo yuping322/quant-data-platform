@@ -305,3 +305,33 @@ def test_session_lazy_batch_load_first_miss_and_date_keyed_forward(tmp_path: Pat
     # Date-keyed method get_dragon_tiger_list(date) must forward to base DS rather than treating date as symbol
     dt_df = sess.get_dragon_tiger_list("2026-12-18")
     assert len(dt_df) == 1
+
+
+def test_storage_limit_pools_tushare_codes_and_industry_code_fallback(tmp_path: Path):
+    ld_dir = tmp_path / "daily" / "limit_data"
+    ld_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": ["2026-12-18", "2026-12-18", "2026-12-18"],
+            "symbol": ["000001.SZ", "000002.SZ", "000003.SZ"],
+            "limit_type": ["U", "Z", "D"],
+        }
+    ).to_parquet(ld_dir / "2026.parquet", index=False)
+
+    ind_dir = tmp_path / "daily" / "industry_daily"
+    ind_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "industry_code": ["801001.SI"],
+            "industry_name": ["申万50"],
+            "date": ["2026-12-18"],
+            "close": [3800.0],
+        }
+    ).to_parquet(ind_dir / "2026.parquet", index=False)
+
+    sds = StorageDataSource(base_dir=tmp_path)
+    assert len(sds.get_limit_up_pool("2026-12-18")) == 1
+    assert len(sds.get_limit_up_pool("2026-12-18", "broken")) == 1
+    assert len(sds.get_limit_down_pool("2026-12-18")) == 1
+    assert len(sds.get_industry_daily("申万50", "2026-12-01", "2026-12-18")) == 1
+    assert len(sds.get_industry_daily("801001.SI", "2026-12-01", "2026-12-18")) == 1

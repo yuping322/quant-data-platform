@@ -827,12 +827,22 @@ class StorageDataSource(AbstractDataSource):
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> pd.DataFrame:
-        where = {"industry_name": industry_name}
+        date_where: dict[str, Any] = {}
         if end_date:
-            where["date"] = (None, end_date)
+            date_where["date"] = (None, end_date)
         if start_date:
-            where["date"] = (start_date, end_date) if end_date else (start_date, None)
-        df = self._manager.read("industry_daily", where=where, order_by=["date DESC"])
+            date_where["date"] = (start_date, end_date) if end_date else (start_date, None)
+        df = self._manager.read(
+            "industry_daily",
+            where={"industry_name": industry_name, **date_where},
+            order_by=["date DESC"],
+        )
+        if df.empty:
+            df = self._manager.read(
+                "industry_daily",
+                where={"industry_code": industry_name, **date_where},
+                order_by=["date DESC"],
+            )
         if not df.empty:
             df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
             return df.set_index(pd.to_datetime(df["date"]))
@@ -1019,7 +1029,12 @@ class StorageDataSource(AbstractDataSource):
         df = self._manager.read("limit_data", where={"date": date})
         if df.empty:
             return df
-        return df[df["limit_type"].fillna("").str.lower().isin(["up", "涨停", ""])]
+        wanted = (
+            ["z", "zb", "broken", "炸板"]
+            if str(pool_type or "").lower() in ("broken", "zb", "炸板")
+            else ["u", "up", "涨停", ""]
+        )
+        return df[df["limit_type"].fillna("").str.lower().isin(wanted)]
 
     def get_limit_down_pool(self, date: str) -> pd.DataFrame:
         try:
@@ -1031,7 +1046,7 @@ class StorageDataSource(AbstractDataSource):
         df = self._manager.read("limit_data", where={"date": date})
         if df.empty:
             return df
-        return df[df["limit_type"].fillna("").str.lower().isin(["down", "跌停", ""])]
+        return df[df["limit_type"].fillna("").str.lower().isin(["d", "down", "跌停", ""])]
 
     def get_analyst_report(
         self, symbol=None, end_date=None, start_date=None, **kwargs

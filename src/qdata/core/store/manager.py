@@ -1093,7 +1093,13 @@ class StoreManager:
         if schema_def is None:
             raise ValueError(f"Unknown table: {table}")
 
-        table_dir = self.base_dir / schema_def.storage_layer / table
+        _, resolved_dir, is_flat = self._partition.resolve_table_location(
+            table, schema_def.storage_layer
+        )
+        if resolved_dir is None or is_flat:
+            table_dir = self.base_dir / schema_def.storage_layer / table
+        else:
+            table_dir = resolved_dir
         if not table_dir.exists():
             return {"table": table, "skipped": True, "reason": "not_found"}
 
