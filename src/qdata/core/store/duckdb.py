@@ -139,29 +139,35 @@ class DuckDBEngine:
                 if result is not None and len(result) > 0:
                     return result
 
-        raw_base = self.base_dir / storage_layer / table
-        if not raw_base.exists():
-            # 向后兼容：检查 flat file 模式 storage_layer/table.parquet
-            flat_file = self.base_dir / storage_layer / f"{table}.parquet"
-            if flat_file.exists():
-                raw_paths = [flat_file]
-            else:
-                return pd.DataFrame()
-            raw_paths = [p for p in raw_paths if is_valid_parquet_file(p)]
-            if raw_paths:
-                return self.query_by_paths(raw_paths, where, columns, order_by, limit)
+        resolved_layer, resolved_loc, is_flat = self._partition.resolve_table_location(
+            table, storage_layer
+        )
+        if resolved_loc is None:
             return pd.DataFrame()
         effective_where = dict(where) if where else None
+        if is_flat:
+            if partition_by is not None and partition_value is not None:
+                norm_val = self._partition._normalize_partition_value(
+                    partition_by, str(partition_value)
+                )
+                if effective_where is None:
+                    effective_where = {}
+                if partition_by not in effective_where:
+                    effective_where[partition_by] = norm_val
+            return self.query_by_paths(
+                [resolved_loc], effective_where, columns, order_by, limit
+            )
+        raw_base = resolved_loc
         if partition_by is not None and partition_value is not None:
             norm_val = self._partition._normalize_partition_value(
                 partition_by, str(partition_value)
             )
             raw_dir = self._partition.raw_partition_path(
-                table, storage_layer, partition_by, partition_value
+                table, resolved_layer, partition_by, partition_value
             )
             legacy_paths = sorted(raw_dir.glob("*.parquet")) if raw_dir.exists() else []
             coarse_paths = self._partition.list_coarse_partition_files(
-                table, storage_layer, partition_by, partition_value
+                table, resolved_layer, partition_by, partition_value
             )
             raw_paths = legacy_paths + coarse_paths
             if coarse_paths:
@@ -182,6 +188,22 @@ class DuckDBEngine:
 
         return pd.DataFrame()
 
+    def _resolve_rel_table(self, table: str) -> tuple[Path | None, bool]:
+        """Resolve a ``'layer/table'`` or bare table path with fallback-layer & flat-file support."""
+        direct = self.base_dir / table
+        if direct.exists():
+            return direct, direct.is_file()
+        if "/" in table:
+            layer, tname = table.split("/", 1)
+            _, loc, is_flat = self._partition.resolve_table_location(tname, layer)
+            if loc is not None:
+                return loc, is_flat
+        else:
+            _, loc, is_flat = self._partition.resolve_table_location(table, "daily")
+            if loc is not None:
+                return loc, is_flat
+        return None, False
+
     def query_simple(
         self,
         table: str,
@@ -192,12 +214,14 @@ class DuckDBEngine:
         order_by: str | None = "date",
         limit: int | None = None,
     ) -> pd.DataFrame:
-        base = self.base_dir / table
-        if not base.exists():
+        base, is_flat = self._resolve_rel_table(table)
+        if base is None:
             return pd.DataFrame()
 
-        parquet_files = sorted(
-            f for f in base.rglob("*.parquet") if is_valid_parquet_file(f)
+        parquet_files = (
+            [base]
+            if is_flat and is_valid_parquet_file(base)
+            else sorted(f for f in base.rglob("*.parquet") if is_valid_parquet_file(f))
         )
         if not parquet_files:
             return pd.DataFrame()
@@ -560,27 +584,33 @@ class DuckDBEngine:
         expand_symbol: bool = False,
         timeout: int = 300,
     ) -> pd.DataFrame:
-        table_path: Path
-        if flat_file:
-            table_path = self.base_dir / table / "data.parquet"
-            if not table_path.exists():
-                logger.debug("Flat file not found: %s", table_path)
-                return pd.DataFrame()
-            paths = [table_path]
+        resolved_loc, is_flat_loc = self._resolve_rel_table(table)
+        if resolved_loc is None:
+            logger.debug("Table path not found: %s", self.base_dir / table)
+            return pd.DataFrame()
+
+        if is_flat_loc:
+            paths = [resolved_loc] if is_valid_parquet_file(resolved_loc) else []
+        elif flat_file:
+            candidate = resolved_loc / "data.parquet"
+            if candidate.exists() and is_valid_parquet_file(candidate):
+                paths = [candidate]
+            else:
+                paths = sorted(
+                    p
+                    for p in resolved_loc.rglob("*.parquet")
+                    if is_valid_parquet_file(p) and "part_remaining" not in p.name
+                )
         else:
-            table_path = self.base_dir / table
-            if not table_path.exists():
-                logger.debug("Table path not found: %s", table_path)
-                return pd.DataFrame()
             if date_start is None or date_end is None:
                 paths = sorted(
                     p
-                    for p in table_path.rglob("*.parquet")
+                    for p in resolved_loc.rglob("*.parquet")
                     if is_valid_parquet_file(p) and "part_remaining" not in p.name
                 )
             else:
                 paths = self._discover_files(
-                    table_path,
+                    resolved_loc,
                     partition_col=date_col,
                     date_start=date_start,
                     date_end=date_end,

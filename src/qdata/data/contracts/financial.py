@@ -400,7 +400,7 @@ TABLES = [
         concurrent_fetch=True,
         custom_storage=True,
         session_cache_enabled=True,
-        session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+        session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
         flatten_enabled=True,
         flatten_fields=[
             "total_assets",
@@ -473,7 +473,7 @@ TABLES = [
         concurrent_fetch=True,
         custom_storage=True,
         session_cache_enabled=True,
-        session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+        session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
         flatten_enabled=True,
         flatten_fields=[
             "operating_cf",
@@ -550,7 +550,7 @@ TABLES = [
         concurrent_fetch=True,
         custom_storage=True,
         session_cache_enabled=True,
-        session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+        session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
         flatten_enabled=True,
         flatten_fields=[
             "operating_revenue",

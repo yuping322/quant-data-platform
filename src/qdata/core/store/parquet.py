@@ -342,6 +342,73 @@ class PartitionManager:
         )
         return self.base_dir / storage_layer / table / fname
 
+    LAKE_FALLBACK_LAYERS: tuple[str, ...] = ("macro", "event", "meta", "quarterly", "daily")
+    _YEAR_RANGE_RE = re.compile(r"^(\d{4})_(\d{4})$")
+
+    def resolve_table_location(
+        self, table: str, storage_layer: str
+    ) -> tuple[str, Path | None, bool]:
+        """Resolve actual on-disk table location across storage_layer and fallback layers.
+
+        Returns ``(resolved_layer, path, is_flat_file)``. Checks directory ``layer/table``
+        (with parquet files or subdirs) and flat file ``layer/table.parquet`` in order.
+        """
+        candidate_layers = [storage_layer] + [
+            layer for layer in self.LAKE_FALLBACK_LAYERS if layer != storage_layer
+        ]
+        for layer in candidate_layers:
+            table_dir = self.base_dir / layer / table
+            if table_dir.is_dir():
+                if any(is_valid_parquet_file(f) for f in table_dir.glob("*.parquet")):
+                    return layer, table_dir, False
+                if any(d.is_dir() and "=" in d.name for d in table_dir.iterdir()):
+                    return layer, table_dir, False
+            flat_file = self.base_dir / layer / f"{table}.parquet"
+            if flat_file.is_file() and is_valid_parquet_file(flat_file):
+                return layer, flat_file, True
+        return storage_layer, None, False
+
+    @classmethod
+    def coarse_file_covers_partition(
+        cls, stem: str, norm_pv: str | None, *, table: str | None = None
+    ) -> bool:
+        """Return True if a coarse Parquet file stem covers ``norm_pv``.
+
+        Supports monolithic (``data``, ``<table>``), yearly (``YYYY``), year-range
+        (``YYYY_YYYY``), quarterly (``YYYY_Qn``), and monthly (``YYYY_MM``) shards.
+        """
+        if stem == "data" or (table is not None and stem == table):
+            return True
+        if not norm_pv or len(norm_pv) < 4 or not norm_pv[:4].isdigit():
+            return False
+        year = norm_pv[:4]
+        if stem == year:
+            return True
+        m_range = cls._YEAR_RANGE_RE.match(stem)
+        if m_range:
+            y_int = int(year)
+            return int(m_range.group(1)) <= y_int <= int(m_range.group(2))
+        if len(norm_pv) < 7:
+            return False
+        try:
+            month = int(norm_pv[5:7])
+        except ValueError:
+            return False
+        if not (1 <= month <= 12):
+            return False
+        half = 1 if month <= 6 else 2
+        quarter = (month - 1) // 3 + 1
+        q_prefix = f"{year}_Q{quarter}"
+        m_prefix = f"{year}_{month:02d}"
+        h_prefix = f"{year}_H{half}"
+        return (
+            stem in (q_prefix, m_prefix, h_prefix)
+            or stem.startswith(f"{q_prefix}_")
+            or stem.startswith(f"{m_prefix}_")
+            or stem.startswith(f"{h_prefix}_")
+            or stem.startswith(f"{year}_p")
+        )
+
     @staticmethod
     def is_sub_bucket_match(stem: str, norm_pv: str) -> bool:
         """Return True if a quarterly (YYYY_Qn) or monthly (YYYY_MM) coarse file covers norm_pv."""
@@ -355,32 +422,21 @@ class PartitionManager:
         if not (1 <= month <= 12):
             return False
         quarter = (month - 1) // 3 + 1
-        if stem == f"{year}_Q{quarter}":
-            return True
-        if stem == f"{year}_{month:02d}":
-            return True
-        return False
+        return stem in (f"{year}_Q{quarter}", f"{year}_{month:02d}")
 
     def has_coarse_layout(self, table: str, storage_layer: str) -> bool:
         """Return True if table uses coarse layout (default layout or existing coarse shards)."""
         return self.layout == "coarse" or bool(self.list_coarse_files(table, storage_layer))
 
     def list_coarse_files(self, table: str, storage_layer: str) -> list[Path]:
-        candidate_layers = [storage_layer] + [
-            layer for layer in ("macro", "event", "meta") if layer != storage_layer
-        ]
-        for layer in candidate_layers:
-            table_dir = self.base_dir / layer / table
-            if table_dir.exists():
-                files = sorted(
-                    f for f in table_dir.glob("*.parquet") if is_valid_parquet_file(f)
-                )
-                if files:
-                    return files
-            flat_file = self.base_dir / layer / f"{table}.parquet"
-            if flat_file.is_file() and is_valid_parquet_file(flat_file):
-                return [flat_file]
-        return []
+        _, loc, is_flat = self.resolve_table_location(table, storage_layer)
+        if loc is None:
+            return []
+        if is_flat:
+            return [loc]
+        return sorted(
+            f for f in loc.glob("*.parquet") if is_valid_parquet_file(f)
+        )
 
     def list_coarse_partition_files(
         self,
@@ -391,32 +447,28 @@ class PartitionManager:
     ) -> list[Path]:
         """Return all valid coarse Parquet files that may contain `partition_value`.
 
-        Matches yearly `<YYYY>.parquet`, single `data.parquet`, and sub-year splits
-        (`<YYYY>_Q<1-4>.parquet`, `<YYYY>_<MM>.parquet`) while ignoring cloud-sync conflict copies.
+        Matches monolithic (`data.parquet`, `<table>.parquet`), yearly (`<YYYY>.parquet`),
+        year-range (`<YYYY>_<YYYY>.parquet`), and sub-year splits (`<YYYY>_Q<1-4>.parquet`,
+        `<YYYY>_<MM>.parquet`) across fallback layers and flat files.
         """
         if partition_by is None or partition_value is None:
             return self.list_coarse_files(table, storage_layer)
-        table_dir = self.base_dir / storage_layer / table
-        if not table_dir.exists():
+        resolved_layer, loc, is_flat = self.resolve_table_location(table, storage_layer)
+        if loc is None:
             return []
+        if is_flat:
+            return [loc]
         norm_val = self._normalize_partition_value(partition_by, str(partition_value))
         matched: list[Path] = []
         bucket = self.coarse_bucket_path(
-            table, storage_layer, partition_by, partition_value
+            table, resolved_layer, partition_by, partition_value
         )
         if is_valid_parquet_file(bucket):
             matched.append(bucket)
-        fallback_data = table_dir / "data.parquet"
-        if (
-            fallback_data != bucket
-            and is_valid_parquet_file(fallback_data)
-            and fallback_data not in matched
-        ):
-            matched.append(fallback_data)
-        for cand in sorted(table_dir.glob("*.parquet")):
+        for cand in sorted(loc.glob("*.parquet")):
             if cand in matched or not is_valid_parquet_file(cand):
                 continue
-            if self.is_sub_bucket_match(cand.stem, norm_val):
+            if self.coarse_file_covers_partition(cand.stem, norm_val, table=table):
                 matched.append(cand)
         return sorted(matched)
 
@@ -429,20 +481,24 @@ class PartitionManager:
     ) -> Path:
         """Resolve the target coarse Parquet file for writing `partition_value`.
 
-        If an existing sub-year split (`YYYY_Qn.parquet` or `YYYY_MM.parquet`) already
-        covers `partition_value` (e.g. `daily_basic` split to keep files <7MB on Drive),
-        write back into that split file to prevent creating a duplicate `YYYY.parquet`.
+        If an existing shard (`YYYY.parquet`, `YYYY_Qn.parquet`, `YYYY_MM.parquet`,
+        `YYYY_YYYY.parquet`, `<table>.parquet`, or flat file) already covers
+        `partition_value`, write back into it to prevent spawning duplicate shards.
         """
+        resolved_layer, loc, is_flat = self.resolve_table_location(table, storage_layer)
+        if is_flat and loc is not None:
+            return loc
         default_bucket = self.coarse_bucket_path(
-            table, storage_layer, partition_by, partition_value
+            table, resolved_layer, partition_by, partition_value
         )
         if partition_by is None or partition_value is None:
             return default_bucket
-        table_dir = self.base_dir / storage_layer / table
-        if table_dir.exists() and not default_bucket.exists():
+        if loc is not None and not default_bucket.exists():
             norm_val = self._normalize_partition_value(partition_by, str(partition_value))
-            for cand in sorted(table_dir.glob("*.parquet")):
-                if is_valid_parquet_file(cand) and self.is_sub_bucket_match(cand.stem, norm_val):
+            for cand in sorted(loc.glob("*.parquet")):
+                if is_valid_parquet_file(cand) and self.coarse_file_covers_partition(
+                    cand.stem, norm_val, table=table
+                ):
                     return cand
         return default_bucket
 
@@ -454,8 +510,9 @@ class PartitionManager:
         partition_value: str | None = None,
     ) -> list[Path]:
         files: list[Path] = []
+        resolved_layer, _, _ = self.resolve_table_location(table, storage_layer)
         path = self.raw_partition_path(
-            table, storage_layer, partition_by, partition_value
+            table, resolved_layer, partition_by, partition_value
         )
         if path.exists():
             files.extend(
@@ -467,6 +524,8 @@ class PartitionManager:
             ):
                 if cf not in files:
                     files.append(cf)
+        elif not files:
+            files.extend(self.list_coarse_files(table, storage_layer))
         return sorted(files)
 
     def list_all_partitions(
@@ -474,15 +533,16 @@ class PartitionManager:
     ) -> list[str]:
         if partition_by is None:
             return [""]
-        path = self.base_dir / storage_layer / table
-        if not path.exists():
+        _, loc, is_flat = self.resolve_table_location(table, storage_layer)
+        if loc is None:
             return []
         partitions: set[str] = set()
-        for d in path.iterdir():
-            if d.is_dir() and d.name.startswith(f"{partition_by}="):
-                partitions.add(d.name.split("=", 1)[1])
-        # Also inspect coarse bucket files (<table_dir>/*.parquet)
-        coarse_files = self.list_coarse_files(table, storage_layer)
+        if not is_flat:
+            for d in loc.iterdir():
+                if d.is_dir() and d.name.startswith(f"{partition_by}="):
+                    partitions.add(d.name.split("=", 1)[1])
+        # Also inspect coarse bucket files (<table_dir>/*.parquet or flat file)
+        coarse_files = [loc] if is_flat else self.list_coarse_files(table, storage_layer)
         if coarse_files:
             for cf in coarse_files:
                 try:
@@ -513,7 +573,10 @@ class PartitionManager:
         layer: str = "raw",
     ) -> str:
         if layer == "raw":
-            base = self.base_dir / storage_layer / table
+            _, loc, is_flat = self.resolve_table_location(table, storage_layer)
+            if is_flat and loc is not None:
+                return str(loc)
+            base = loc if loc is not None else (self.base_dir / storage_layer / table)
         else:
             base = self.base_dir / "aggregated" / storage_layer / table
 

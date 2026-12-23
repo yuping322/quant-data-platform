@@ -789,6 +789,7 @@ class SessionDataSource:
             "financial_income",
             "financial_balance",
             "financial_cashflow",
+            "fina_indicator",
             "finance_indicators",
         }
         tables = []
@@ -983,7 +984,9 @@ class SessionDataSource:
         if table_info is None:
             return None
 
-        uncached = [s for s in self._symbols if s not in cache_dict]
+        uncached = [s for s in self._symbols if str(s).lower() not in cache_dict]
+        if sym_key not in cache_dict and sym_key not in {str(s).lower() for s in uncached}:
+            uncached.append(symbol)
         if not uncached:
             return _slice_by_date(cache_dict.get(sym_key), start_date, end_date)
 
@@ -997,14 +1000,20 @@ class SessionDataSource:
         _BATCH_SIZE = 500
 
         freq = table_info["freq"]
-        if freq == "QE":
-            date_start = self._fin_lookback
+        tpath_str = str(table_info["path"])
+        if tpath_str.startswith("meta/"):
+            date_start = None
+            date_end_q = None
+        elif freq == "QE" or tpath_str.startswith("event/"):
+            date_start = None
+            date_end_q = self._end_date
         else:
             capped = (
                 pd.Timestamp(self._end_date)
                 - pd.DateOffset(days=MAX_DAILY_LOOKBACK * 2)
             ).strftime("%Y-%m-%d")
             date_start = max(self._fin_lookback, capped)
+            date_end_q = self._end_date
         all_processed: dict[str, pd.DataFrame] = {}
         for batch_start in range(0, len(uncached), _BATCH_SIZE):
             batch = uncached[batch_start : batch_start + _BATCH_SIZE]
@@ -1013,7 +1022,7 @@ class SessionDataSource:
                 symbols=batch,
                 date_col=table_info["date_col"],
                 date_start=date_start,
-                date_end=self._end_date,
+                date_end=date_end_q,
                 freq=table_info["freq"],
                 flat_file=table_info["flat_file"],
                 extra_where=table_info["extra_where"],
@@ -1038,7 +1047,10 @@ class SessionDataSource:
             for k, v in all_processed.items():
                 cache_dict_w[k] = v
             for s in uncached:
-                cache_dict_w.setdefault(s, pd.DataFrame())
+                cache_dict_w.setdefault(str(s).lower(), pd.DataFrame())
+            loaded_df = cache_dict_w.get(sym_key)
+            if loaded_df is None and "." in sym_key:
+                loaded_df = cache_dict_w.get(sym_key.split(".")[0])
 
         logger.info(
             "Batch-loaded %s: %d/%d symbols cached",
@@ -1046,7 +1058,7 @@ class SessionDataSource:
             len(uncached),
             len(self._symbols),
         )
-        return _slice_by_date(cache_dict.get(sym_key), start_date, end_date)
+        return _slice_by_date(loaded_df, start_date, end_date)
 
     # ── 缓存读取 ──────────────────────────────────────────────────────
 
@@ -2034,8 +2046,20 @@ class SessionDataSource:
     # ── 其余方法透传 ──────────────────────────────────────────────────
 
     def __getattr__(self, name):
+        if name.startswith("_") or "_ds" not in self.__dict__:
+            raise AttributeError(name)
         _map = self.__dict__.get("_raw_method_map")
         raw_table = _map.get(name) if _map else None
+        if raw_table:
+            # Methods whose first parameter is NOT 'symbol' (e.g. get_dragon_tiger_list(date))
+            # cannot be indexed by symbol in _raw_cache — forward directly to base DS.
+            import inspect as _inspect
+
+            _base_fn = getattr(self._ds, name, None)
+            if _base_fn is not None:
+                _params = [p for p in _inspect.signature(_base_fn).parameters if p != "self"]
+                if _params and _params[0] != "symbol":
+                    raw_table = None
         if raw_table:
             _empty = self.__dict__.get("_empty_tables")
 

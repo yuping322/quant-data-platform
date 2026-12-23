@@ -121,7 +121,7 @@ FINANCIAL_INCOME = CacheTable(
     fetch_batch_size=500,
     custom_storage=True,
     session_cache_enabled=True,
-    session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+    session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
     flatten_enabled=True,
     flatten_fields=[
         "operating_revenue", "total_revenue", "operating_profit",
@@ -205,7 +205,7 @@ FINANCIAL_BALANCE = CacheTable(
     fetch_batch_size=500,
     custom_storage=True,
     session_cache_enabled=True,
-    session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+    session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
     flatten_enabled=True,
     flatten_fields=[
         "total_assets", "current_assets", "cash_equivalents",
@@ -259,7 +259,7 @@ FINANCIAL_CASHFLOW = CacheTable(
     fetch_batch_size=500,
     custom_storage=True,
     session_cache_enabled=True,
-    session_cache_extra_where="(report_type IS NULL OR report_type IN ('quarterly', 'nan', 'None'))",
+    session_cache_extra_where="(report_type IS NULL OR CAST(report_type AS VARCHAR) IN ('1', 'quarterly', 'nan', 'None'))",
     flatten_enabled=True,
     flatten_fields=[
         "operating_cf", "investing_cf", "financing_cf",

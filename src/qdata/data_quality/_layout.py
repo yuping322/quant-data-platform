@@ -21,6 +21,7 @@ DEFAULT_DATE_COLS: tuple[str, ...] = (
     "announce_date",
     "release_date",
     "ex_date",
+    "effective_date",
     "fetch_date",
     "list_date",
 )

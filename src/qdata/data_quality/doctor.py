@@ -146,7 +146,7 @@ def _run_inprocess_data_subcmd(*args: str) -> tuple[int, str, str] | None:
 
     if sub == "freshness":
         from qdata.data_quality._layout import discover_lake_tables, get_market_data_dir
-        from qdata.data_quality.freshness import get_freshness
+        from qdata.data_quality.freshness import get_freshness, resolve_effective_layer
 
         max_lag_hours = 48
         if "--max-lag-hours" in args:
@@ -156,13 +156,16 @@ def _run_inprocess_data_subcmd(*args: str) -> tuple[int, str, str] | None:
                     max_lag_hours = int(args[idx + 1])
         root = get_market_data_dir()
         tables_out = []
+
         for layer, tname, tpath in discover_lake_tables(root):
             if layer in ("macro", "meta"):
                 continue
-            info = get_freshness(tpath, layer)
+            effective_layer = resolve_effective_layer(layer, tname)
+            info = get_freshness(tpath, effective_layer)
             lag_hours = (info.days_since * 24) if info.days_since is not None else None
             tables_out.append({
                 "table": tname,
+                "layer": effective_layer,
                 "status": "stale" if info.status == "stale" else "ok",
                 "hours_behind": lag_hours,
             })
@@ -295,10 +298,14 @@ def _check_freshness(max_lag_hours: int = 48) -> CheckResult:
                     continue
                 name = t.get("table") or t.get("name", "")
                 status = str(t.get("status", "")).lower()
+                layer = str(t.get("layer", "daily")).lower()
                 hours_behind = t.get("hours_behind") or t.get("lag_hours")
-                if "stale" in status or (
-                    hours_behind is not None and hours_behind > max_lag_hours
-                ):
+                exceeds_daily_sla = (
+                    layer == "daily"
+                    and hours_behind is not None
+                    and hours_behind > max_lag_hours
+                )
+                if "stale" in status or exceeds_daily_sla:
                     if name:
                         stale_tables.append(name)
     unique_stale = sorted(set(stale_tables))

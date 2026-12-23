@@ -986,14 +986,11 @@ class StoreManager:
             return True
         if schema_def.partition_by is None:
             return False
-        # Coarse path: check bucket file and verify partition_value exists inside
-        bucket = self._partition.coarse_bucket_path(
+        # Coarse path: resolve candidate coarse/flat/fallback files and verify partition_value exists inside
+        coarse_files = self._partition.list_coarse_partition_files(
             table, schema_def.storage_layer, schema_def.partition_by, partition_value
         )
-        fallback = (
-            self.base_dir / schema_def.storage_layer / table / "data.parquet"
-        )
-        if not bucket.exists() and not fallback.exists():
+        if not coarse_files:
             return False
         norm_val = self._partition._normalize_partition_value(
             schema_def.partition_by, str(partition_value)

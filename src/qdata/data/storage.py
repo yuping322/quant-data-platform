@@ -242,7 +242,19 @@ class StorageDataSource(AbstractDataSource):
                 return {s: pd.DataFrame() for s in symbols}
 
             if "adjust" in df.columns:
-                df = df[df["adjust"].fillna("").str.lower() == adjust.lower()]
+                pref = adjust.lower()
+                _known = {"none": 1, "hfq": 1, "qfq": 1}
+                df["_adj_pr"] = (
+                    df["adjust"]
+                    .fillna("")
+                    .str.lower()
+                    .map(lambda a: 0 if a == pref else _known.get(a, 2))
+                )
+                df = (
+                    df.sort_values("_adj_pr")
+                    .drop_duplicates(subset=["symbol", "date"], keep="first")
+                    .drop(columns=["_adj_pr"], errors="ignore")
+                )
             if df.empty:
                 return {s: pd.DataFrame() for s in symbols}
 
@@ -295,7 +307,45 @@ class StorageDataSource(AbstractDataSource):
 
         date_parts = _list_date_partitions()
         if not date_parts:
-            return pd.DataFrame()
+            # Coarse parquet layout (quarterly/yearly shards) — read via StoreManager
+            required_cols = [
+                sym_col,
+                "date",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "amount",
+                "adjust",
+                "turnover_rate",
+            ]
+            df = self._manager.read(
+                "stock_daily",
+                where={sym_col: _symbol_variants(symbol), "date": (start, end)},
+                columns=required_cols,
+            )
+            if df.empty:
+                return pd.DataFrame()
+            if "adjust" in df.columns:
+                pref = adjust.lower()
+                _known = {"none": 1, "hfq": 1, "qfq": 1}
+                df["_adj_pr"] = (
+                    df["adjust"]
+                    .fillna("")
+                    .str.lower()
+                    .map(lambda a: 0 if a == pref else _known.get(a, 2))
+                )
+                df = (
+                    df.sort_values("_adj_pr")
+                    .drop_duplicates(subset=[sym_col, "date"], keep="first")
+                    .drop(columns=["_adj_pr"], errors="ignore")
+                )
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.sort_values("date")
+            if count and len(df) > count:
+                df = df.tail(count)
+            return _set_date_index(df)
 
         def _read_partition_frames(part_dir: str, dt: str, sym: str):
             parq = sorted(glob.glob(os.path.join(part_dir, "*.parquet")))
@@ -725,6 +775,24 @@ class StorageDataSource(AbstractDataSource):
         except Exception as exc:
             logger.debug("Failed to search partitions for %s: %s", index_symbol, exc)
 
+        # Fallback to canonical index_weight table (strict PIT: latest date <= requested date)
+        try:
+            iw_where: dict[str, Any] = {"index_code": index_codes}
+            if date:
+                iw_where["date"] = (None, date)
+            iw = self._manager.read(
+                "index_weight",
+                where=iw_where,
+                columns=["symbol", "date"],
+            )
+            if not iw.empty and "symbol" in iw.columns:
+                if "date" in iw.columns and iw["date"].notna().any():
+                    latest_iw_date = iw["date"].dropna().max()
+                    iw = iw[iw["date"] == latest_iw_date]
+                return sorted(iw["symbol"].dropna().astype(str).unique().tolist())
+        except Exception as exc:
+            logger.debug("Fallback index_weight lookup failed for %s: %s", index_symbol, exc)
+
         return []
 
     def get_index_weight(self, index_symbol: str, date: str) -> pd.DataFrame:
@@ -910,6 +978,13 @@ class StorageDataSource(AbstractDataSource):
         if count is not None:
             result = result[-count:]
         return result
+
+    def get_stock_list(self) -> list[str]:
+        """全市场上市股票代码列表（标准化格式，如 000001.SZ）。"""
+        df = self._manager.read("stock_info", columns=["symbol"])
+        if df.empty or "symbol" not in df.columns:
+            return []
+        return sorted(df["symbol"].dropna().astype(str).unique().tolist())
 
     def get_stock_info(self, symbol: str) -> dict:
         where = _add_symbol_where({}, symbol)
@@ -1360,12 +1435,28 @@ class StorageDataSource(AbstractDataSource):
         return df[df["is_st"]]["symbol"].unique().tolist()
 
     def get_etf_list(self) -> pd.DataFrame:
-        msg = "ETF data not stored yet"
-        raise NotImplementedError(msg)
+        return self._manager.read("etf_list")
 
     def get_fund_list(self) -> pd.DataFrame:
-        msg = "Fund list not stored yet"
-        raise NotImplementedError(msg)
+        return self._manager.read("fund_list")
+
+    def get_block_trade(self, date: str) -> pd.DataFrame:
+        return self._manager.read("block_trade", where={"date": date})
+
+    def get_index_daily_basic(
+        self,
+        index_symbol: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame:
+        where: dict[str, Any] = {"index_code": index_symbol}
+        if start_date and end_date:
+            where["date"] = (start_date, end_date)
+        elif start_date:
+            where["date"] = (">=", start_date)
+        elif end_date:
+            where["date"] = ("<=", end_date)
+        return self._manager.read("index_daily_basic", where=where)
 
     def get_etf_hist(
         self,
@@ -1506,8 +1597,7 @@ class StorageDataSource(AbstractDataSource):
         raise NotImplementedError(msg)
 
     def get_convert_bond_list(self) -> pd.DataFrame:
-        msg = "Convertible bond data not stored yet"
-        raise NotImplementedError(msg)
+        return self._manager.read("convert_bond_list")
 
     def get_convert_bond_hist(
         self,
@@ -1515,8 +1605,14 @@ class StorageDataSource(AbstractDataSource):
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> pd.DataFrame:
-        msg = "Convertible bond data not stored yet"
-        raise NotImplementedError(msg)
+        where: dict[str, Any] = {"symbol": symbol}
+        if start_date and end_date:
+            where["date"] = (start_date, end_date)
+        elif start_date:
+            where["date"] = (">=", start_date)
+        elif end_date:
+            where["date"] = ("<=", end_date)
+        return self._manager.read("convert_bond_hist", where=where)
 
     def get_fund_portfolio(self, fund_code: str) -> pd.DataFrame:
         msg = "Fund portfolio data not stored yet"

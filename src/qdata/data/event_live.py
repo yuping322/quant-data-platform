@@ -165,7 +165,11 @@ def load_event_panel(  # noqa: C901
     """
     base = MARKET_DATA_DIR / "daily" / subdir
     if not base.exists():
-        return None
+        alt = MARKET_DATA_DIR / "event" / subdir
+        if alt.exists():
+            base = alt
+        else:
+            return None
 
     from qdata.core.store.parquet import is_valid_parquet_file  # noqa: PLC0415
 

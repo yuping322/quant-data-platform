@@ -442,19 +442,21 @@ def score_freshness() -> dict[str, Any]:
     base = get_market_data_dir()
     today = datetime.now().date()
     latest_dates: dict[str, date] = {}
+    table_layers: dict[str, str] = {}
 
     for layer, table_name, tpath in discover_lake_tables(base):
         pkey = "report_date" if layer == "quarterly" else "date"
         ld, _ = extract_latest_date(tpath, partition_key=pkey)
         if ld is not None:
             latest_dates[table_name] = ld
+            table_layers[table_name] = layer
 
     if not latest_dates:
         return {"score": 0.0, "weight": 0.20, "error": "无日期数据"}
 
-    from qdata.data_quality.freshness import FORWARD_LOOKING_TABLES
+    from qdata.data_quality.freshness import FORWARD_LOOKING_TABLES, score_for_days_since
 
-    # Score based on days since latest date
+    # Score based on layer-aware days since latest date
     scores = {}
     future_dated: list[str] = []
     for table, ld in latest_dates.items():
@@ -468,16 +470,10 @@ def score_freshness() -> dict[str, Any]:
         elif table in _KNOWN_STALE:
             # Known data source limitation: don't penalize, mark as neutral
             scores[table] = 0.5
-        elif days_ago <= 2:
-            scores[table] = 1.0
-        elif days_ago <= 7:
-            scores[table] = 0.8
-        elif days_ago <= 30:
-            scores[table] = 0.5
-        elif days_ago <= 90:
-            scores[table] = 0.2
         else:
-            scores[table] = 0.0
+            scores[table] = score_for_days_since(
+                max(0, days_ago), layer=table_layers.get(table, "daily")
+            )
 
     # Weight stock_daily more heavily
     weights = defaultdict(lambda: 0.1)

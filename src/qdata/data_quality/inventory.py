@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
+import os
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from qdata.data_quality._layout import (
     is_internal_or_backup,
     list_table_parquet_files,
 )
+from qdata.data_quality.freshness import CUTOFF_DAYS as _DAYS_SINCE_CUTOFFS
 
 FACTORS_DIR = DATA_CACHE_DIR / "factors"
 REPURCHASE_DIR = DATA_CACHE_DIR / "repurchase"
@@ -26,19 +27,23 @@ AI_GEN_DIR = DATA_CACHE_DIR / "ai_gen_plugin_data"
 
 _KNOWN_DIRS = {MARKET_DATA_DIR, FACTORS_DIR, REPURCHASE_DIR, AI_GEN_DIR}
 
-_DAYS_SINCE_CUTOFFS = {
-    "daily": 7,
-    "event": 30,
-    "quarterly": 90,
-}
-
 
 def _size_mb(path: Path) -> float:
+    """Compute total size in MB following symlinks (works on mounted/symlinked lakes)."""
     try:
-        r = subprocess.run(
-            ["du", "-sk", str(path)], capture_output=True, text=True, timeout=30, check=False
-        )
-        return round(int(r.stdout.split()[0]) / 1024, 1)
+        if not path.exists():
+            return 0.0
+        if path.is_file():
+            return round(path.stat().st_size / (1024 * 1024), 2)
+        total_bytes = 0
+        for root_dir, _dirs, files in os.walk(path, followlinks=True):
+            for fname in files:
+                fpath = Path(root_dir) / fname
+                try:
+                    total_bytes += fpath.stat().st_size
+                except OSError:
+                    continue
+        return round(total_bytes / (1024 * 1024), 2)
     except Exception:
         return 0.0
 

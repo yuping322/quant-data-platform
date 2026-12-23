@@ -170,8 +170,10 @@ def _check_stale(issues: list[Issue], table: str, partition: str,
             latest_d = extract_latest_date_from_file(ppath)
     if latest_d is None:
         return
+    from qdata.data_quality.freshness import audit_stale_threshold
+
     lag = (today.date() - latest_d).days
-    thresh = 30 if freq == "daily" else 90
+    thresh = audit_stale_threshold(storage_layer=storage_layer, frequency=freq)
     if lag > thresh:
         issues.append(Issue(table, partition, "stale_data", "medium",
                             f"latest date {latest_d} is {lag}d old (> {thresh}d)", fixable=False))
