@@ -63,6 +63,11 @@ def _infer_schema_from_path(path: "Path") -> dict[str, str] | None:
     第一段的子目录名。回退返回 None，不强求。
     """
     try:
+        # Flat file layout: .../<layer>/<table>.parquet → stem = <table>
+        if path.stem and path.stem != "data":
+            flat_schema = _resolve_table_schema(path.stem)
+            if flat_schema is not None:
+                return flat_schema
         # Coarse layout: .../<layer>/<table>/2025.parquet → parent.name = <table>
         direct = path.parent.name
         if direct and "=" not in direct:
@@ -249,7 +254,12 @@ class DuckDBEngine:
             sql += f" ORDER BY {order_by}"
         if limit:
             sql += f" LIMIT {limit}"
-        return compat_after_read(self._execute(sql), schema=_resolve_table_schema(table))
+        table_key = table.split("/", 1)[-1] if "/" in table else table
+        schema = _resolve_table_schema(table_key)
+        if schema is not None and columns:
+            col_set = set(columns)
+            schema = {k: v for k, v in schema.items() if k in col_set}
+        return compat_after_read(self._execute(sql), schema=schema)
 
     def query_by_paths(
         self,
@@ -294,6 +304,9 @@ class DuckDBEngine:
             sql += f" LIMIT {limit}"
 
         schema = _infer_schema_from_path(paths[0])
+        if schema is not None and columns:
+            col_set = set(columns)
+            schema = {k: v for k, v in schema.items() if k in col_set}
         return compat_after_read(self._execute(sql), schema=schema)
 
     def exists(

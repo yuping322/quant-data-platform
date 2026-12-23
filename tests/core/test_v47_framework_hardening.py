@@ -1,0 +1,462 @@
+"""Regression & adversarial tests for v4.7 framework hardening.
+
+Covers:
+1. Split-brain prevention on write/upsert/meta for fallback-layer & flat-file tables
+   (macro/cpi_data/cpi_data.parquet, macro/gdp_data.parquet, event/dividend/2015_2026.parquet)
+   plus sibling flat-file preservation.
+2. Zero pandas FutureWarning on empty-existing upsert_write / upsert_write_meta.
+3. StoreManager.ensure_schema() coarse-layout safety (no duplicate Hive partition spawned).
+4. StoreManager.compact_table() fallback-layer & flat-file handling.
+5. StoreManager.read(..., columns=...) & DuckDBEngine exact column projection + flat-file schema inference.
+6. StorageDataSource real-lake Tushare contracts:
+   - get_limit_up_pool ('U'/'Z') & get_limit_down_pool ('D')
+   - get_industry_daily fallback to industry_code
+   - get_index_weight PIT fallback (<= date, no lookahead)
+   - get_equity_pledge respects custom base_dir & fallback/flat layout
+7. SessionDataSource._pandas_read_daily_fast missing optional columns (no silent drop).
+8. panel_loader.py forward returns on adjust='none' + adj_factor lakes.
+9. event_live._write_to_cache & load_event_panel fallback-layer & flat-file resolution.
+10. data_writer.detect_schema_drift & fix_partition_schema on coarse/flat/fallback files.
+"""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from qdata.core.store.duckdb import DuckDBEngine
+from qdata.core.store.manager import StoreManager
+from qdata.core.store.parquet import write_atomic_parquet
+from qdata.data.session_cache import SessionDataSource
+from qdata.data.storage import StorageDataSource
+from qdata.data_download.data_writer import detect_schema_drift, fix_partition_schema
+from qdata.schemas import TABLES
+
+
+def test_upsert_write_no_split_brain_on_fallback_and_flat_files(tmp_path: Path):
+    """Writing/upserting to fallback-layer or flat-file tables must update in-place without hiding history."""
+    # 1. Fallback-layer dir: macro/cpi_data/cpi_data.parquet (registered as daily)
+    cpi_path = tmp_path / "macro" / "cpi_data" / "cpi_data.parquet"
+    cpi_path.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-01-01", "2025-02-01"]),
+                "nt_yoy": [0.5, 0.7],
+            }
+        ),
+        cpi_path,
+        schema=TABLES.get("cpi_data").schema,
+    )
+
+    # 2. Flat file + sibling flat file: macro/gdp_data.parquet & macro/pmi_index.parquet
+    gdp_path = tmp_path / "macro" / "gdp_data.parquet"
+    pmi_path = tmp_path / "macro" / "pmi_index.parquet"
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-03-31", "2025-06-30"]),
+                "gdp_yoy": [5.4, 5.2],
+            }
+        ),
+        gdp_path,
+        schema=TABLES.get("gdp_data").schema,
+    )
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-03-31"]),
+                "pmi": [50.5],
+            }
+        ),
+        pmi_path,
+        schema=TABLES.get("pmi_index").schema,
+    )
+
+    # 3. Fallback-layer year-range shard: event/dividend/2015_2026.parquet (registered as meta)
+    div_path = tmp_path / "event" / "dividend" / "2015_2026.parquet"
+    div_path.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "end_date": pd.to_datetime(["2024-12-31"]),
+                "ann_date": pd.to_datetime(["2025-03-15"]),
+                "ex_date": pd.to_datetime(["2025-06-10"]),
+                "cash_div": [0.50],
+            }
+        ),
+        div_path,
+        schema=TABLES.get("dividend").schema,
+    )
+
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+
+    # Upsert new row into each
+    sm.upsert_write(
+        "cpi_data",
+        pd.DataFrame({"date": ["2025-03-01"], "nt_yoy": [0.9]}),
+        "2025-03-01",
+    )
+    sm.upsert_write(
+        "gdp_data",
+        pd.DataFrame({"date": ["2025-09-30"], "gdp_yoy": [5.0]}),
+        "2025-09-30",
+    )
+    sm.upsert_write(
+        "dividend",
+        pd.DataFrame(
+            {
+                "symbol": ["600000.SH"],
+                "end_date": ["2025-12-31"],
+                "ann_date": ["2026-03-20"],
+                "ex_date": ["2026-06-12"],
+                "cash_div": [0.60],
+            }
+        ),
+        "2026-06-12",
+    )
+
+    # No split-brain duplicates in primary layers
+    assert not (tmp_path / "daily" / "cpi_data").exists()
+    assert not (tmp_path / "daily" / "gdp_data").exists()
+    assert not (tmp_path / "meta" / "dividend").exists()
+    # Sibling flat file untouched
+    assert pmi_path.exists()
+
+    # Full history + new rows preserved
+    assert len(sm.read("cpi_data")) == 3
+    assert len(sm.read("gdp_data")) == 3
+    assert len(sm.read("dividend")) == 2
+
+
+def test_upsert_write_no_future_warning_on_empty_existing(tmp_path: Path):
+    """First upsert into an empty partition or meta table must not emit pandas FutureWarning."""
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FutureWarning)
+        sm.upsert_write(
+            "stock_daily",
+            pd.DataFrame(
+                {
+                    "symbol": ["000001.SZ"],
+                    "date": ["2026-01-05"],
+                    "open": [10.0],
+                    "high": [11.0],
+                    "low": [9.8],
+                    "close": [10.5],
+                    "volume": [1000.0],
+                    "amount": [10500.0],
+                    "adjust": ["none"],
+                }
+            ),
+            "2026-01-05",
+        )
+        sm.upsert_write_meta(
+            "stock_info",
+            pd.DataFrame({"symbol": ["000001.SZ"], "name": ["平安银行"]}),
+        )
+    concat_warns = [w for w in caught if "concat" in str(w.message).lower()]
+    assert not concat_warns, f"Unexpected pandas concat FutureWarning: {concat_warns}"
+
+
+def test_ensure_schema_coarse_layout_no_duplicate_rows(tmp_path: Path):
+    """ensure_schema on coarse layout must update coarse shard in place, never spawn Hive duplicates."""
+    p = tmp_path / "daily" / "stock_daily" / "2026.parquet"
+    p.parent.mkdir(parents=True)
+    # Deliberately omit several schema columns (e.g. turnover_rate, pre_close)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "open": [10.0],
+                "high": [11.0],
+                "low": [9.8],
+                "close": [10.5],
+                "volume": [1000.0],
+                "amount": [10500.0],
+                "adjust": ["none"],
+            }
+        ),
+        p,
+        schema={"date": "date"},
+    )
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    res = sm.ensure_schema("stock_daily", dry_run=False)
+    assert res["fixed_partitions"] == 1
+    assert not (tmp_path / "daily" / "stock_daily" / "date=2026-01-05").exists()
+    df = sm.read("stock_daily")
+    assert len(df) == 1
+
+
+def test_compact_table_fallback_layer_and_flat_file(tmp_path: Path):
+    """compact_table resolves fallback-layer dirs and skips flat files cleanly."""
+    # Fallback-layer legacy Hive dir under event/
+    legacy_dir = tmp_path / "event" / "dividend" / "ex_date=2026-06-10"
+    legacy_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "end_date": pd.to_datetime(["2025-12-31"]),
+                "ann_date": pd.to_datetime(["2026-03-15"]),
+                "ex_date": pd.to_datetime(["2026-06-10"]),
+                "cash_div": [0.5],
+            }
+        ),
+        legacy_dir / "data.parquet",
+        schema=TABLES.get("dividend").schema,
+    )
+    # Flat file under macro/
+    gdp_path = tmp_path / "macro" / "gdp_data.parquet"
+    gdp_path.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame({"date": pd.to_datetime(["2025-03-31"]), "gdp_yoy": [5.4]}),
+        gdp_path,
+        schema=TABLES.get("gdp_data").schema,
+    )
+
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    r_div = sm.compact_table("dividend")
+    assert r_div.get("verified") is True
+    assert r_div["rows_after"] == 1
+    assert not legacy_dir.exists()
+
+    r_gdp = sm.compact_table("gdp_data")
+    assert r_gdp["skipped"] is True
+    assert r_gdp["reason"] == "flat_file"
+    assert gdp_path.exists()
+
+
+def test_column_projection_and_flat_file_schema_inference(tmp_path: Path):
+    """Explicit columns= projection must not leak unrequested schema columns as NaN."""
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    sm.write(
+        "stock_daily",
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": ["2026-01-05"],
+                "open": [10.0],
+                "high": [11.0],
+                "low": [9.8],
+                "close": [10.5],
+                "volume": [1000.0],
+                "amount": [10500.0],
+                "adjust": ["none"],
+            }
+        ),
+        partition_value="2026-01-05",
+    )
+    proj = sm.read("stock_daily", columns=["symbol", "date", "close"])
+    assert list(proj.columns) == ["symbol", "date", "close"]
+
+    # Flat file schema inference in DuckDBEngine
+    gdp_path = tmp_path / "macro" / "gdp_data.parquet"
+    gdp_path.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame({"date": pd.to_datetime(["2025-03-31"]), "gdp_yoy": [5.4]}),
+        gdp_path,
+        schema=TABLES.get("gdp_data").schema,
+    )
+    eng = DuckDBEngine(tmp_path)
+    out = eng.query_simple("macro/gdp_data", columns=["date", "gdp_yoy"])
+    assert list(out.columns) == ["date", "gdp_yoy"]
+    assert len(out) == 1
+
+
+def test_storage_source_limit_industry_index_weight_and_equity_pledge(tmp_path: Path):
+    """StorageDataSource handles Tushare U/Z/D limit codes, industry_code fallback, PIT index_weight, and custom base_dir equity_pledge."""
+    # limit_data with Tushare U/Z/D
+    lim_p = tmp_path / "daily" / "limit_data" / "2026.parquet"
+    lim_p.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ", "000002.SZ", "600000.SH"],
+                "date": pd.to_datetime(["2026-01-05"] * 3),
+                "limit_type": ["U", "Z", "D"],
+                "close": [11.0, 12.0, 9.0],
+            }
+        ),
+        lim_p,
+        schema=TABLES.get("limit_data").schema,
+    )
+
+    # industry_daily queried by industry_code
+    ind_p = tmp_path / "daily" / "industry_daily" / "2026.parquet"
+    ind_p.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "industry_code": ["801001.SI"],
+                "industry_name": ["农林牧渔"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "close": [3100.0],
+            }
+        ),
+        ind_p,
+        schema=TABLES.get("industry_daily").schema,
+    )
+
+    # index_weight with rebalance on 2025-12-31 and future rebalance on 2026-01-30
+    iw_p = tmp_path / "daily" / "index_weight" / "2025_2026.parquet"
+    iw_p.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "index_code": ["000300.SH", "000300.SH"],
+                "symbol": ["000001.SZ", "600519.SH"],
+                "date": pd.to_datetime(["2025-12-31", "2026-01-30"]),
+                "weight": [1.5, 5.0],
+            }
+        ),
+        iw_p,
+        schema=TABLES.get("index_weight").schema,
+    )
+
+    # equity_pledge in custom tmp_path (not global MARKET_DATA_DIR)
+    ep_p = tmp_path / "event" / "equity_pledge" / "2026.parquet"
+    ep_p.parent.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "announce_date": pd.to_datetime(["2026-01-05"]),
+                "pledge_ratio": [12.5],
+            }
+        ),
+        ep_p,
+        schema=TABLES.get("equity_pledge").schema,
+    )
+
+    ds = StorageDataSource(base_dir=str(tmp_path))
+    assert len(ds.get_limit_up_pool("2026-01-05")) == 1
+    assert len(ds.get_limit_up_pool("2026-01-05", pool_type="broken")) == 1
+    assert len(ds.get_limit_down_pool("2026-01-05")) == 1
+
+    ind_df = ds.get_industry_daily("801001.SI")
+    assert len(ind_df) == 1
+
+    # Querying 2026-01-15 must return PIT 2025-12-31 snapshot, NOT 2026-01-30 lookahead
+    iw_df = ds.get_index_weight("000300.SH", "2026-01-15")
+    assert len(iw_df) == 1
+    assert iw_df["symbol"].iloc[0] == "000001.SZ"
+
+    ep_df = ds.get_equity_pledge(symbol="000001.SZ", end_date="2026-01-10")
+    assert len(ep_df) == 1
+
+
+def test_session_pandas_read_daily_fast_missing_optional_cols(tmp_path: Path):
+    """Coarse stock_daily missing optional columns (e.g. turnover_rate) must not be silently skipped."""
+    table_dir = tmp_path / "daily" / "stock_daily"
+    table_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "open": [10.0],
+                "high": [11.0],
+                "low": [9.8],
+                "close": [10.5],
+                "volume": [1000.0],
+                "amount": [10500.0],
+            }
+        ),
+        table_dir / "2026.parquet",
+        schema={"date": "date"},
+    )
+    df = SessionDataSource._pandas_read_daily_fast(
+        table_dir,
+        symbols=["000001.SZ"],
+        columns=["symbol", "date", "open", "close", "turnover_rate", "adjust"],
+        lookback_start="2026-01-01",
+        end_date="2026-01-10",
+    )
+    assert len(df) == 1
+    assert float(df["close"].iloc[0]) == 10.5
+
+
+def test_panel_loader_adjust_none_with_adj_factor(tmp_path: Path):
+    """panel_loader computes adjusted forward returns when lake stores adjust='none' + adj_factor."""
+    from qdata.data.panel_loader import _add_forward_returns
+
+    sd_dir = tmp_path / "market_data" / "daily" / "stock_daily"
+    af_dir = tmp_path / "market_data" / "daily" / "adj_factor"
+    sd_dir.mkdir(parents=True)
+    af_dir.mkdir(parents=True)
+
+    # Stock splits 2-for-1 on day 2: raw close 20 -> 11, adj_factor 1.0 -> 2.0 => true return = 22/20 - 1 = +10%
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ", "000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05", "2026-01-06"]),
+                "close": [20.0, 11.0],
+                "adjust": ["none", "none"],
+            }
+        ),
+        sd_dir / "2026.parquet",
+        schema={"date": "date"},
+    )
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ", "000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05", "2026-01-06"]),
+                "adj_factor": [1.0, 2.0],
+            }
+        ),
+        af_dir / "2026.parquet",
+        schema={"date": "date"},
+    )
+
+    panel = pd.DataFrame(
+        {"symbol": ["000001.SZ"], "date": pd.to_datetime(["2026-01-05"])}
+    )
+    out = _add_forward_returns(
+        panel,
+        cache_root=tmp_path,
+        start_date="2026-01-05",
+        end_date="2026-01-05",
+        horizon=1,
+    )
+    assert abs(float(out["returns"].iloc[0]) - 0.10) < 1e-9
+
+
+def test_detect_and_fix_schema_drift_on_coarse_and_flat_files(tmp_path: Path):
+    """detect_schema_drift & fix_partition_schema detect and repair timestamp drift in coarse & flat files without clobbering multi-date rows."""
+    gdp_path = tmp_path / "macro" / "gdp_data.parquet"
+    gdp_path.parent.mkdir(parents=True)
+    # Deliberately write timestamp[ns] instead of date32
+    tbl = pa.Table.from_pandas(
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2025-03-31", "2025-06-30"]),
+                "gdp_yoy": [5.4, 5.2],
+            }
+        ),
+        preserve_index=False,
+    )
+    pq.write_table(tbl, gdp_path)
+
+    drift = detect_schema_drift("gdp_data", base_dir=str(tmp_path))
+    assert "gdp_data" in drift
+    assert "timestamp" in drift["gdp_data"]
+
+    fixed_rows = fix_partition_schema(
+        "gdp_data", "gdp_data", dry_run=False, base_dir=str(tmp_path)
+    )
+    assert fixed_rows == 2
+
+    # Drift cleared and both distinct dates preserved
+    assert detect_schema_drift("gdp_data", base_dir=str(tmp_path)) == {}
+    repaired = pd.read_parquet(gdp_path)
+    assert len(repaired) == 2
+    assert len(pd.to_datetime(repaired["date"]).dt.strftime("%Y-%m-%d").unique()) == 2

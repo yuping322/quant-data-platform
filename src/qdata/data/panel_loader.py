@@ -260,6 +260,46 @@ def _add_forward_returns(
                 f"ORDER BY symbol, date",
                 [start_date, fetch_end],
             ).fetchdf()
+            if close_df.empty:
+                # Real lakes (e.g. FullA) store raw adjust='none' + separate adj_factor table.
+                close_df = conn.execute(
+                    f"SELECT symbol, date, close FROM read_parquet([{path_list}], hive_partitioning=true, union_by_name=true) "
+                    f"WHERE close IS NOT NULL "
+                    f"AND (adjust IS NULL OR LOWER(CAST(adjust AS VARCHAR)) IN ('none', 'hfq', 'qfq', '')) "
+                    f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
+                    f"AND CAST(date AS DATE) <= CAST(? AS DATE) "
+                    f"ORDER BY symbol, date",
+                    [start_date, fetch_end],
+                ).fetchdf()
+                adj_dir = market_base.parent / "adj_factor"
+                if not close_df.empty and adj_dir.is_dir():
+                    adj_paths = [
+                        str(pf)
+                        for pf in sorted(adj_dir.rglob("*.parquet"))
+                        if is_valid_parquet_file(pf)
+                    ]
+                    if adj_paths:
+                        adj_list = ", ".join(
+                            f"'{p.replace(chr(39), chr(39) + chr(39))}'" for p in adj_paths
+                        )
+                        adj_df = conn.execute(
+                            f"SELECT symbol, date, adj_factor FROM read_parquet([{adj_list}], hive_partitioning=true, union_by_name=true) "
+                            f"WHERE adj_factor IS NOT NULL "
+                            f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
+                            f"AND CAST(date AS DATE) <= CAST(? AS DATE)",
+                            [start_date, fetch_end],
+                        ).fetchdf()
+                        if not adj_df.empty:
+                            close_df["date"] = pd.to_datetime(close_df["date"])
+                            adj_df["date"] = pd.to_datetime(adj_df["date"])
+                            adj_df = adj_df.drop_duplicates(subset=["symbol", "date"], keep="last")
+                            close_df = close_df.merge(
+                                adj_df[["symbol", "date", "adj_factor"]],
+                                on=["symbol", "date"],
+                                how="left",
+                            )
+                            close_df["close"] = close_df["close"] * close_df["adj_factor"].fillna(1.0)
+                            close_df = close_df.drop(columns=["adj_factor"])
         finally:
             conn.close()
 

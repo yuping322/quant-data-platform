@@ -171,17 +171,16 @@ class StoreManager:
             and schema_def.partition_by is not None
             and partition_value is not None
         ):
-            bucket_fname = self._partition.coarse_bucket_filename(
+            bucket_path = self._partition.resolve_coarse_bucket_path(
+                table,
                 schema_def.storage_layer,
                 schema_def.partition_by,
                 partition_value,
-                table=table,
             )
-            lock_key = f"{table}_{Path(bucket_fname).stem}"
+            lock_key = f"{table}_{bucket_path.stem}"
         else:
             lock_key = f"{table}_{partition_value or 'all'}"
-        lock_path = self._partition.lock_path(lock_key)
-        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
+        with self._lock_for(lock_key):
             file_path = self._staging_commit(
                 table,
                 data,
@@ -220,8 +219,7 @@ class StoreManager:
     def write_meta(self, table: str, data: pd.DataFrame) -> Path:
         schema_def = self._get_table_meta(table)
         lock_key = f"{table}_meta"
-        lock_path = self._partition.lock_path(lock_key)
-        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
+        with self._lock_for(lock_key):
             if schema_def is None:
                 enforce_quality_gate(data, table)
                 file_path = self._writer.write_meta(
@@ -272,6 +270,11 @@ class StoreManager:
 
             return CACHE_DIR / "temp"
         return self.base_dir
+
+    def _lock_for(self, lock_key: str) -> FileLock:
+        lock_base = self._runtime_lock_base()
+        lock_path = lock_base / "_locks" / f"{lock_key}.lock"
+        return FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=lock_base)
 
     def _runtime_audit_dir(self) -> Path:
         """Keep audit baselines on local filesystem when base_dir points to an external/cloud mount."""
@@ -334,10 +337,8 @@ class StoreManager:
             lock_key = f"{table}_{bucket_path.stem}"
         else:
             lock_key = f"{table}_{partition_value}"
-        lock_base = self._runtime_lock_base()
-        lock_path = lock_base / "_locks" / f"{lock_key}.lock"
         total = 0
-        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=lock_base):
+        with self._lock_for(lock_key):
             existing = self.read(
                 table,
                 where={partition_col: partition_value},
@@ -436,7 +437,12 @@ class StoreManager:
                         elif pd.api.types.is_string_dtype(existing["date"].dtype):
                             existing = existing.copy()
                             existing["date"] = pd.to_datetime(existing["date"])
-                merged = pd.concat([existing, data], ignore_index=True)
+                if existing.empty:
+                    merged = data.copy()
+                elif data.empty:
+                    merged = existing.copy()
+                else:
+                    merged = pd.concat([existing, data], ignore_index=True)
 
                 # 去重前：兼容旧的 __NULL__ 哨兵并清理 NaN PK
                 if pk is not None:
@@ -596,8 +602,7 @@ class StoreManager:
         )
 
         lock_key = f"{table}_meta"
-        lock_path = self._partition.lock_path(lock_key)
-        with FileLock(lock_path, timeout=FILE_LOCK_TIMEOUT, allowed_base=self.base_dir):
+        with self._lock_for(lock_key):
             existing = self.read(table)
             for col in schema_def.schema:
                 if col not in data.columns:
@@ -643,7 +648,12 @@ class StoreManager:
                             table,
                         )
 
-            merged = pd.concat([existing, data], ignore_index=True)
+            if existing.empty:
+                merged = data.copy()
+            elif data.empty:
+                merged = existing.copy()
+            else:
+                merged = pd.concat([existing, data], ignore_index=True)
 
             # 去重前：兼容旧的 __NULL__ 哨兵并清理 NaN PK
             if pk is not None:
@@ -715,8 +725,12 @@ class StoreManager:
             else partition_value
         )
 
+        resolved_layer, resolved_loc, is_flat = self._partition.resolve_table_location(
+            table, schema_def.storage_layer
+        )
         commit_df = data
         bucket_filename = "data.parquet"
+        resolved_bucket: Path | None = None
         if use_coarse:
             resolved_bucket = self._partition.resolve_coarse_bucket_path(
                 table, schema_def.storage_layer, partition_col, norm_pv
@@ -730,10 +744,8 @@ class StoreManager:
             else:
                 commit_df[partition_col] = str(norm_pv)
 
-            # Merge with other dates already stored in the same coarse bucket file
-            existing_bucket = (
-                self.base_dir / schema_def.storage_layer / table / bucket_filename
-            )
+            # Merge with other dates already stored in the same coarse/flat/fallback bucket file
+            existing_bucket = resolved_bucket
             if existing_bucket.exists():
                 try:
                     prev_df = pd.read_parquet(existing_bucket)
@@ -842,15 +854,30 @@ class StoreManager:
 
         # 3. Commit to final location: atomic rename
         if is_meta:
-            final_dir = self.base_dir / (schema_def.storage_layer or "meta") / table
-            final_name = "data.parquet"
+            if is_flat and resolved_loc is not None:
+                final_dir = resolved_loc.parent
+                final_name = resolved_loc.name
+            elif resolved_loc is not None:
+                from .parquet import is_valid_parquet_file
+
+                existing_files = sorted(
+                    f for f in resolved_loc.glob("*.parquet") if is_valid_parquet_file(f)
+                )
+                final_dir = resolved_loc
+                final_name = (
+                    existing_files[0].name if len(existing_files) == 1 else "data.parquet"
+                )
+            else:
+                final_dir = self.base_dir / (schema_def.storage_layer or "meta") / table
+                final_name = "data.parquet"
         elif use_coarse:
-            final_dir = self.base_dir / schema_def.storage_layer / table
-            final_name = bucket_filename
+            assert resolved_bucket is not None
+            final_dir = resolved_bucket.parent
+            final_name = resolved_bucket.name
         else:
             final_dir = self._partition.raw_partition_path(
                 table,
-                schema_def.storage_layer,
+                resolved_layer,
                 partition_col,
                 partition_value,
             )
@@ -858,10 +885,12 @@ class StoreManager:
 
         self._partition.ensure_dir(final_dir)
 
-        # Remove old .parquet files in final directory ONLY for non-coarse directories
-        if not use_coarse:
+        # Remove old .parquet files in final directory ONLY for dedicated non-coarse table/partition dirs
+        # (never unlink sibling flat files inside a shared layer directory such as macro/)
+        if not use_coarse and not is_flat:
             for old_file in final_dir.glob("*.parquet"):
-                old_file.unlink(missing_ok=True)
+                if old_file.name != final_name:
+                    old_file.unlink(missing_ok=True)
 
         # Atomic rename: staging → final (fallback to same-dir temp copy on EXDEV)
         final_path = final_dir / final_name
@@ -876,9 +905,9 @@ class StoreManager:
             staging_path.unlink(missing_ok=True)
 
         # Clean up legacy Hive directory for the same partition_value if we wrote coarse
-        if use_coarse:
+        if use_coarse and not is_flat:
             legacy_dir = self._partition.raw_partition_path(
-                table, schema_def.storage_layer, partition_col, norm_pv
+                table, resolved_layer, partition_col, norm_pv
             )
             if legacy_dir.exists() and legacy_dir != final_dir:
                 self._partition.remove_dir(legacy_dir)
@@ -935,7 +964,7 @@ class StoreManager:
         )
 
         # 读侧 schema 对齐：补分区键列 + 类型强转
-        df = self._align_read_schema(df, schema_def, where)
+        df = self._align_read_schema(df, schema_def, where, columns=columns)
 
         if df is not None and not df.empty:
             self._cache.put(cache_key, df.copy())
@@ -1093,15 +1122,21 @@ class StoreManager:
         if schema_def is None:
             raise ValueError(f"Unknown table: {table}")
 
-        _, resolved_dir, is_flat = self._partition.resolve_table_location(
+        resolved_layer, resolved_loc, is_flat = self._partition.resolve_table_location(
             table, schema_def.storage_layer
         )
-        if resolved_dir is None or is_flat:
-            table_dir = self.base_dir / schema_def.storage_layer / table
-        else:
-            table_dir = resolved_dir
-        if not table_dir.exists():
+        if resolved_loc is None:
             return {"table": table, "skipped": True, "reason": "not_found"}
+        if is_flat:
+            return {
+                "table": table,
+                "storage_layer": resolved_layer,
+                "before_files": 1,
+                "after_files": 1,
+                "skipped": True,
+                "reason": "flat_file",
+            }
+        table_dir = resolved_loc
 
         from .parquet import is_valid_parquet_file
 
@@ -1294,17 +1329,20 @@ class StoreManager:
                 df = self.read(table, where={partition_by: pv}, partition_value=pv)
                 for col in missing:
                     df[col] = pd.NA
-                self._writer.write(
-                    table=table,
-                    storage_layer=schema_def.storage_layer,
-                    data=df,
-                    partition_by=partition_by,
-                    partition_value=pv,
-                    schema=schema_def.schema,
-                    primary_key=schema_def.primary_key,
-                    skip_validation=True,
-                    preserve_extra=True,
-                )
+                if self._layout == "coarse":
+                    bucket_path = self._partition.resolve_coarse_bucket_path(
+                        table, schema_def.storage_layer, partition_by, pv
+                    )
+                    lock_key = f"{table}_{bucket_path.stem}"
+                else:
+                    lock_key = f"{table}_{pv}"
+                with self._lock_for(lock_key):
+                    self._staging_commit(
+                        table,
+                        df,
+                        schema_def,
+                        partition_value=pv,
+                    )
                 self._invalidate_cache(table)
 
         return {
@@ -1348,6 +1386,7 @@ class StoreManager:
     def _invalidate_cache(self, table: str):
         prefix = f"{CACHE_KEY_VERSION}:{table}:"
         count = self._cache.invalidate_prefix(prefix)
+        self._engine._clear_path_cache()
         logger.debug("Invalidated %d memory cache entries for table=%s", count, table)
 
     def clear_cache(self):
@@ -1359,20 +1398,28 @@ class StoreManager:
         df: pd.DataFrame,
         schema_def,
         where: dict[str, Any] | None = None,
+        columns: list[str] | None = None,
     ) -> pd.DataFrame:
         """读侧 schema 对齐：补缺失的分区键列 + 按注册类型强转。
 
         修复 23 张表跨分区 schema 不一致导致的 KeyError / NaN 扩散 /
-        dtype 隐式转换问题。
+        dtype 隐式转换问题。当调用方显式指定 ``columns`` 投影时，只对齐
+        请求列，不把未请求的 schema 列回填为 NaN。
         """
         if df is None or df.empty:
             return df if df is not None else pd.DataFrame()
 
         schema = schema_def.schema
         partition_by = schema_def.partition_by
+        col_filter = set(columns) if columns is not None else None
 
         # 注入缺失的分区键列
-        if partition_by and where and partition_by not in df.columns:
+        if (
+            partition_by
+            and where
+            and partition_by not in df.columns
+            and (col_filter is None or partition_by in col_filter)
+        ):
             val = where.get(partition_by)
             if isinstance(val, str):
                 df[partition_by] = val
@@ -1381,7 +1428,8 @@ class StoreManager:
         # 如 stock_valuation.pb_ratio 可从磁盘上的 pb 列恢复）
         from ..field_mapping import VALUATION_FIELD_ALIASES
 
-        for col in schema:
+        target_cols = [c for c in schema if col_filter is None or c in col_filter]
+        for col in target_cols:
             if col not in df.columns and col != partition_by:
                 alias_hit = next(
                     (

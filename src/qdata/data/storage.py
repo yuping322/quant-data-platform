@@ -807,7 +807,20 @@ class StorageDataSource(AbstractDataSource):
         where: dict = {"index_code": index_codes}
         if date:
             where["date"] = date
-        return self._manager.read("index_weight", where=where, order_by=["date DESC"])
+        df = self._manager.read("index_weight", where=where, order_by=["date DESC"])
+        if df.empty and date:
+            # Tushare index_weight is rebalanced monthly/semi-monthly; fall back to
+            # latest rebalance snapshot <= date (strict PIT, never lookahead).
+            pit_df = self._manager.read(
+                "index_weight",
+                where={"index_code": index_codes, "date": (None, date)},
+                order_by=["date DESC"],
+            )
+            if not pit_df.empty and "date" in pit_df.columns:
+                latest_dt = pd.to_datetime(pit_df["date"], errors="coerce").max()
+                if pd.notna(latest_dt):
+                    df = pit_df[pd.to_datetime(pit_df["date"], errors="coerce") == latest_dt]
+        return df
 
     def get_index_spot(self, symbol: str | None = None) -> pd.DataFrame:
         """指数实时行情快照（本地 Parquet 缓存）。
@@ -827,21 +840,23 @@ class StorageDataSource(AbstractDataSource):
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> pd.DataFrame:
-        date_where: dict[str, Any] = {}
-        if end_date:
-            date_where["date"] = (None, end_date)
-        if start_date:
-            date_where["date"] = (start_date, end_date) if end_date else (start_date, None)
-        df = self._manager.read(
-            "industry_daily",
-            where={"industry_name": industry_name, **date_where},
-            order_by=["date DESC"],
-        )
-        if df.empty:
+        date_filter = None
+        if start_date and end_date:
+            date_filter = (start_date, end_date)
+        elif end_date:
+            date_filter = (None, end_date)
+        elif start_date:
+            date_filter = (start_date, None)
+        where: dict[str, Any] = {"industry_name": industry_name}
+        if date_filter is not None:
+            where["date"] = date_filter
+        df = self._manager.read("industry_daily", where=where, order_by=["date DESC"])
+        if df.empty and industry_name:
+            code_where: dict[str, Any] = {"industry_code": industry_name}
+            if date_filter is not None:
+                code_where["date"] = date_filter
             df = self._manager.read(
-                "industry_daily",
-                where={"industry_code": industry_name, **date_where},
-                order_by=["date DESC"],
+                "industry_daily", where=code_where, order_by=["date DESC"]
             )
         if not df.empty:
             df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
@@ -1029,12 +1044,10 @@ class StorageDataSource(AbstractDataSource):
         df = self._manager.read("limit_data", where={"date": date})
         if df.empty:
             return df
-        wanted = (
-            ["z", "zb", "broken", "炸板"]
-            if str(pool_type or "").lower() in ("broken", "zb", "炸板")
-            else ["u", "up", "涨停", ""]
-        )
-        return df[df["limit_type"].fillna("").str.lower().isin(wanted)]
+        lt = df["limit_type"].fillna("").astype(str).str.strip().str.lower()
+        if str(pool_type).strip().lower() in ("broken", "zb", "zhaban", "z", "炸板"):
+            return df[lt.isin(["z", "zb", "broken", "炸板"])]
+        return df[lt.isin(["u", "up", "涨停", ""])]
 
     def get_limit_down_pool(self, date: str) -> pd.DataFrame:
         try:
@@ -1046,7 +1059,8 @@ class StorageDataSource(AbstractDataSource):
         df = self._manager.read("limit_data", where={"date": date})
         if df.empty:
             return df
-        return df[df["limit_type"].fillna("").str.lower().isin(["d", "down", "跌停", ""])]
+        lt = df["limit_type"].fillna("").astype(str).str.strip().str.lower()
+        return df[lt.isin(["d", "down", "跌停", ""])]
 
     def get_analyst_report(
         self, symbol=None, end_date=None, start_date=None, **kwargs
@@ -1132,7 +1146,12 @@ class StorageDataSource(AbstractDataSource):
             _add_symbol_where(where, symbol)
         if end_date:
             where["announce_date"] = (None, end_date)
-        df = _pd_read("equity_pledge", "announce_date", where)
+        df = _pd_read(
+            "equity_pledge",
+            "announce_date",
+            where,
+            base_dir=self._manager.base_dir,
+        )
         if df.empty:
             return df
         if "symbol" in df.columns:
@@ -1972,42 +1991,53 @@ def _norm_filter_value(col: pd.Series, value: Any) -> Any:
     return value
 
 
-def _pd_read(table_name: str, date_col: str, where: dict) -> pd.DataFrame:
+def _pd_read(
+    table_name: str,
+    date_col: str,
+    where: dict,
+    base_dir: str | Path | None = None,
+) -> pd.DataFrame:
     """Fallback pandas-based parquet read when DuckDB fails on corrupted files."""
     import datetime
     import glob
     import os
 
     from qdata.core.config import MARKET_DATA_DIR
+    from qdata.core.store.parquet import PartitionManager, is_valid_parquet_file
     from qdata.schemas import TABLES
 
     t = TABLES.get(table_name)
     if t is None:
         return pd.DataFrame()
-    base = MARKET_DATA_DIR / t.storage_layer / table_name
-    if not base.exists():
+    root = Path(base_dir) if base_dir is not None else MARKET_DATA_DIR
+    _, base, is_flat = PartitionManager(root).resolve_table_location(
+        table_name, t.storage_layer
+    )
+    if base is None or not base.exists():
         return pd.DataFrame()
-    from qdata.core.store.parquet import is_valid_parquet_file
 
     parts = []
-    coarse_files = sorted(
-        str(fp) for fp in base.glob("*.parquet") if is_valid_parquet_file(fp)
-    )
-    from pathlib import Path as _Path
-
-    dir_entries = [
-        (
-            d,
-            sorted(
-                p
-                for p in glob.glob(os.path.join(str(base), d, "*.parquet"))
-                if is_valid_parquet_file(_Path(p))
-            ),
+    if is_flat:
+        all_groups = [("", [str(base)])]
+    else:
+        coarse_files = sorted(
+            str(fp) for fp in base.glob("*.parquet") if is_valid_parquet_file(fp)
         )
-        for d in sorted(os.listdir(str(base)))
-        if os.path.isdir(os.path.join(str(base), d))
-    ]
-    all_groups = [("", coarse_files)] + dir_entries if coarse_files else dir_entries
+        from pathlib import Path as _Path
+
+        dir_entries = [
+            (
+                d,
+                sorted(
+                    p
+                    for p in glob.glob(os.path.join(str(base), d, "*.parquet"))
+                    if is_valid_parquet_file(_Path(p))
+                ),
+            )
+            for d in sorted(os.listdir(str(base)))
+            if os.path.isdir(os.path.join(str(base), d))
+        ]
+        all_groups = [("", coarse_files)] + dir_entries if coarse_files else dir_entries
     for _d, parq in all_groups:
         for pf in parq:
             try:

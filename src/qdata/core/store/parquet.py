@@ -90,7 +90,37 @@ def write_atomic_parquet(
         f"{target_path.suffix}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     )
     try:
-        table = pa.Table.from_pandas(data, preserve_index=False)
+        # Sanitize mixed-type object columns (e.g. datetime.date + str after coarse-bucket concat)
+        # before pa.Table.from_pandas() so Arrow conversion never crashes on mixed object columns.
+        sanitized = None
+        for col_name in data.columns:
+            ser = data[col_name]
+            if ser.dtype == object:
+                non_null = ser.dropna()
+                if not non_null.empty:
+                    types = {type(v) for v in non_null}
+                    if len(types) > 1:
+                        if sanitized is None:
+                            sanitized = data.copy()
+                        expected = schema.get(col_name) if schema else None
+                        is_date_like = (
+                            expected in ("date", "datetime")
+                            or col_name == "date"
+                            or col_name.endswith("_date")
+                        )
+                        if is_date_like:
+                            parsed = pd.to_datetime(ser, errors="coerce")
+                            if parsed.notna().sum() >= non_null.shape[0]:
+                                sanitized[col_name] = parsed
+                                continue
+                        sanitized[col_name] = ser.map(
+                            lambda v: v.strftime("%Y-%m-%d")
+                            if hasattr(v, "strftime")
+                            else (None if pd.isna(v) else str(v))
+                        )
+        table = pa.Table.from_pandas(
+            sanitized if sanitized is not None else data, preserve_index=False
+        )
 
         # Normalize large_string → string for cross-partition schema consistency
         # Also normalize null → string for columns required as string by schema

@@ -79,9 +79,10 @@ def _write_to_cache(table: str, date: str, df: pd.DataFrame) -> None:
 
     schema_def = _TABLES.get(table)
     schema_map = dict(schema_def.schema) if schema_def is not None else {"date": "date"}
+    storage_layer = (schema_def.storage_layer if schema_def is not None else None) or "daily"
     pm = PartitionManager(MARKET_DATA_DIR)
-    if pm.has_coarse_layout(table, "daily"):
-        bucket = pm.resolve_coarse_bucket_path(table, "daily", "date", date)
+    if pm.has_coarse_layout(table, storage_layer):
+        bucket = pm.resolve_coarse_bucket_path(table, storage_layer, "date", date)
         bucket.parent.mkdir(parents=True, exist_ok=True)
         out_df = df.copy()
         if "date" not in out_df.columns:
@@ -92,10 +93,12 @@ def _write_to_cache(table: str, date: str, df: pd.DataFrame) -> None:
             if "date" in existing.columns:
                 existing["date"] = pd.to_datetime(existing["date"], errors="coerce")
                 existing = existing[existing["date"].dt.strftime("%Y-%m-%d") != date[:10]]
-            out_df = pd.concat([existing, out_df], ignore_index=True)
+            if not existing.empty:
+                out_df = pd.concat([existing, out_df], ignore_index=True)
         write_atomic_parquet(out_df, bucket, schema=schema_map)
         return
-    target = MARKET_DATA_DIR / "daily" / table / f"date={date}"
+    resolved_layer, _, _ = pm.resolve_table_location(table, storage_layer)
+    target = MARKET_DATA_DIR / resolved_layer / table / f"date={date}"
     target.mkdir(parents=True, exist_ok=True)
     write_atomic_parquet(df, target / "data.parquet", schema=schema_map)
 
@@ -163,18 +166,22 @@ def load_event_panel(  # noqa: C901
     Returns:
         DataFrame 包含 date, symbol, <columns>；无可读数据时返回 None
     """
-    base = MARKET_DATA_DIR / "daily" / subdir
-    if not base.exists():
-        alt = MARKET_DATA_DIR / "event" / subdir
-        if alt.exists():
-            base = alt
-        else:
-            return None
+    from qdata.core.store.parquet import PartitionManager, is_valid_parquet_file  # noqa: PLC0415
 
-    from qdata.core.store.parquet import is_valid_parquet_file  # noqa: PLC0415
+    _, loc, is_flat = PartitionManager(MARKET_DATA_DIR).resolve_table_location(
+        subdir, "daily"
+    )
+    if loc is None or not loc.exists():
+        return None
 
-    coarse_files = sorted(f for f in base.glob("*.parquet") if is_valid_parquet_file(f))
-    dirs = sorted(d for d in base.glob("date=*"))
+    if is_flat:
+        coarse_files = [loc] if is_valid_parquet_file(loc) else []
+        dirs = []
+    else:
+        coarse_files = sorted(
+            f for f in loc.glob("*.parquet") if is_valid_parquet_file(f)
+        )
+        dirs = sorted(d for d in loc.glob("date=*"))
     if start_date:
         dirs = [d for d in dirs if d.name.split("=")[1] >= start_date]
     if end_date:

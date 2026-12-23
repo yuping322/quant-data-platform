@@ -623,11 +623,20 @@ class SessionDataSource:
         coarse_cols = list(columns) if columns else None
         if coarse_cols and "date" not in coarse_cols:
             coarse_cols = ["date", *coarse_cols]
+        import pyarrow.parquet as pq
+
         for f in sorted(table_dir.glob("*.parquet")):
             if not is_valid_parquet_file(f):
                 continue
             try:
-                df = pd.read_parquet(f, columns=coarse_cols)
+                if coarse_cols is not None:
+                    avail = set(pq.ParquetFile(f).schema_arrow.names)
+                    read_c = [c for c in coarse_cols if c in avail]
+                    if not read_c:
+                        continue
+                else:
+                    read_c = None
+                df = pd.read_parquet(f, columns=read_c)
                 if df.empty:
                     continue
                 if "date" in df.columns:

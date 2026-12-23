@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import pandas as pd
 
@@ -256,35 +255,51 @@ def detect_schema_drift(
     partition_by = schema_def.partition_by or "date"
     storage_layer = schema_def.storage_layer or "daily"
 
-    partition_path = manager._partition.raw_partition_path(
-        table_name, storage_layer, partition_by
+    from qdata.core.store.parquet import is_valid_parquet_file
+
+    _, loc, is_flat = manager._partition.resolve_table_location(
+        table_name, storage_layer
     )
-    if not partition_path.exists():
+    if loc is None or not loc.exists():
         return {}
 
     drift: dict[str, str] = {}
 
-    for partition_dir in sorted(partition_path.iterdir()):
+    def _check_file(key: str, fp) -> None:
+        try:
+            pf = pq.ParquetFile(fp)
+        except Exception:
+            return
+        if partition_by not in pf.schema_arrow.names:
+            drift[key] = "(missing)"
+            return
+        dt_type = str(pf.schema_arrow.field(partition_by).type)
+        if "date32" not in dt_type:
+            drift[key] = dt_type
+
+    if is_flat:
+        if is_valid_parquet_file(loc):
+            _check_file(loc.stem, loc)
+        return drift
+
+    for cf in sorted(f for f in loc.glob("*.parquet") if is_valid_parquet_file(f)):
+        _check_file(cf.stem, cf)
+
+    for partition_dir in sorted(loc.iterdir()):
         if not partition_dir.is_dir():
             continue
-        parquet_files = list(partition_dir.glob("*.parquet"))
+        parquet_files = sorted(
+            f for f in partition_dir.glob("*.parquet") if is_valid_parquet_file(f)
+        )
         if not parquet_files:
             continue
 
-        pv = partition_dir.name.split("=", 1)[1] if "=" in partition_dir.name else partition_dir.name
-        try:
-            pf = pq.ParquetFile(parquet_files[0])
-        except Exception:
-            continue
-
-        if partition_by not in pf.schema_arrow.names:
-            # Missing partition column entirely → drift
-            drift[pv] = "(missing)"
-            continue
-
-        dt_type = str(pf.schema_arrow.field(partition_by).type)
-        if "date32" not in dt_type:
-            drift[pv] = dt_type
+        pv = (
+            partition_dir.name.split("=", 1)[1]
+            if "=" in partition_dir.name
+            else partition_dir.name
+        )
+        _check_file(pv, parquet_files[0])
 
     return drift
 
@@ -315,13 +330,31 @@ def fix_partition_schema(
     partition_by = schema_def.partition_by or "date"
     storage_layer = schema_def.storage_layer or "daily"
 
-    partition_path = manager._partition.raw_partition_path(
-        table_name, storage_layer, partition_by, partition_value
+    from qdata.core.store.parquet import is_valid_parquet_file
+
+    _, loc, is_flat = manager._partition.resolve_table_location(
+        table_name, storage_layer
     )
-    if not partition_path.exists():
+    if loc is None or not loc.exists():
         return 0
 
-    parquet_files = list(partition_path.glob("*.parquet"))
+    parquet_files: list[Path] = []
+    if is_flat:
+        parquet_files = [loc] if is_valid_parquet_file(loc) else []
+    else:
+        hive_dir = loc / f"{partition_by}={partition_value}"
+        if hive_dir.is_dir():
+            parquet_files = sorted(
+                f for f in hive_dir.glob("*.parquet") if is_valid_parquet_file(f)
+            )
+        if not parquet_files:
+            direct_coarse = loc / f"{partition_value}.parquet"
+            if is_valid_parquet_file(direct_coarse):
+                parquet_files = [direct_coarse]
+        if not parquet_files:
+            parquet_files = manager._partition.list_partition_files(
+                table_name, storage_layer, partition_by, partition_value
+            )
     if not parquet_files:
         return 0
 
@@ -346,6 +379,22 @@ def fix_partition_schema(
 
     if dry_run:
         return len(df)
+
+    # Coarse/flat multi-date files must be rewritten in place to preserve per-row dates
+    target_fp = parquet_files[0]
+    is_coarse_target = is_flat or target_fp.parent == loc
+    if is_coarse_target:
+        from qdata.core.store.parquet import write_atomic_parquet
+
+        prepared = normalize_for_storage(
+            df,
+            schema=schema_def.schema,
+            primary_key=schema_def.primary_key,
+            preserve_extra=True,
+        )
+        write_atomic_parquet(prepared, target_fp, schema=schema_def.schema)
+        manager._invalidate_cache(table_name)
+        return len(prepared)
 
     # Write through the full pipeline: normalize_for_storage() → AtomicWriter → write_atomic_parquet()
     rows = write_aligned(table_name, df, partition_value=partition_value, base_dir=base_dir)
