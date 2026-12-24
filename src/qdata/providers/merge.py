@@ -139,6 +139,8 @@ def merge_sources(
                     )
             gap = merged[col].isna() & merged[other].notna()
             if gap.any():
+                if merged[col].dtype != merged[other].dtype:
+                    merged[col] = merged[col].astype(object)
                 merged.loc[gap, col] = merged.loc[gap, other]
                 filled.append(
                     pd.DataFrame(
@@ -177,7 +179,9 @@ def _field_state(
     )
     melted["source_id"] = melted["field"].map(origin)
     if filled:
-        overrides = pd.concat(filled, ignore_index=True)
+        overrides = pd.concat(filled, ignore_index=True).drop_duplicates(
+            [*primary_key, "field"], keep="first"
+        )
         melted = melted.merge(
             overrides.rename(columns={"source_id": "_filled_source"}),
             on=[*primary_key, "field"],

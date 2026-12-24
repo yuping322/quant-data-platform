@@ -163,6 +163,14 @@ class CanonicalStore:
             # A previous crash can leave a partial directory here.  It is not a
             # published version (no commit marker), so replacing it is safe and
             # is the only way a retry can heal the partition.
+            if self.is_complete(final):
+                return {
+                    "version_id": version_id,
+                    "path": str(final),
+                    "data_path": str(final / "data.parquet"),
+                    "checksum": checksum,
+                    "materialization_id": materialization_id,
+                }
             if final.exists():
                 shutil.rmtree(final, ignore_errors=True)
             try:
@@ -212,12 +220,16 @@ class CanonicalStore:
                 if columns:
                     import pyarrow.parquet as pq
 
-                    available = set(pq.ParquetFile(data_file).schema.names)
+                    pf = pq.ParquetFile(data_file)
+                    available = set(pf.schema_arrow.names)
                     wanted = [c for c in columns if c in available]
-                    frames.append(pd.read_parquet(data_file, columns=wanted or None))
+                    if wanted:
+                        frames.append(pd.read_parquet(data_file, columns=wanted))
+                    else:
+                        frames.append(pd.DataFrame(index=range(pf.metadata.num_rows)))
                 else:
                     frames.append(pd.read_parquet(data_file))
-            except (OSError, ValueError) as exc:  # corrupt payload is a gap, not a crash
+            except Exception as exc:  # corrupt payload is a gap, not a crash
                 missing.append(f"{version_dir}: {exc}")
         frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         return ReadResult(frame=frame, missing=tuple(missing))

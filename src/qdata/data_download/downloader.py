@@ -132,7 +132,9 @@ class DataDownloader:
             下载结果统计
         """
         # Store user-specified overrides for use in _stage_to_fetch_kwargs
-        self._user_symbols = set(symbols.split(",")) if symbols else None
+        self._user_symbols = (
+            {s.strip() for s in symbols.split(",") if s.strip()} if symbols else None
+        )
         self._user_start_date = start_date
         self._user_end_date = end_date
         self._user_force = force

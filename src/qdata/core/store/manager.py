@@ -601,9 +601,14 @@ class StoreManager:
             primary_key=schema_def.primary_key,
         )
 
+        data = data.copy()
         lock_key = f"{table}_meta"
         with self._lock_for(lock_key):
-            existing = self.read(table)
+            existing = self._engine.query(
+                table=table,
+                storage_layer=schema_def.storage_layer,
+                partition_by=schema_def.partition_by,
+            )
             for col in schema_def.schema:
                 if col not in data.columns:
                     data[col] = None
@@ -648,6 +653,8 @@ class StoreManager:
                             table,
                         )
 
+            if not existing.empty and not data.empty:
+                _align_pk_dtypes(existing, data, pk, schema_def.schema)
             if existing.empty:
                 merged = data.copy()
             elif data.empty:

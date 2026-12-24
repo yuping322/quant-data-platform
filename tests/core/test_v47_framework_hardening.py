@@ -954,3 +954,64 @@ def test_round10_partition_listing_mtime_and_atomic_raw(tmp_path: Path) -> None:
     )
     assert manifest["row_count"] == 2
     assert Path(manifest["path"]).is_file()
+
+
+def test_round11_catalog_canonical_merge_and_meta_upsert(tmp_path: Path) -> None:
+    """Round 11: CanonicalStore column-projection & corrupt-file handling,
+    merge_sources cross-dtype gap fill, DataDownloader symbol whitespace strip,
+    and StoreManager._upsert_write_meta fresh-disk read + PK alignment."""
+    from qdata.providers.merge import merge_sources
+    from qdata.providers.spi import ProviderBinding
+    from qdata.storage.canonical import CanonicalStore
+
+    # 1. CanonicalStore.read_paths with zero-overlap columns must NOT read all columns
+    cstore = CanonicalStore(tmp_path / "can")
+    res_meta = cstore.write_version(
+        "stock_daily",
+        "2026-01-02",
+        pd.DataFrame({"symbol": ["000001.SZ"], "close": [10.5]}),
+    )
+    rr = cstore.read_paths([res_meta["path"]], columns=("nonexistent_col",))
+    assert not rr.missing
+    assert list(rr.frame.columns) == []
+    assert len(rr.frame) == 1
+
+    # 2. merge_sources fills all-NaN numeric/object column with string from supplement source
+    b1 = ProviderBinding(
+        source_id="auth",
+        dataset="stock_daily",
+        provider_family="tushare",
+        upstream="ts",
+        endpoint="daily",
+        role="authoritative",
+        priority=1,
+    )
+    b2 = ProviderBinding(
+        source_id="supp",
+        dataset="stock_daily",
+        provider_family="akshare",
+        upstream="ak",
+        endpoint="daily",
+        role="supplement",
+        priority=2,
+    )
+    f1 = pd.DataFrame({"symbol": ["000001.SZ"], "note": [float("nan")]})
+    f2 = pd.DataFrame({"symbol": ["000001.SZ"], "note": ["filled_str"]})
+    mres = merge_sources([(b1, f1), (b2, f2)], primary_key=("symbol",))
+    assert mres.data.loc[0, "note"] == "filled_str"
+
+    # 3. _upsert_write_meta reads fresh disk state bypassing stale LRU cache & doesn't mutate caller df
+    sm1 = StoreManager(tmp_path / "lake", table_registry=TABLES)
+    sm2 = StoreManager(tmp_path / "lake", table_registry=TABLES)
+    df1 = pd.DataFrame({"symbol": ["000001.SZ"], "fetch_date": ["2026-01-02"], "name": ["平安银行"]})
+    sm1.upsert_write_meta("stock_info", df1)
+    assert len(sm1.read("stock_info")) == 1  # populates sm1 LRU cache
+    # Concurrent writer sm2 adds a second row directly to disk
+    sm2.upsert_write_meta("stock_info", pd.DataFrame({"symbol": ["600000.SH"], "fetch_date": ["2026-01-02"], "name": ["浦发银行"]}))
+    # sm1 upserts a third row — must NOT clobber sm2's row via stale LRU cache!
+    df3 = pd.DataFrame({"symbol": ["000002.SZ"], "fetch_date": ["2026-01-02"], "name": ["万科A"]})
+    orig_cols = list(df3.columns)
+    sm1.upsert_write_meta("stock_info", df3)
+    assert list(df3.columns) == orig_cols  # caller df not mutated
+    final_meta = sm1.read("stock_info")
+    assert set(final_meta["symbol"]) == {"000001.SZ", "600000.SH", "000002.SZ"}

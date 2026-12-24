@@ -45,12 +45,13 @@ class Catalog:
         self.catalog_dir.mkdir(parents=True, exist_ok=True)
         if read_only:
             return
-        with self._connect() as conn:
-            conn.execute(CATALOG_DDL)
-            conn.execute(
-                "INSERT INTO current_snapshot(singleton, snapshot_id) VALUES (TRUE, NULL)"
-                " ON CONFLICT(singleton) DO NOTHING"
-            )
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute(CATALOG_DDL)
+                conn.execute(
+                    "INSERT INTO current_snapshot(singleton, snapshot_id) VALUES (TRUE, NULL)"
+                    " ON CONFLICT(singleton) DO NOTHING"
+                )
 
     # ---------------------------------------------------------------- plumbing
 
