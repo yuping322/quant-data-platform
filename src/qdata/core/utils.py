@@ -622,13 +622,22 @@ def trading_days(start: str, end: str) -> list[str]:
             / "stock_daily"
         )
         if base.exists():
-            with duckdb.connect() as con:
-                rows = con.execute(
-                    "SELECT DISTINCT date::VARCHAR FROM read_parquet(?) WHERE date >= ? AND date <= ? ORDER BY date",
-                    [str(base / "**" / "*.parquet"), start, end],
-                ).fetchall()
-            if rows:
-                return [r[0] for r in rows]
+            from qdata.core.store.duckdb import build_parquet_from_clause
+            from qdata.core.store.parquet import is_valid_parquet_file
+
+            files = sorted(p for p in base.rglob("*.parquet") if is_valid_parquet_file(p))
+            if files:
+                from_clause = build_parquet_from_clause(
+                    files, hive_partitioning=True, union_by_name=True
+                )
+                with duckdb.connect() as con:
+                    # ruff: noqa: S608
+                    rows = con.execute(
+                        f"SELECT DISTINCT date::VARCHAR FROM {from_clause} WHERE date >= ? AND date <= ? ORDER BY date",
+                        [start, end],
+                    ).fetchall()
+                if rows:
+                    return [r[0] for r in rows]
     except Exception:
         pass
     days: list[str] = []

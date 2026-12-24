@@ -83,6 +83,46 @@ def _infer_schema_from_path(path: "Path") -> dict[str, str] | None:
     return _resolve_table_schema(table)
 
 
+def build_parquet_from_clause(
+    paths: list[Path | str],
+    *,
+    hive_partitioning: bool = True,
+    union_by_name: bool = True,
+    resolve_fn=None,
+) -> str:
+    """Build a DuckDB FROM clause safe for coarse, Hive, or mixed dual-layout path lists.
+
+    DuckDB raises ``BinderException: Hive partition mismatch`` when a single
+    ``read_parquet([...], hive_partitioning=true)`` mixes top-level coarse shards
+    (e.g. ``2025.parquet``) with Hive-partitioned files (e.g. ``date=2026-01-05/data.parquet``).
+    Splitting mixed lists into ``UNION ALL BY NAME`` prevents crashes platform-wide.
+    """
+    ub = "true" if union_by_name else "false"
+    path_objs = [Path(p) for p in paths]
+
+    def _fmt(ps: list[Path]) -> str:
+        out = []
+        for x in ps:
+            s = resolve_fn(x) if resolve_fn is not None else str(x.resolve())
+            out.append("'" + s.replace("'", "''") + "'")
+        return ", ".join(out)
+
+    if not hive_partitioning:
+        return f"read_parquet([{_fmt(path_objs)}], hive_partitioning=false, union_by_name={ub})"
+
+    hive_paths = [p for p in path_objs if "=" in p.parent.name]
+    coarse_paths = [p for p in path_objs if "=" not in p.parent.name]
+    if hive_paths and coarse_paths:
+        return (
+            f"(SELECT * FROM read_parquet([{_fmt(coarse_paths)}], hive_partitioning=false, union_by_name={ub}) "
+            f"UNION ALL BY NAME "
+            f"SELECT * FROM read_parquet([{_fmt(hive_paths)}], hive_partitioning=true, union_by_name={ub}))"
+        )
+    if hive_paths:
+        return f"read_parquet([{_fmt(hive_paths)}], hive_partitioning=true, union_by_name={ub})"
+    return f"read_parquet([{_fmt(coarse_paths)}], hive_partitioning=false, union_by_name={ub})"
+
+
 class DuckDBEngine:
     _path_cache: ClassVar[dict[str, str]] = {}
     _path_cache_lock = threading.Lock()
@@ -232,10 +272,10 @@ class DuckDBEngine:
             return pd.DataFrame()
 
         cols = ", ".join(columns) if columns else "*"
-        files_str = ", ".join(
-            "'" + str(f).replace("'", "''") + "'" for f in parquet_files
+        from_clause = self._build_from_clause(
+            parquet_files, hive_partitioning=True, union_by_name=True
         )
-        sql = f"SELECT {cols} FROM read_parquet([{files_str}], union_by_name=true)"
+        sql = f"SELECT {cols} FROM {from_clause}"
 
         conditions = []
         if symbol:
@@ -260,6 +300,20 @@ class DuckDBEngine:
             col_set = set(columns)
             schema = {k: v for k, v in schema.items() if k in col_set}
         return compat_after_read(self._execute(sql), schema=schema)
+
+    def _build_from_clause(
+        self,
+        paths: list[Path],
+        *,
+        hive_partitioning: bool = True,
+        union_by_name: bool = True,
+    ) -> str:
+        return build_parquet_from_clause(
+            paths,
+            hive_partitioning=hive_partitioning,
+            union_by_name=union_by_name,
+            resolve_fn=self._resolve_cached,
+        )
 
     def query_by_paths(
         self,
@@ -290,25 +344,9 @@ class DuckDBEngine:
             return pd.DataFrame()
 
         where_clause = self._build_where_clause(where) if where else ""
-        hive_paths = [p for p in paths if "=" in p.parent.name]
-        coarse_paths = [p for p in paths if "=" not in p.parent.name]
-
-        def _fmt_paths(ps: list[Path]) -> str:
-            return ", ".join(
-                f"'{self._resolve_cached(x).replace(chr(39), chr(39) + chr(39))}'"
-                for x in ps
-            )
-
-        if hive_paths and coarse_paths:
-            from_clause = (
-                f"(SELECT * FROM read_parquet([{_fmt_paths(coarse_paths)}], hive_partitioning=false, union_by_name=true) "
-                f"UNION ALL BY NAME "
-                f"SELECT * FROM read_parquet([{_fmt_paths(hive_paths)}], hive_partitioning=true, union_by_name=true))"
-            )
-        elif hive_paths:
-            from_clause = f"read_parquet([{_fmt_paths(hive_paths)}], hive_partitioning=true, union_by_name=true)"
-        else:
-            from_clause = f"read_parquet([{_fmt_paths(coarse_paths)}], hive_partitioning=false, union_by_name=true)"
+        from_clause = self._build_from_clause(
+            paths, hive_partitioning=True, union_by_name=True
+        )
 
         def _build_sql(select_cols: list[str] | None) -> str:
             q = f"SELECT {', '.join(select_cols) if select_cols else '*'} FROM {from_clause}"
@@ -478,12 +516,16 @@ class DuckDBEngine:
                     formatted_values = ", ".join(
                         self._fmt(v) for v in value if v is not None
                     )
-                    conditions.append(f"{key} IN ({formatted_values})")
-            elif isinstance(value, list):
+                    conditions.append(
+                        f"{key} IN ({formatted_values})" if formatted_values else "1 = 0"
+                    )
+            elif isinstance(value, (list, tuple, set)):
                 formatted_values = ", ".join(
                     self._fmt(v) for v in value if v is not None
                 )
-                conditions.append(f"{key} IN ({formatted_values})")
+                conditions.append(
+                    f"{key} IN ({formatted_values})" if formatted_values else "1 = 0"
+                )
             else:
                 conditions.append(f"{key} = {self._fmt(value)}")
         return " AND ".join(conditions)
@@ -544,24 +586,31 @@ class DuckDBEngine:
                         except OSError:
                             pass
                     parts.append(f)
+        # Include top-level coarse shards alongside any Hive partitions (dual-layout safe)
+        if table_path.is_dir():
+            for cf in sorted(table_path.glob("*.parquet")):
+                if not is_valid_parquet_file(cf) or "part_remaining" in cf.name:
+                    continue
+                if skip_recent_seconds > 0:
+                    try:
+                        if now - os.path.getmtime(str(cf)) < skip_recent_seconds:
+                            continue
+                    except OSError:
+                        pass
+                if cf not in parts:
+                    parts.append(cf)
         if not parts:
-            # Fallback when Hive partitions not found
-            flat = table_path / "data.parquet"
-            if flat.exists():
-                parts.append(flat)
-                logger.info("_discover_files fallback: flat %s", flat)
-            else:
-                fallback = sorted(
-                    p for p in table_path.rglob("*.parquet") if is_valid_parquet_file(p)
+            fallback = sorted(
+                p for p in table_path.rglob("*.parquet") if is_valid_parquet_file(p)
+            )
+            if fallback:
+                logger.warning(
+                    "_discover_files found 0 Hive/coarse partitions, "
+                    "falling back to rglob: %d files in %s",
+                    len(fallback), table_path,
                 )
-                if fallback:
-                    logger.warning(
-                        "_discover_files found 0 Hive partitions, "
-                        "falling back to rglob: %d files in %s",
-                        len(fallback), table_path,
-                    )
-                    parts = fallback
-        return parts
+                parts = fallback
+        return sorted(parts)
 
     def _execute_with_retry(
         self, sql: str, max_retries: int = 1, delay: float = 1.0, timeout: int = 300
@@ -703,17 +752,12 @@ class DuckDBEngine:
             )
         cols = ", ".join(columns) if columns else "*"
 
-        hp = "true" if hive_partitioning else "false"
-        ub = "true" if union_by_name else "false"
-        paths_str = ", ".join(
-            f"'{self._resolve_cached(p).replace(chr(39), chr(39) + chr(39))}'"
-            for p in paths
+        from_clause = self._build_from_clause(
+            paths,
+            hive_partitioning=hive_partitioning,
+            union_by_name=union_by_name,
         )
-
-        sql = (
-            f"SELECT {cols} FROM read_parquet([{paths_str}], "
-            f"hive_partitioning={hp}, union_by_name={ub})"
-        )
+        sql = f"SELECT {cols} FROM {from_clause}"
         conditions = []
         # ── Partition-filtered paths: skip redundant date_col WHERE ──
         # When all parquet files live under hive partition directories
@@ -737,16 +781,29 @@ class DuckDBEngine:
         elif date_end:
             conditions.append(f"{date_col} <= {self._fmt(date_end)}")
         if symbols:
-            conditions.append(f"{symbol_col} IN ({sym_list})")
+            if sym_list:
+                lhs = (
+                    f"UPPER({symbol_col})"
+                    if (expand_symbol and len(symbols) > 500)
+                    else symbol_col
+                )
+                conditions.append(f"{lhs} IN ({sym_list})")
+            else:
+                conditions.append("1 = 0")
         if extra_where:
             conditions.append(extra_where.strip())
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
         sql += f" ORDER BY {symbol_col}, {date_col}"
 
+        table_key = table.split("/", 1)[-1] if "/" in table else table
+        schema = _resolve_table_schema(table_key)
+        if schema is not None and columns:
+            col_set = set(columns)
+            schema = {k: v for k, v in schema.items() if k in col_set}
         return compat_after_read(
             self._execute_with_retry(sql, max_retries=max_retries, timeout=timeout),
-            schema=_resolve_table_schema(table),
+            schema=schema,
         )
 
     def __enter__(self):
@@ -762,4 +819,4 @@ class DuckDBEngine:
             self._local.conn = None
 
 
-__all__ = ["DuckDBEngine"]
+__all__ = ["DuckDBEngine", "build_parquet_from_clause"]

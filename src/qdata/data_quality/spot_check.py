@@ -172,6 +172,8 @@ def spot_check_index_coverage(
                     read_errors.append(f"{p.name}: {exc}")
         else:
             for p in list_table_parquet_files(daily_dir):
+                if "=" in p.parent.name:
+                    continue
                 try:
                     df = pd.read_parquet(p, columns=["symbol", "date"])
                     ds = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")

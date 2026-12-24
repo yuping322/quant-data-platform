@@ -31,7 +31,6 @@ from qdata.core.symbols import (
     CACHE_DIR,
     MARKET_DATA_DIR,
     STOCK_POOL_CONFIG,
-    _escape_sql_str,
     _get_symbols_with_data,
     _read_all_symbols_txt,
 )
@@ -133,20 +132,27 @@ def _filter_by_market_cap(
     """
     if not symbols:
         return []
-    from qdata.core.store.parquet import is_valid_parquet_file
+    from qdata.core.store.duckdb import build_parquet_from_clause
+    from qdata.core.store.parquet import PartitionManager, is_valid_parquet_file
 
-    val_dir = MARKET_DATA_DIR / "daily" / "stock_valuation"
+    _, val_loc, _ = PartitionManager(MARKET_DATA_DIR).resolve_table_location("stock_valuation", "daily")
+    val_dir = val_loc if val_loc is not None else (MARKET_DATA_DIR / "daily" / "stock_valuation")
     partition_dir = val_dir / f"date={date}"
     is_coarse = False
-    if partition_dir.exists():
-        parquet_files = sorted(
-            p for p in partition_dir.glob("*.parquet") if is_valid_parquet_file(p)
-        )
-    else:
-        parquet_files = sorted(
-            p for p in val_dir.glob("*.parquet") if is_valid_parquet_file(p)
-        )
+    parquet_files: list[Path] = []
+    if val_dir.is_file() and is_valid_parquet_file(val_dir):
+        parquet_files = [val_dir]
         is_coarse = True
+    else:
+        if partition_dir.exists():
+            parquet_files = sorted(
+                p for p in partition_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
+        if not parquet_files:
+            parquet_files = sorted(
+                p for p in val_dir.glob("*.parquet") if is_valid_parquet_file(p)
+            )
+            is_coarse = True
     if not parquet_files:
         logger.warning(
             "Valuation data not found in %s, skipping market-cap filter",
@@ -157,10 +163,9 @@ def _filter_by_market_cap(
     con = duckdb.connect()
     try:
         placeholders = ", ".join("?" for _ in symbols)
-        paths_str = ", ".join(
-            f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in parquet_files
+        _tbl = build_parquet_from_clause(
+            parquet_files, hive_partitioning=not is_coarse, union_by_name=True
         )
-        _tbl = f"read_parquet([{paths_str}], union_by_name=true)"
         _cond = f"symbol IN ({placeholders})"
         params: list = [*symbols]
         if is_coarse:

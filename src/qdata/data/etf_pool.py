@@ -160,7 +160,9 @@ def load_etf_panel(
     files = sorted(p for p in etf_dir.rglob("*.parquet") if is_valid_parquet_file(p))
     if not files:
         return pd.DataFrame()
-    paths_str = ", ".join(f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in files)
+    from qdata.core.store.duckdb import build_parquet_from_clause
+
+    etf_from = build_parquet_from_clause(files, hive_partitioning=True, union_by_name=True)
     placeholders = ", ".join("?" for _ in symbols)
     sym_params = [s.upper() for s in symbols]
 
@@ -168,7 +170,7 @@ def load_etf_panel(
     try:
         rows = con.execute(
             f"SELECT etf_code AS symbol, date, {col_list} "
-            f"FROM read_parquet([{paths_str}], union_by_name=True) "
+            f"FROM {etf_from} "
             f"WHERE UPPER(etf_code) IN ({placeholders}) "
             f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
             f"AND CAST(date AS DATE) <= CAST(? AS DATE)",
@@ -209,7 +211,9 @@ def load_etf_close_panel(
     files = sorted(p for p in etf_dir.rglob("*.parquet") if is_valid_parquet_file(p))
     if not files:
         return pd.DataFrame()
-    paths_str = ", ".join(f"'{str(p).replace(chr(39), chr(39) + chr(39))}'" for p in files)
+    from qdata.core.store.duckdb import build_parquet_from_clause
+
+    etf_from = build_parquet_from_clause(files, hive_partitioning=True, union_by_name=True)
     placeholders = ", ".join("?" for _ in symbols)
     sym_params = [s.upper() for s in symbols]
 
@@ -217,7 +221,7 @@ def load_etf_close_panel(
     try:
         rows = con.execute(
             f"SELECT etf_code AS symbol, date, close "
-            f"FROM read_parquet([{paths_str}], union_by_name=True) "
+            f"FROM {etf_from} "
             f"WHERE UPPER(etf_code) IN ({placeholders}) "
             f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
             f"AND CAST(date AS DATE) <= CAST(? AS DATE)",

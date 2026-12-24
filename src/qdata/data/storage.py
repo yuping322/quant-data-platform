@@ -637,92 +637,73 @@ class StorageDataSource(AbstractDataSource):
         coarse_idx = sorted(
             fp for fp in Path(base).glob("*.parquet") if is_valid_parquet_file(fp)
         ) if os.path.isdir(base) else []
-        if not date_parts and coarse_idx:
-            frames = []
-            for fp in coarse_idx:
-                try:
-                    seg = pd.read_parquet(fp)
-                except Exception:
-                    continue
-                if seg.empty:
-                    continue
-                if "index_code" not in seg.columns or seg["index_code"].isna().all():
-                    for alt in ("ts_code", "symbol"):
-                        if alt in seg.columns and not seg[alt].isna().all():
-                            seg["index_code"] = seg[alt]
-                            break
-                if "index_code" not in seg.columns or "date" not in seg.columns:
-                    continue
-                m = seg["index_code"].isin(index_codes)
-                if not m.any():
-                    continue
-                seg = seg[m].copy()
-                ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-                seg = seg[(ds >= start) & (ds <= end)]
-                if not seg.empty:
-                    frames.append(seg)
-            if not frames:
-                return pd.DataFrame()
-            df = pd.concat(frames, ignore_index=True)
-            df["date"] = pd.to_datetime(df["date"])
-            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
-            if count and len(df) > count:
-                df = df.tail(count)
-            df = df.set_index(pd.to_datetime(df["date"]))
-            if "date" in df.columns:
-                df = df.drop(columns=["date"])
-            return df
-
-        if not date_parts:
+        if not date_parts and not coarse_idx:
             return pd.DataFrame()
 
-        for _code in index_codes:
-            frames = []
-            for dt_str in date_parts:
-                from pathlib import Path as _Path
-                from qdata.core.store.parquet import is_valid_parquet_file
-
-                part_dir = os.path.join(base, f"date={dt_str}")
-                parq = sorted(
-                    p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
-                    if is_valid_parquet_file(_Path(p))
-                )
-                if not parq:
-                    continue
-                # 适配 tushare dump 的 ts_code 列名（schema 期望 index_code，
-                # 但历史分区里实际是 ts_code 或 symbol）。先尝试读全部必需列，
-                # 若文件不包含 index_code 列则降级为读 ts_code/symbol。
-                want_cols = ["index_code", "ts_code", "symbol",
-                             "open", "high", "low", "close", "volume", "amount"]
-                try:
-                    seg = pd.read_parquet(parq[0], columns=want_cols)
-                except (KeyError, ValueError, Exception):
-                    # 文件缺少部分 columns — 用更宽松的 read 再补
-                    seg = pd.read_parquet(parq[0])
-                seg["date"] = pd.Timestamp(dt_str)
-                # 统一列名到 index_code
-                if "index_code" not in seg.columns or seg["index_code"].isna().all():
-                    for alt in ("ts_code", "symbol"):
-                        if alt in seg.columns and not seg[alt].isna().all():
-                            seg["index_code"] = seg[alt]
-                            break
-                m = seg["index_code"].isin(index_codes)
-                if not m.any():
-                    continue
-                frames.append(seg[m])
-            if not frames:
+        frames: list[pd.DataFrame] = []
+        for fp in coarse_idx:
+            try:
+                seg = pd.read_parquet(fp)
+            except Exception:
                 continue
-            df = pd.concat(frames, ignore_index=True)
-            df["date"] = pd.to_datetime(df["date"])
-            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
-            if count and len(df) > count:
-                df = df.tail(count)
-            df = df.set_index(pd.to_datetime(df["date"]))
-            if "date" in df.columns:
-                df = df.drop(columns=["date"])
-            return df
+            if seg.empty:
+                continue
+            if "index_code" not in seg.columns or seg["index_code"].isna().all():
+                for alt in ("ts_code", "symbol"):
+                    if alt in seg.columns and not seg[alt].isna().all():
+                        seg["index_code"] = seg[alt]
+                        break
+            if "index_code" not in seg.columns or "date" not in seg.columns:
+                continue
+            m = seg["index_code"].isin(index_codes)
+            if not m.any():
+                continue
+            seg = seg[m].copy()
+            ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            seg = seg[(ds >= start) & (ds <= end)]
+            if not seg.empty:
+                frames.append(seg)
 
-        return pd.DataFrame()
+        want_cols = [
+            "index_code", "ts_code", "symbol",
+            "open", "high", "low", "close", "volume", "amount",
+        ]
+        for dt_str in date_parts:
+            part_dir = os.path.join(base, f"date={dt_str}")
+            parq = sorted(
+                p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
+                if is_valid_parquet_file(Path(p))
+            )
+            if not parq:
+                continue
+            try:
+                seg = pd.read_parquet(parq[0], columns=want_cols)
+            except Exception:
+                seg = pd.read_parquet(parq[0])
+            seg["date"] = pd.Timestamp(dt_str)
+            if "index_code" not in seg.columns or seg["index_code"].isna().all():
+                for alt in ("ts_code", "symbol"):
+                    if alt in seg.columns and not seg[alt].isna().all():
+                        seg["index_code"] = seg[alt]
+                        break
+            if "index_code" not in seg.columns:
+                continue
+            m = seg["index_code"].isin(index_codes)
+            if not m.any():
+                continue
+            frames.append(seg[m])
+
+        if not frames:
+            return pd.DataFrame()
+        df = pd.concat(frames, ignore_index=True)
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
+        if count and len(df) > count:
+            df = df.tail(count)
+        df = df.set_index(pd.to_datetime(df["date"]))
+        if "date" in df.columns:
+            df = df.drop(columns=["date"])
+        return df
 
     def get_index_components(self, index_symbol: str, date: str) -> list[str]:
         index_codes = [index_symbol]
@@ -1542,87 +1523,60 @@ class StorageDataSource(AbstractDataSource):
         coarse_etf = sorted(
             fp for fp in Path(base).glob("*.parquet") if is_valid_parquet_file(fp)
         ) if os.path.isdir(base) else []
-        if not date_parts and coarse_etf:
-            keep_cols = [
-                "etf_code", "open", "high", "low", "close", "volume", "amount", "date",
-            ]
-            frames = []
-            for fp in coarse_etf:
-                try:
-                    seg = pd.read_parquet(fp)
-                except Exception:
-                    continue
-                if seg.empty or "etf_code" not in seg.columns or "date" not in seg.columns:
-                    continue
-                m = seg["etf_code"].isin(etf_codes)
-                if not m.any():
-                    continue
-                seg = seg.loc[m, [c for c in keep_cols if c in seg.columns]].copy()
-                ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-                seg = seg[(ds >= start) & (ds <= end)]
-                if not seg.empty:
-                    frames.append(seg)
-            if not frames:
-                return pd.DataFrame()
-            df = pd.concat(frames, ignore_index=True)
-            df["date"] = pd.to_datetime(df["date"])
-            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
-            if count and len(df) > count:
-                df = df.tail(count)
-            df = df.set_index(pd.to_datetime(df["date"]))
-            if "date" in df.columns:
-                df = df.drop(columns=["date"])
-            return df
-
-        if not date_parts:
+        if not date_parts and not coarse_etf:
             return pd.DataFrame()
 
         keep_cols = [
-            "etf_code",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "amount",
+            "etf_code", "open", "high", "low", "close", "volume", "amount", "date",
         ]
-        for _code in etf_codes:
-            frames = []
-            for dt_str in date_parts:
-                from pathlib import Path as _Path
-                from qdata.core.store.parquet import is_valid_parquet_file
-
-                part_dir = os.path.join(base, f"date={dt_str}")
-                parq = sorted(
-                    p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
-                    if is_valid_parquet_file(_Path(p))
-                )
-                if not parq:
-                    continue
-                # 不传 columns=[...]: parquet 文件本身不发包含 date 列
-                # (parquet.py:373-378 在写入时 drop 分区键列)。这里读出后
-                # 从路径注入 date，避免 "No match for FieldRef.Name(date)" 错误。
-                seg = pd.read_parquet(parq[0])
-                keep = [c for c in keep_cols if c in seg.columns]
-                seg = seg[keep].copy()
-                seg["date"] = dt_str
-                m = seg["etf_code"].isin(etf_codes)
-                if not m.any():
-                    continue
-                frames.append(seg[m])
-            if not frames:
+        frames: list[pd.DataFrame] = []
+        for fp in coarse_etf:
+            try:
+                seg = pd.read_parquet(fp)
+            except Exception:
                 continue
-            df = pd.concat(frames, ignore_index=True)
-            df["date"] = pd.to_datetime(df["date"])
-            df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
-            if count and len(df) > count:
-                df = df.tail(count)
-            df = df.set_index(pd.to_datetime(df["date"]))
-            if "date" in df.columns:
-                df = df.drop(columns=["date"])
-            return df
+            if seg.empty or "etf_code" not in seg.columns or "date" not in seg.columns:
+                continue
+            m = seg["etf_code"].isin(etf_codes)
+            if not m.any():
+                continue
+            seg = seg.loc[m, [c for c in keep_cols if c in seg.columns]].copy()
+            ds = pd.to_datetime(seg["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            seg = seg[(ds >= start) & (ds <= end)]
+            if not seg.empty:
+                frames.append(seg)
 
-        return pd.DataFrame()
+        hive_keep = [c for c in keep_cols if c != "date"]
+        for dt_str in date_parts:
+            part_dir = os.path.join(base, f"date={dt_str}")
+            parq = sorted(
+                p for p in glob.glob(os.path.join(part_dir, "*.parquet"))
+                if is_valid_parquet_file(Path(p))
+            )
+            if not parq:
+                continue
+            seg = pd.read_parquet(parq[0])
+            if "etf_code" not in seg.columns:
+                continue
+            keep = [c for c in hive_keep if c in seg.columns]
+            seg = seg[keep].copy()
+            seg["date"] = dt_str
+            m = seg["etf_code"].isin(etf_codes)
+            if not m.any():
+                continue
+            frames.append(seg[m])
+
+        if not frames:
+            return pd.DataFrame()
+        df = pd.concat(frames, ignore_index=True)
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.sort_values("date").drop_duplicates(subset="date", keep="last")
+        if count and len(df) > count:
+            df = df.tail(count)
+        df = df.set_index(pd.to_datetime(df["date"]))
+        if "date" in df.columns:
+            df = df.drop(columns=["date"])
+        return df
 
     def get_fund_nav(
         self,

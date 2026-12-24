@@ -55,17 +55,12 @@ def _load_date_frames(
         for p in root.glob("date=*/data.parquet")
         if start <= p.parent.name.split("=", 1)[-1] <= end
     }
-    if hive_files:
-        for d_str, path in sorted(hive_files.items()):
-            try:
-                files[d_str] = path
-                date_frames.append((d_str, path, pd.read_parquet(path)))
-            except Exception as exc:
-                bad_files.append(f"{path}: {exc}")
-        return files, date_frames, bad_files
+    hive_path_set = set(hive_files.values())
 
     grouped: dict[str, list[tuple[Path, pd.DataFrame]]] = {}
     for cpath in list_table_parquet_files(root):
+        if cpath in hive_path_set or "=" in cpath.parent.name:
+            continue
         try:
             cframe = pd.read_parquet(cpath)
             if cframe.empty or "date" not in cframe.columns:
@@ -82,6 +77,15 @@ def _load_date_frames(
                 grouped.setdefault(d_key, []).append((cpath, grp.drop(columns=["_dstr"])))
         except Exception as exc:
             bad_files.append(f"{cpath}: {exc}")
+
+    # Hive partitions override coarse rows for the same date key when both exist
+    for d_str, path in sorted(hive_files.items()):
+        try:
+            files[d_str] = path
+            grouped[d_str] = [(path, pd.read_parquet(path))]
+        except Exception as exc:
+            bad_files.append(f"{path}: {exc}")
+
     for d_key in sorted(grouped):
         parts = grouped[d_key]
         merged_df = (

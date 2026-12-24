@@ -32,6 +32,8 @@ from pathlib import Path
 import duckdb
 
 from qdata.core.config import MARKET_DATA_DIR, TEMP_STAGING_DIR
+from qdata.core.store.duckdb import build_parquet_from_clause
+from qdata.core.store.parquet import PartitionManager, is_valid_parquet_file
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,23 @@ TMP = str(TEMP_STAGING_DIR / "derived_columns")
 
 def _elapsed(t0: float) -> str:
     return f"{time.time() - t0:.1f}s"
+
+
+def _table_from_clause(table: str, layer: str, fallback_rel: str) -> str:
+    """Build a dual-layout-safe DuckDB FROM clause for *table* in *layer*."""
+    _resolved_layer, loc, is_flat = PartitionManager(MARKET_DATA_DIR).resolve_table_location(
+        table, layer
+    )
+    if loc is not None:
+        if is_flat and is_valid_parquet_file(loc):
+            files = [loc]
+        elif loc.is_dir():
+            files = sorted(p for p in loc.rglob("*.parquet") if is_valid_parquet_file(p))
+        else:
+            files = []
+        if files:
+            return build_parquet_from_clause(files, hive_partitioning=True, union_by_name=True)
+    return f"read_parquet('{fallback_rel}', hive_partitioning=true, union_by_name=true)"
 
 
 def _staging(name: str, tmp: str) -> str:
@@ -70,6 +89,12 @@ def run() -> bool:
         if (MARKET_DATA_DIR / "event" / "dividend").exists()
         else "../meta/dividend/**/*.parquet"
     )
+    sv_from = _table_from_clause("stock_valuation", "daily", "stock_valuation/**/*.parquet")
+    fi_from = _table_from_clause("financial_income", "quarterly", "../quarterly/financial_income/**/*.parquet")
+    db_from = _table_from_clause("daily_basic", "daily", "daily_basic/**/*.parquet")
+    cf_from = _table_from_clause("financial_cashflow", "quarterly", "../quarterly/financial_cashflow/**/*.parquet")
+    dv_from = _table_from_clause("dividend", "event", div_rel)
+    sd_from = _table_from_clause("stock_daily", "daily", "stock_daily/**/*.parquet")
     con.execute(f"""
         COPY (
             WITH val AS (
@@ -78,8 +103,7 @@ def run() -> bool:
                        market_cap, circulating_market_cap,
                        total_shares, circulating_shares,
                        dv_ratio, dv_ttm, turnover_ratio, _source
-                FROM read_parquet('stock_valuation/**/*.parquet',
-                                  hive_partitioning=true, union_by_name=true)
+                FROM {sv_from}
             ),
             fi AS (
                 SELECT symbol, report_date::DATE report_date,
@@ -88,7 +112,7 @@ def run() -> bool:
                        / NULLIF(ABS(LAG(net_profit_parent, 4)
                             OVER (PARTITION BY symbol ORDER BY report_date)), 0) * 100
                        AS net_profit_yoy
-                FROM read_parquet('../quarterly/financial_income/**/*.parquet', hive_partitioning=true, union_by_name=true)
+                FROM {fi_from}
                 WHERE report_type = 'quarterly'
             ),
             fi_noy AS (
@@ -106,8 +130,7 @@ def run() -> bool:
                        ps_ttm,
                        TRY_CAST(NULL AS DOUBLE) AS pcf_ttm,
                        turnover_rate
-                FROM read_parquet('daily_basic/**/*.parquet',
-                                  hive_partitioning=true, union_by_name=true)
+                FROM {db_from}
             ),
             -- PCF 三级回退: 从 operating_cf TTM 计算 (tushare pcf_ttm 自 2020 起全为 null)
             --
@@ -124,8 +147,7 @@ def run() -> bool:
                 SELECT symbol,
                        report_date::DATE AS report_date,
                        operating_cf
-                FROM read_parquet('../quarterly/financial_cashflow/**/*.parquet',
-                                  hive_partitioning=true, union_by_name=true)
+                FROM {cf_from}
                 WHERE report_type = 'quarterly' AND operating_cf IS NOT NULL
             ),
             cf_fy_prev AS (
@@ -173,8 +195,7 @@ def run() -> bool:
                     d.symbol AS symbol,
                     d.ex_date::DATE AS ex_date,
                     d.cash_dividend AS cash_dividend
-                FROM read_parquet('{div_rel}',
-                                  hive_partitioning=true, union_by_name=true) d
+                FROM {dv_from} d
                 WHERE d.cash_dividend IS NOT NULL AND d.cash_dividend > 0
             ),
             -- 对每个 (symbol, date)，找过去 365d 落入的分红总额
@@ -271,8 +292,8 @@ def run() -> bool:
                 cl.volume, cl.amount,
                 COALESCE(cl.turnover_rate, db.turnover_rate_f) AS turnover_rate,
                 cl.adjust, cl._source
-            FROM read_parquet('stock_daily/**/*.parquet', hive_partitioning=true, union_by_name=true) cl
-            LEFT JOIN read_parquet('daily_basic/**/*.parquet', hive_partitioning=true, union_by_name=true) db
+            FROM {sd_from} cl
+            LEFT JOIN {db_from} db
                 ON LOWER(cl.symbol) = LOWER(db.symbol) AND cl.date = db.date
         ) TO {dpath} (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (date), OVERWRITE_OR_IGNORE);
     """)

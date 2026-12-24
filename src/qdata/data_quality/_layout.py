@@ -132,9 +132,6 @@ def list_table_parquet_files(table_path: Path) -> list[Path]:
         (p for p in table_path.glob("*.parquet") if not is_internal_or_backup(p)),
         key=natural_sort_key,
     )
-    if top_level:
-        return top_level
-
     nested = sorted(
         (
             p
@@ -143,8 +140,8 @@ def list_table_parquet_files(table_path: Path) -> list[Path]:
         ),
         key=natural_sort_key,
     )
-    if nested:
-        return nested
+    if top_level or nested:
+        return top_level + nested
 
     return sorted(
         (

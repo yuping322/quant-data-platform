@@ -564,3 +564,340 @@ def test_scan_table_fallback_layer_resolution(tmp_path: Path, monkeypatch):
     assert "error" not in res
     assert res["layer"] == "macro"
     assert res["rows"] == 1
+
+
+def test_duckdb_where_tuple_set_empty_and_batch_load_dual_layout(tmp_path: Path):
+    """DuckDBEngine handles 3-tuple/set/empty where filters and dual-layout batch_load with >500 symbols."""
+    sd_dir = tmp_path / "daily" / "stock_daily"
+    sd_dir.mkdir(parents=True)
+    # Coarse shard with lowercase symbol
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.sz"],
+                "date": pd.to_datetime(["2025-12-31"]),
+                "open": [10.0],
+                "high": [10.5],
+                "low": [9.8],
+                "close": [10.2],
+                "volume": [1000.0],
+                "amount": [10200.0],
+                "adjust": ["none"],
+            }
+        ),
+        sd_dir / "2025.parquet",
+        schema=TABLES.get("stock_daily").schema,
+    )
+    # Legacy Hive dir with uppercase symbol
+    hive_dir = sd_dir / "date=2026-01-05"
+    hive_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "date": pd.to_datetime(["2026-01-05"]),
+                "open": [10.2],
+                "high": [10.8],
+                "low": [10.1],
+                "close": [10.6],
+                "volume": [1200.0],
+                "amount": [12600.0],
+                "adjust": ["none"],
+            }
+        ),
+        hive_dir / "data.parquet",
+        schema=TABLES.get("stock_daily").schema,
+    )
+
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    # 3-tuple, set, empty collection in where
+    df_tup = sm.read(
+        "stock_daily",
+        where={"symbol": ("000001.SZ", "000001.sz", "600000.SH")},
+        columns=["symbol", "date", "close"],
+    )
+    assert len(df_tup) == 2
+    df_set = sm.read(
+        "stock_daily",
+        where={"symbol": {"000001.SZ"}},
+        columns=["symbol", "date", "close"],
+    )
+    assert len(df_set) == 1
+    assert len(sm.read("stock_daily", where={"symbol": ()})) == 0
+    assert len(sm.read("stock_daily", where={"symbol": set()})) == 0
+
+    # batch_load on dual layout + >500 symbols expand_symbol=True matches lowercase 000001.sz via UPPER()
+    eng = DuckDBEngine(tmp_path)
+    many_syms = ["000001.SZ"] + [f"{i:06d}.SZ" for i in range(2, 510)]
+    bl = eng.batch_load(
+        "daily/stock_daily",
+        symbols=many_syms,
+        date_start="2025-12-01",
+        date_end="2026-01-10",
+        columns=["symbol", "date", "close"],
+        expand_symbol=True,
+        skip_recent_seconds=0.0,
+    )
+    assert len(bl) == 2
+    assert list(bl.columns) == ["symbol", "date", "close"]
+
+
+def test_round8_global_dual_layout_duckdb_queries(tmp_path: Path, monkeypatch) -> None:
+    """Round 8: build_parquet_from_clause protects query_simple, etf_pool,
+    panel_loader, scan_table, stock_pools, and compute_derived_columns on
+    mixed coarse + Hive tables."""
+    from qdata.core.store.duckdb import DuckDBEngine, build_parquet_from_clause
+    from qdata.data import etf_pool, stock_pools
+    from qdata.data_download import compute_derived_columns
+    from qdata.data_quality.scan import scan_table
+
+    # 1. Mixed coarse + Hive etf_hist
+    etf_dir = tmp_path / "daily" / "etf_hist"
+    etf_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "etf_code": ["510300.SH", "510300.SH"],
+                "date": ["2025-12-30", "2025-12-31"],
+                "open": [4.0, 4.1],
+                "high": [4.1, 4.2],
+                "low": [3.9, 4.0],
+                "close": [4.05, 4.15],
+                "volume": [1000.0, 1100.0],
+                "amount": [4050.0, 4565.0],
+                "adjust": ["none", "none"],
+            }
+        ),
+        etf_dir / "2025.parquet",
+    )
+    etf_hive = etf_dir / "date=2026-01-02"
+    etf_hive.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "etf_code": ["510300.SH"],
+                "date": ["2026-01-02"],
+                "open": [4.15],
+                "high": [4.25],
+                "low": [4.10],
+                "close": [4.20],
+                "volume": [1200.0],
+                "amount": [5040.0],
+                "adjust": ["none"],
+            }
+        ),
+        etf_hive / "data.parquet",
+    )
+
+    # build_parquet_from_clause produces UNION ALL BY NAME when mixed
+    all_etf_files = [etf_dir / "2025.parquet", etf_hive / "data.parquet"]
+    clause = build_parquet_from_clause(all_etf_files)
+    assert "UNION ALL BY NAME" in clause
+
+    # DuckDBEngine.query_simple works on mixed dual-layout without Hive mismatch
+    eng = DuckDBEngine(tmp_path)
+    qs = eng.query_simple("daily/etf_hist", columns=["etf_code", "date", "close"])
+    assert len(qs) == 3
+
+    # etf_pool.load_etf_close_panel works on mixed dual-layout
+    monkeypatch.setattr(etf_pool, "MARKET_DATA_DIR", tmp_path)
+    panel = etf_pool.load_etf_close_panel(
+        symbols=["510300.SH"],
+        start="2025-12-30",
+        end="2026-01-02",
+    )
+    assert len(panel) == 3
+    assert "510300.SH" in panel.columns
+
+    # data_quality.scan.scan_table works on mixed dual-layout
+    import duckdb
+    import qdata.core.config as qcfg
+    import qdata.data_quality._layout as dq_layout
+
+    monkeypatch.setattr(qcfg, "MARKET_DATA_DIR", tmp_path)
+    monkeypatch.setattr(dq_layout, "get_market_data_dir", lambda: tmp_path)
+    con = duckdb.connect()
+    try:
+        report = scan_table(con, "etf_hist", "daily")
+    finally:
+        con.close()
+    assert report["rows"] == 3
+    assert "error" not in report
+
+    # compute_derived_columns._table_from_clause resolves mixed dual-layout
+    monkeypatch.setattr(compute_derived_columns, "MARKET_DATA_DIR", tmp_path)
+    dc_clause = compute_derived_columns._table_from_clause(
+        "etf_hist", "daily", "etf_hist/**/*.parquet"
+    )
+    assert "UNION ALL BY NAME" in dc_clause
+
+    # stock_pools._filter_by_market_cap falls back from empty Hive dir to coarse file
+    sv_dir = tmp_path / "daily" / "stock_valuation"
+    sv_dir.mkdir(parents=True)
+    (sv_dir / "date=2025-12-31").mkdir()  # empty stale hive dir
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ", "000002.SZ"],
+                "date": ["2025-12-31", "2025-12-31"],
+                "market_cap": [30.0, 200.0],
+                "circulating_market_cap": [25.0, 180.0],
+            }
+        ),
+        sv_dir / "2025.parquet",
+    )
+    monkeypatch.setattr(stock_pools, "MARKET_DATA_DIR", tmp_path)
+    filtered = stock_pools._filter_by_market_cap(
+        ["000001.SZ", "000002.SZ"], "2025-12-31", max_cap=100.0, top_n=5
+    )
+    assert filtered == ["000001.SZ"]
+
+
+def test_round9_dual_layout_reads_and_meta_flat_files(tmp_path: Path) -> None:
+    """Round 9: dual-layout merge in StorageDataSource (index_daily/etf_hist),
+    recent_range._load_date_frames, symbols._get_symbols_with_data, flat-file
+    meta universe lookup, and SessionDataSource Hive column intersection."""
+    from qdata.core.symbols import _get_symbols_with_data, get_symbols_for_universe
+    from qdata.data.session_cache import SessionDataSource
+    from qdata.data.storage import StorageDataSource
+    from qdata.data_quality.recent_range import _load_date_frames
+
+    # 1. Mixed coarse + Hive stock_daily -> _get_symbols_with_data & SessionDataSource._pandas_read_daily_fast
+    sd_dir = tmp_path / "daily" / "stock_daily"
+    sd_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ", "000001.SZ"],
+                "date": ["2025-12-30", "2025-12-31"],
+                "open": [10.0, 10.2],
+                "high": [10.5, 10.6],
+                "low": [9.9, 10.1],
+                "close": [10.3, 10.5],
+                "volume": [1000.0, 1100.0],
+                "amount": [10300.0, 11550.0],
+            }
+        ),
+        sd_dir / "2025.parquet",
+    )
+    sd_hive = sd_dir / "date=2026-01-02"
+    sd_hive.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "open": [10.5],
+                "high": [10.8],
+                "low": [10.4],
+                "close": [10.7],
+                "volume": [1200.0],
+                "amount": [12840.0],
+            }
+        ),
+        sd_hive / "data.parquet",
+    )
+    syms = _get_symbols_with_data(str(tmp_path), min_days=3)
+    assert len(syms) == 1 and syms[0]["symbol"] == "000001.SZ" and syms[0]["num_dates"] == 3
+
+    # Hive file lacks 'vol' column — must NOT be silently skipped!
+    fast_df = SessionDataSource._pandas_read_daily_fast(
+        sd_dir,
+        symbols=["000001.SZ"],
+        columns=["symbol", "date", "close", "volume", "vol"],
+        lookback_start="2025-12-30",
+        end_date="2026-01-02",
+    )
+    assert len(fast_df) == 3
+
+    # recent_range._load_date_frames returns BOTH coarse dates AND Hive dates
+    files_map, date_frames, bad = _load_date_frames(sd_dir, "2025-12-30", "2026-01-02")
+    assert not bad
+    assert sorted(files_map.keys()) == ["2025-12-30", "2025-12-31", "2026-01-02"]
+    assert len(date_frames) == 3
+
+    # 2. Flat-file meta/etf_list.parquet -> get_symbols_for_universe("etf")
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame({"etf_code": ["510300.SH", "510500.SH"]}),
+        meta_dir / "etf_list.parquet",
+    )
+    assert get_symbols_for_universe("etf", market_data_dir=tmp_path) == [
+        "510300.SH",
+        "510500.SH",
+    ]
+
+    # 3. Dual-layout StorageDataSource.get_index_daily & get_etf_hist
+    idx_dir = tmp_path / "daily" / "index_daily"
+    idx_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "index_code": ["000300.SH", "000300.SH"],
+                "date": ["2025-12-30", "2025-12-31"],
+                "open": [3900.0, 3920.0],
+                "high": [3950.0, 3960.0],
+                "low": [3890.0, 3910.0],
+                "close": [3930.0, 3950.0],
+                "volume": [1e8, 1.1e8],
+                "amount": [1e11, 1.1e11],
+            }
+        ),
+        idx_dir / "2025.parquet",
+    )
+    idx_hive = idx_dir / "date=2026-01-02"
+    idx_hive.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "index_code": ["000300.SH"],
+                "open": [3955.0],
+                "high": [3990.0],
+                "low": [3940.0],
+                "close": [3980.0],
+                "volume": [1.2e8],
+                "amount": [1.2e11],
+            }
+        ),
+        idx_hive / "data.parquet",
+    )
+
+    etf_dir = tmp_path / "daily" / "etf_hist"
+    etf_dir.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "etf_code": ["510300.SH", "510300.SH"],
+                "date": ["2025-12-30", "2025-12-31"],
+                "open": [4.0, 4.1],
+                "high": [4.1, 4.2],
+                "low": [3.9, 4.0],
+                "close": [4.05, 4.15],
+                "volume": [1000.0, 1100.0],
+                "amount": [4050.0, 4565.0],
+            }
+        ),
+        etf_dir / "2025.parquet",
+    )
+    etf_hive = etf_dir / "date=2026-01-02"
+    etf_hive.mkdir(parents=True)
+    write_atomic_parquet(
+        pd.DataFrame(
+            {
+                "etf_code": ["510300.SH"],
+                "open": [4.15],
+                "high": [4.25],
+                "low": [4.10],
+                "close": [4.20],
+                "volume": [1200.0],
+                "amount": [5040.0],
+            }
+        ),
+        etf_hive / "data.parquet",
+    )
+
+    sds = StorageDataSource(base_dir=tmp_path)
+    idx_df = sds.get_index_daily("000300.SH", start_date="2025-12-30", end_date="2026-01-02")
+    assert len(idx_df) == 3
+    etf_df = sds.get_etf_hist("510300.SH", start_date="2025-12-30", end_date="2026-01-02")
+    assert len(etf_df) == 3

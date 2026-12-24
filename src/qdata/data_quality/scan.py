@@ -131,10 +131,12 @@ def scan_table(
         files = [files[-1]]
         partition_value = files[0].stem
 
-    paths_str = ", ".join(
-        "'" + str(p.resolve()).replace("'", "''") + "'" for p in files
+    from qdata.core.store.duckdb import build_parquet_from_clause
+
+    from_clause = build_parquet_from_clause(
+        files, hive_partitioning=True, union_by_name=True
     )
-    base_sql = f"SELECT * FROM read_parquet([{paths_str}], union_by_name=true)"
+    base_sql = f"SELECT * FROM {from_clause}"
     subquery_sql = f"({base_sql})"
 
     try:
@@ -221,7 +223,7 @@ def _detect_schema_drift(
         sample = part_files[p][0]
         try:
             df = con.execute(
-                f"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{sample.resolve()}'))"
+                f"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{str(sample.resolve()).replace(chr(39), chr(39) + chr(39))}'))"
             ).fetchdf()
             schemas[p] = set(df["column_name"].tolist())
         except Exception:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from .config import ALL_SYMBOLS_FILE, CACHE_DIR, LOOKBACK_DAYS, MARKET_DATA_DIR
+from .config import ALL_SYMBOLS_FILE, LOOKBACK_DAYS, MARKET_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -116,22 +116,40 @@ def _read_all_symbols_txt() -> list[str]:
 
 
 def _get_symbols_with_data(data_dir: str, min_days: int = LOOKBACK_DAYS) -> list[dict]:
-    base = str(Path(data_dir) / "daily" / "stock_daily")
-    if not Path(base).exists():
+    from .store.duckdb import build_parquet_from_clause
+    from .store.parquet import PartitionManager, is_valid_parquet_file
+
+    _, loc, is_flat = PartitionManager(Path(data_dir)).resolve_table_location(
+        "stock_daily", "daily"
+    )
+    if loc is None:
+        base = Path(data_dir) / "daily" / "stock_daily"
         logger.warning("stock_daily directory not found: %s", base)
         return []
+    files = (
+        [loc]
+        if is_flat
+        else sorted(fp for fp in loc.rglob("*.parquet") if is_valid_parquet_file(fp))
+    )
+    if not files:
+        return []
+    from_clause = build_parquet_from_clause(
+        files, hive_partitioning=True, union_by_name=True
+    )
     con = duckdb.connect()
-    safe_base = _escape_sql_str(base)
-    query = f"""
-        SELECT symbol, MIN(date) as first_date, MAX(date) as last_date,
-               COUNT(DISTINCT date) as num_dates
-        FROM '{safe_base}/**/*.parquet'
-        GROUP BY symbol
-        HAVING num_dates >= {min_days}
-        ORDER BY num_dates DESC
-    """
-    rows = con.execute(query).fetchall()
-    con.close()
+    try:
+        # ruff: noqa: S608
+        query = f"""
+            SELECT symbol, MIN(date) as first_date, MAX(date) as last_date,
+                   COUNT(DISTINCT date) as num_dates
+            FROM {from_clause}
+            GROUP BY symbol
+            HAVING num_dates >= {int(min_days)}
+            ORDER BY num_dates DESC
+        """
+        rows = con.execute(query).fetchall()
+    finally:
+        con.close()
     return [
         {
             "symbol": r[0],
@@ -171,14 +189,36 @@ def _read_codes_from_meta(list_dirs: list, code_cols: tuple[str, ...]) -> list[s
     import pandas as pd
 
     codes: set[str] = set()
-    for list_dir in list_dirs:
-        if not list_dir.exists():
-            continue
-        from .store.parquet import is_valid_parquet_file
+    from .store.parquet import PartitionManager, is_valid_parquet_file
 
-        parquet_files = [
-            p for p in sorted(list_dir.rglob("*.parquet")) if is_valid_parquet_file(p)
-        ]
+    for list_dir in list_dirs:
+        list_path = Path(list_dir)
+        parquet_files: list[Path] = []
+        if list_path.is_dir():
+            parquet_files = [
+                p for p in sorted(list_path.rglob("*.parquet")) if is_valid_parquet_file(p)
+            ]
+        elif list_path.is_file() and is_valid_parquet_file(list_path):
+            parquet_files = [list_path]
+        elif list_path.with_suffix(".parquet").is_file() and is_valid_parquet_file(
+            list_path.with_suffix(".parquet")
+        ):
+            parquet_files = [list_path.with_suffix(".parquet")]
+        else:
+            # Fallback across storage layers (e.g. meta -> daily/event)
+            _, resolved, is_flat = PartitionManager(
+                list_path.parent.parent
+            ).resolve_table_location(list_path.name, list_path.parent.name)
+            if resolved is not None:
+                parquet_files = (
+                    [resolved]
+                    if is_flat
+                    else [
+                        p
+                        for p in sorted(resolved.rglob("*.parquet"))
+                        if is_valid_parquet_file(p)
+                    ]
+                )
         if not parquet_files:
             continue
         df = pd.concat([pd.read_parquet(p) for p in parquet_files], ignore_index=True)

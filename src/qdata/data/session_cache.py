@@ -667,7 +667,13 @@ class SessionDataSource:
                 if not is_valid_parquet_file(f):
                     continue
                 try:
-                    cols = list(col_set) if col_set else None
+                    if col_set is not None:
+                        avail = set(pq.ParquetFile(f).schema_arrow.names)
+                        cols = [c for c in col_set if c in avail]
+                        if not cols:
+                            continue
+                    else:
+                        cols = None
                     df = pd.read_parquet(f, columns=cols)
                     # Add Hive partition columns from directory name
                     df["date"] = file_date_str

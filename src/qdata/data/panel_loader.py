@@ -247,13 +247,15 @@ def _add_forward_returns(
             panel["returns"] = np.nan
             return panel
 
+        from qdata.core.store.duckdb import build_parquet_from_clause
+
         conn = duckdb.connect()
         try:
-            path_list = ", ".join(
-                f"'{p.replace(chr(39), chr(39) + chr(39))}'" for p in paths
+            sd_from = build_parquet_from_clause(
+                paths, hive_partitioning=True, union_by_name=True
             )
             close_df = conn.execute(
-                f"SELECT symbol, date, close FROM read_parquet([{path_list}], hive_partitioning=true, union_by_name=true) "
+                f"SELECT symbol, date, close FROM {sd_from} "
                 f"WHERE close IS NOT NULL AND adjust = 'hfq' "
                 f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
                 f"AND CAST(date AS DATE) <= CAST(? AS DATE) "
@@ -263,7 +265,7 @@ def _add_forward_returns(
             if close_df.empty:
                 # Real lakes (e.g. FullA) store raw adjust='none' + separate adj_factor table.
                 close_df = conn.execute(
-                    f"SELECT symbol, date, close FROM read_parquet([{path_list}], hive_partitioning=true, union_by_name=true) "
+                    f"SELECT symbol, date, close FROM {sd_from} "
                     f"WHERE close IS NOT NULL "
                     f"AND (adjust IS NULL OR LOWER(CAST(adjust AS VARCHAR)) IN ('none', 'hfq', 'qfq', '')) "
                     f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
@@ -274,16 +276,16 @@ def _add_forward_returns(
                 adj_dir = market_base.parent / "adj_factor"
                 if not close_df.empty and adj_dir.is_dir():
                     adj_paths = [
-                        str(pf)
+                        pf
                         for pf in sorted(adj_dir.rglob("*.parquet"))
                         if is_valid_parquet_file(pf)
                     ]
                     if adj_paths:
-                        adj_list = ", ".join(
-                            f"'{p.replace(chr(39), chr(39) + chr(39))}'" for p in adj_paths
+                        adj_from = build_parquet_from_clause(
+                            adj_paths, hive_partitioning=True, union_by_name=True
                         )
                         adj_df = conn.execute(
-                            f"SELECT symbol, date, adj_factor FROM read_parquet([{adj_list}], hive_partitioning=true, union_by_name=true) "
+                            f"SELECT symbol, date, adj_factor FROM {adj_from} "
                             f"WHERE adj_factor IS NOT NULL "
                             f"AND CAST(date AS DATE) >= CAST(? AS DATE) "
                             f"AND CAST(date AS DATE) <= CAST(? AS DATE)",
