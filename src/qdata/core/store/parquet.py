@@ -540,7 +540,15 @@ class PartitionManager:
         partition_value: str | None = None,
     ) -> list[Path]:
         files: list[Path] = []
-        resolved_layer, _, _ = self.resolve_table_location(table, storage_layer)
+        resolved_layer, loc, is_flat = self.resolve_table_location(table, storage_layer)
+        if partition_value is None:
+            if loc is None:
+                return []
+            if is_flat:
+                return [loc] if is_valid_parquet_file(loc) else []
+            return sorted(
+                f for f in loc.rglob("*.parquet") if is_valid_parquet_file(f)
+            )
         path = self.raw_partition_path(
             table, resolved_layer, partition_by, partition_value
         )
@@ -548,7 +556,7 @@ class PartitionManager:
             files.extend(
                 f for f in path.glob("*.parquet") if is_valid_parquet_file(f)
             )
-        if partition_by is not None and partition_value is not None:
+        if partition_by is not None:
             for cf in self.list_coarse_partition_files(
                 table, storage_layer, partition_by, partition_value
             ):

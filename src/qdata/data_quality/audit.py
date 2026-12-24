@@ -393,14 +393,14 @@ def fix_partition(issues: list[Issue], table: str, partition: str,
         if any(pa.types.is_null(f.type) for f in pa_table.schema):
             new_arrays = []
             new_fields = []
-            for idx_col, field in enumerate(pa_table.schema):
-                if pa.types.is_null(field.type):
-                    target_type = _arrow_type_for_col(field.name, sd_fix)
+            for idx_col, pa_field in enumerate(pa_table.schema):
+                if pa.types.is_null(pa_field.type):
+                    target_type = _arrow_type_for_col(pa_field.name, sd_fix)
                     new_arrays.append(pa.nulls(pa_table.num_rows, type=target_type))
-                    new_fields.append(pa.field(field.name, target_type))
+                    new_fields.append(pa.field(pa_field.name, target_type))
                 else:
                     new_arrays.append(pa_table.column(idx_col))
-                    new_fields.append(field)
+                    new_fields.append(pa_field)
             pa_table = pa.Table.from_arrays(new_arrays, schema=pa.schema(new_fields))
         pq.write_table(pa_table, tmp, compression="zstd")
         os.replace(tmp, ppath)

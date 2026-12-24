@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 
-from .config import ALL_SYMBOLS_FILE, LOOKBACK_DAYS, MARKET_DATA_DIR
+from .config import ALL_SYMBOLS_FILE, CACHE_DIR as CACHE_DIR, LOOKBACK_DAYS, MARKET_DATA_DIR
 
 logger = logging.getLogger(__name__)
 

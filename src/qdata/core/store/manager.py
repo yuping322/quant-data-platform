@@ -1049,6 +1049,8 @@ class StoreManager:
 
     def latest_partition_value(self, table: str) -> str | None:
         schema_def = self._get_table_meta(table)
+        if schema_def is None:
+            return None
         values = self._partition.list_all_partitions(
             table, schema_def.storage_layer, schema_def.partition_by
         )
@@ -1065,8 +1067,10 @@ class StoreManager:
 
     def last_modified(self, table: str) -> float | None:
         schema_def = self._get_table_meta(table)
+        if schema_def is None:
+            return None
         files = self._partition.list_partition_files(
-            table, schema_def.storage_layer, None
+            table, schema_def.storage_layer, schema_def.partition_by, None
         )
         if not files:
             return None
@@ -1074,6 +1078,8 @@ class StoreManager:
 
     def partition_modified_time(self, table: str, partition_value: str) -> float | None:
         schema_def = self._get_table_meta(table)
+        if schema_def is None:
+            return None
         return self._partition.partition_modified_time(
             table,
             schema_def.storage_layer,

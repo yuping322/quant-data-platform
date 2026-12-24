@@ -901,3 +901,56 @@ def test_round9_dual_layout_reads_and_meta_flat_files(tmp_path: Path) -> None:
     assert len(idx_df) == 3
     etf_df = sds.get_etf_hist("510300.SH", start_date="2025-12-30", end_date="2026-01-02")
     assert len(etf_df) == 3
+
+
+def test_round10_partition_listing_mtime_and_atomic_raw(tmp_path: Path) -> None:
+    """Round 10: list_partition_files(partition_value=None) covers Hive + coarse + flat,
+    StoreManager.last_modified/file_count/total_size_bytes work on Hive & dual-layout
+    tables, unknown tables return None cleanly, and RawArtifactStore uses atomic
+    mixed-object-safe parquet writes."""
+    import datetime as dt
+    import os
+    from qdata.ingestion.raw import RawArtifactStore
+
+    # 1. Pure Hive-partitioned stock_daily
+    sd_hive = tmp_path / "daily" / "stock_daily" / "date=2026-01-02"
+    sd_hive.mkdir(parents=True)
+    hive_fp = sd_hive / "data.parquet"
+    write_atomic_parquet(
+        pd.DataFrame({"symbol": ["000001.SZ"], "close": [10.5]}),
+        hive_fp,
+    )
+    sm = StoreManager(tmp_path, table_registry=TABLES)
+    assert sm.last_modified("stock_daily") is not None
+    assert sm._partition.file_count("stock_daily", "daily", "date") == 1
+    assert sm._partition.total_size_bytes("stock_daily", "daily", "date") > 0
+
+    # Add older coarse shard -> last_modified must still reflect the newer Hive file
+    coarse_fp = tmp_path / "daily" / "stock_daily" / "2025.parquet"
+    write_atomic_parquet(
+        pd.DataFrame({"symbol": ["000001.SZ"], "date": ["2025-12-31"], "close": [10.0]}),
+        coarse_fp,
+    )
+    os.utime(coarse_fp, (1_700_000_000, 1_700_000_000))
+    os.utime(hive_fp, (1_760_000_000, 1_760_000_000))
+    assert abs((sm.last_modified("stock_daily") or 0.0) - 1_760_000_000) < 1.0
+    assert sm._partition.file_count("stock_daily", "daily", "date") == 2
+
+    # Empty registered table metadata methods return None cleanly
+    assert sm.last_modified("index_daily") is None
+    assert sm.latest_partition_value("index_daily") is None
+    assert sm.partition_modified_time("index_daily", "2026-01-02") is None
+
+    # 2. RawArtifactStore handles mixed-type object columns atomically
+    raw_store = RawArtifactStore(tmp_path / "raw_root")
+    mixed_df = pd.DataFrame(
+        {"symbol": ["000001.SZ", "000002.SZ"], "mixed": [dt.date(2026, 1, 2), "2026-01-03"]}
+    )
+    manifest = raw_store.capture(
+        source_id="tushare",
+        dataset="stock_daily",
+        request_id="req1",
+        response=mixed_df,
+    )
+    assert manifest["row_count"] == 2
+    assert Path(manifest["path"]).is_file()

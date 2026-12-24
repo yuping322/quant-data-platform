@@ -46,8 +46,10 @@ class RawArtifactStore:
         base = self.root / f"source={source_id}" / f"dataset={dataset}" / f"request_id={request_id}"
         base.mkdir(parents=True, exist_ok=True)
         if isinstance(response, pd.DataFrame):
+            from qdata.core.store.parquet import write_atomic_parquet
+
             payload = base / f"attempt={attempt_id}.parquet"
-            response.to_parquet(payload, index=False, compression="zstd")
+            write_atomic_parquet(response, payload)
             row_count = len(response)
             schema = ",".join(f"{c}:{response[c].dtype}" for c in response.columns)
         else:
