@@ -35,6 +35,27 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
     {"dataset": "trading_calendar", "source_id": "akshare.sse.tool_trade_date_hist_sina",
      "provider_family": "akshare", "upstream": "sina",
      "endpoint": "tool_trade_date_hist_sina", "role": "verification", "priority": 30},
+    {"dataset": "stock_daily", "source_id": "tencent.quote.stock_daily", "provider_family": "tencent",
+     "upstream": "tencent", "endpoint": "ifzq_kline", "role": "supplement", "priority": 25},
+    {"dataset": "stock_valuation", "source_id": "tencent.quote.stock_valuation", "provider_family": "tencent",
+     "upstream": "tencent", "endpoint": "qt_gtimg", "role": "supplement", "priority": 25},
+    {"dataset": "stock_daily", "source_id": "sina.quote.stock_daily", "provider_family": "sina",
+     "upstream": "sina", "endpoint": "CN_MarketData.getKLineData", "role": "emergency", "priority": 40},
+    {"dataset": "financial_income", "source_id": "eastmoney.f10.financial_income",
+     "provider_family": "eastmoney",
+     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GINCOME", "role": "supplement", "priority": 20},
+    {"dataset": "financial_balance", "source_id": "eastmoney.f10.financial_balance",
+     "provider_family": "eastmoney",
+     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GBALANCE", "role": "supplement", "priority": 20},
+    {"dataset": "financial_cashflow", "source_id": "eastmoney.f10.financial_cashflow",
+     "provider_family": "eastmoney",
+     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GCASHFLOW", "role": "supplement", "priority": 20},
+    {"dataset": "financial_income", "source_id": "sina.f10.financial_income", "provider_family": "sina",
+     "upstream": "sina", "endpoint": "vDOWN_ProfitStatement", "role": "supplement", "priority": 30},
+    {"dataset": "financial_balance", "source_id": "sina.f10.financial_balance", "provider_family": "sina",
+     "upstream": "sina", "endpoint": "vDOWN_BalanceSheet", "role": "supplement", "priority": 30},
+    {"dataset": "financial_cashflow", "source_id": "sina.f10.financial_cashflow", "provider_family": "sina",
+     "upstream": "sina", "endpoint": "vDOWN_CashFlow", "role": "supplement", "priority": 30},
 )
 
 
@@ -122,4 +143,23 @@ class ProviderRegistry:
         return isinstance(source_id, str) and self.get(source_id) is not None
 
 
-__all__ = ["ProviderRegistry", "legacy_bindings"]
+def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding, ...]:
+    """Register zero-SDK free providers (EastMoney F10, Tencent Quote, Sina F10/Quote)."""
+    from .eastmoney import EastMoneyF10Provider
+    from .sina import SinaF10Provider
+    from .tencent import TencentQuoteProvider
+
+    providers: tuple[Provider, ...] = (
+        EastMoneyF10Provider(),
+        TencentQuoteProvider(),
+        SinaF10Provider(),
+    )
+    registered: list[ProviderBinding] = []
+    for prov in providers:
+        for b in prov.capabilities():
+            registry.register(b.source_id, prov)
+            registered.append(b)
+    return tuple(registered)
+
+
+__all__ = ["ProviderRegistry", "legacy_bindings", "register_free_providers"]
