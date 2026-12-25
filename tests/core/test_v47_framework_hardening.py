@@ -1015,3 +1015,84 @@ def test_round11_catalog_canonical_merge_and_meta_upsert(tmp_path: Path) -> None
     assert list(df3.columns) == orig_cols  # caller df not mutated
     final_meta = sm1.read("stock_info")
     assert set(final_meta["symbol"]) == {"000001.SZ", "600000.SH", "000002.SZ"}
+
+
+def test_round12_adjustment_suspended_stock_and_client_query_order(tmp_path: Path) -> None:
+    """Round 12: apply_adjustment must properly qfq/hfq-adjust stocks absent on
+    the snapshot-wide anchor day (suspended/delisted), and DataClient.query must
+    apply order_by before column projection, handle tz-mixed start/end, and not
+    falsely flag missing_instruments when symbol is projected out."""
+    from qdata.api.client import DataClient
+    from qdata.api.models import DataQuery, ResultStatus
+    from qdata.catalog import Catalog
+    from qdata.storage import CanonicalStore
+    from qdata.transforms.adjustment import apply_adjustment
+
+    # 1. Suspended/delisted stock B absent on anchor day 2026-01-03 (only stock A trades on 01-03)
+    prices = pd.DataFrame(
+        {
+            "symbol": ["A.SH", "A.SH", "B.SZ", "B.SZ"],
+            "date": ["2026-01-01", "2026-01-03", "2026-01-01", "2026-01-02"],
+            "close": [20.0, 10.0, 40.0, 20.0],  # Both had 2-for-1 split
+        }
+    )
+    factors = pd.DataFrame(
+        {
+            "symbol": ["A.SH", "A.SH", "B.SZ", "B.SZ"],
+            "date": ["2026-01-01", "2026-01-03", "2026-01-01", "2026-01-02"],
+            "adj_factor": [1.0, 2.0, 1.0, 2.0],
+        }
+    )
+    qfq, anchor = apply_adjustment(prices, factors, "qfq", anchor_date="2026-01-03")
+    assert anchor == "2026-01-03"
+    # Stock B on 2026-01-01 MUST be adjusted to 40.0 * (1.0 / 2.0) = 20.0 (NOT left raw at 40.0!)
+    b_rows = qfq.loc[qfq["symbol"] == "B.SZ"].sort_values("date")
+    assert abs(float(b_rows.iloc[0]["close"]) - 20.0) < 1e-9
+    assert abs(float(b_rows.iloc[1]["close"]) - 20.0) < 1e-9
+
+    # 2. DataClient.query: order_by column not in columns + projected-out symbol coverage
+    root = tmp_path / "v1_lake"
+    cat = Catalog(root)
+    cstore = CanonicalStore(root)
+    part_df = pd.DataFrame(
+        {
+            "symbol": ["000001.sz", "000001.sz"],
+            "date": ["2026-01-02", "2026-01-01"],
+            "open": [10.0, 9.0],
+            "high": [11.0, 9.5],
+            "low": [9.5, 8.5],
+            "close": [10.5, 9.2],
+            "volume": [100.0, 90.0],
+            "amount": [1050.0, 828.0],
+        }
+    )
+    v = cstore.write_version("stock_daily", "2026-01-01", part_df)
+    cat.register_partition(
+        dataset="stock_daily",
+        partition_value="2026-01-01",
+        version_id=v["version_id"],
+        path=v["path"],
+        checksum=v["checksum"],
+        contract_version="1.0.0",
+        materialization_id=v["materialization_id"],
+    )
+    cat.create_snapshot(
+        cat.active_partitions("stock_daily"),
+        snapshot_id="snap_r12",
+        publish=True,
+    )
+    client = DataClient(root)
+    res = client.query(
+        DataQuery(
+            dataset="stock_daily",
+            instruments=("000001.SZ",),  # uppercase vs lowercase in file
+            columns=("close",),          # omits both 'date' (order_by) and 'symbol'
+            order_by=("date",),
+            limit=1,
+        )
+    )
+    assert list(res.data.columns) == ["close"]
+    assert len(res.data) == 1
+    assert abs(float(res.data.iloc[0]["close"]) - 9.2) < 1e-9  # 2026-01-01 comes first!
+    assert not res.coverage.missing_instruments
+    assert res.status == ResultStatus.COMPLETE

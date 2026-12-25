@@ -89,17 +89,22 @@ def apply_adjustment(
     merged = merged.sort_values(tmp_order_col, kind="mergesort").reset_index(drop=True)
 
     anchor_ts = pd.Timestamp(anchor)
-    if (f[date_col] == anchor_ts).any():
-        anchor_map = f.loc[f[date_col] == anchor_ts].set_index(key)[tmp_factor_col].to_dict()
+    f_pos = f.loc[f[tmp_factor_col] > 0].sort_values(date_col)
+    if mode == "qfq":
+        # Prefer each instrument's last positive factor on or before anchor_ts so
+        # suspended/delisted stocks still adjust continuously instead of getting ratio=1.0.
+        on_or_before = f_pos.loc[f_pos[date_col] <= anchor_ts].groupby(key)[tmp_factor_col].last()
+        fallback = f_pos.groupby(key)[tmp_factor_col].first()
+        anchor_map = on_or_before.combine_first(fallback).to_dict()
     else:
-        grouped = f.sort_values(date_col).groupby(key)[tmp_factor_col]
-        anchor_map = (grouped.last() if mode == "qfq" else grouped.first()).to_dict()
+        on_or_after = f_pos.loc[f_pos[date_col] >= anchor_ts].groupby(key)[tmp_factor_col].first()
+        fallback = f_pos.groupby(key)[tmp_factor_col].last()
+        anchor_map = on_or_after.combine_first(fallback).to_dict()
     anchor_series = merged[key].map(anchor_map)
-    # Instruments absent from the anchor day (or with non-positive anchor factor)
-    # fall back to their own factor, avoiding NaN/inf adjusted prices.
-    anchor_series = anchor_series.where(anchor_series > 0).fillna(merged[tmp_factor_col])
     anchor_series = anchor_series.where(anchor_series > 0)
-    ratio = (merged[tmp_factor_col] / anchor_series).fillna(1.0)
+    ratio = (merged[tmp_factor_col] / anchor_series).where(
+        (merged[tmp_factor_col] > 0) & (anchor_series > 0)
+    ).fillna(1.0)
 
     for col in fields:
         if col in merged.columns:

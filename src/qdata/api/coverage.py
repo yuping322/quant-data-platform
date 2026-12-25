@@ -125,8 +125,8 @@ def missing_instruments(
     seen: set[str] = set()
     for col in columns:
         if col in frame.columns:
-            seen |= {str(v) for v in frame[col].dropna().unique()}
-    return tuple(sorted(x for x in requested if str(x) not in seen))
+            seen |= {str(v).upper() for v in frame[col].dropna().unique()}
+    return tuple(sorted(x for x in requested if str(x).upper() not in seen))
 
 
 def missing_fields(frame: pd.DataFrame, requested: tuple[str, ...]) -> tuple[str, ...]:

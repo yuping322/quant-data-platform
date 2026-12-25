@@ -153,13 +153,14 @@ class DataClient:
             if adj_warning:
                 warnings.append(adj_warning)
 
-        frame = self._project(frame, requested_columns)
-        frame = self._order_and_limit(frame, query, contract)
+        ordered_frame = self._order_and_limit(frame, query, contract)
+        frame = self._project(ordered_frame, requested_columns)
 
         coverage = self._coverage_report(
             sid=sid, query=query, contract=contract, frame=frame,
             present=[p["partition_value"] for p in partitions],
             requested_columns=requested_columns, unreadable=len(read.missing),
+            instrument_frame=ordered_frame,
         )
         if coverage.method == "unverified" and (query.start is not None or query.end is not None):
             warnings.append(
@@ -210,12 +211,14 @@ class DataClient:
             out = self._filter_instruments(out, query.instruments)
         time_field = contract.time_semantics.business_time_field
         if time_field and time_field in out.columns:
-            values = pd.to_datetime(out[time_field], errors="coerce")
+            from qdata.transforms.pit import _normalize_pit_timestamps
+
             if query.start is not None:
-                out = out.loc[values >= pd.Timestamp(query.start)]
-                values = values.loc[out.index]
-            if query.end is not None:
-                out = out.loc[values <= pd.Timestamp(query.end)]
+                values, start_ts = _normalize_pit_timestamps(out[time_field], query.start)
+                out = out.loc[values >= start_ts]
+            if query.end is not None and not out.empty:
+                values, end_ts = _normalize_pit_timestamps(out[time_field], query.end)
+                out = out.loc[values <= end_ts]
         for condition in query.filters:
             if condition.field not in out.columns:
                 continue
@@ -245,9 +248,10 @@ class DataClient:
         wanted = {str(x) for x in instruments}
         if "instrument_id" in candidates:
             wanted |= self._resolve_aliases(instruments)
+        wanted_upper = {w.upper() for w in wanted}
         mask = pd.Series(False, index=frame.index)
         for col in candidates:
-            mask |= frame[col].astype(str).isin(wanted)
+            mask |= frame[col].astype(str).str.upper().isin(wanted_upper)
         return frame.loc[mask]
 
     def _resolve_aliases(self, instruments: tuple[str, ...]) -> set[str]:
@@ -305,7 +309,7 @@ class DataClient:
     def _project(frame: pd.DataFrame, requested: list[str]) -> pd.DataFrame:
         if not requested:
             return frame
-        out = frame
+        out = frame.copy()
         for col in requested:
             if col not in out.columns:
                 out[col] = pd.NA
@@ -328,11 +332,13 @@ class DataClient:
     def _coverage_report(
         self, *, sid: str, query: DataQuery, contract: Any, frame: pd.DataFrame,
         present: list[str], requested_columns: list[str], unreadable: int,
+        instrument_frame: pd.DataFrame | None = None,
     ) -> Coverage:
         partition_coverage = self._coverage.partitions(
             snapshot_id=sid, dataset=query.dataset, contract=contract,
             start=query.start, end=query.end, present=present,
         )
+        inst_src = instrument_frame if instrument_frame is not None else frame
         return Coverage(
             requested_start=_day(query.start) if query.start is not None else None,
             requested_end=_day(query.end) if query.end is not None else None,
@@ -341,7 +347,7 @@ class DataClient:
             expected_partitions=len(partition_coverage.expected) or None,
             present_partitions=len(partition_coverage.present),
             missing_partitions=partition_coverage.missing,
-            missing_instruments=missing_instruments(frame, query.instruments, _INSTRUMENT_COLUMNS),
+            missing_instruments=missing_instruments(inst_src, query.instruments, _INSTRUMENT_COLUMNS),
             missing_fields=missing_fields(frame, tuple(requested_columns)),
             method="unverified" if unreadable else partition_coverage.method,
         )
