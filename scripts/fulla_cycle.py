@@ -81,6 +81,14 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
             continue
         folder = root / "quarterly" / name
         fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True))
+        keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+        conflicts = fresh.duplicated(subset=keys, keep=False)
+        # Do not guess which version of simultaneous disclosures is authoritative.
+        # Neither variant is published. Subsequent queries retry the same dates.
+        held = int(conflicts.sum())
+        if held:
+            print(f"::warning::{name} held {held} conflicting disclosure rows for review")
+            fresh = fresh.loc[~conflicts]
         if not fresh.empty:
             if (pd.to_datetime(fresh.pub_date).dt.date > through).any():
                 raise ValueError("Future disclosure")
@@ -97,7 +105,7 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
                 write_atomic_parquet(
                     group, target, schema={f.name: f.dtype for f in DEFAULT_CONTRACTS.get(name).fields}
                 )
-        report[name] = {"appended": len(fresh)}
+        report[name] = {"appended": len(fresh), "conflicting_rows_held": held}
     return report
 
 

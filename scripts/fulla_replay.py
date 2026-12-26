@@ -25,10 +25,15 @@ def replay(source: Path) -> None:
     for name, (path, original) in expected.items():
         try:
             replayed = pd.read_parquet(path)
+            if name == "convert_bond_hist":
+                zeros = replayed[["open", "high", "low"]].eq(0).any(axis=1)
+                print("Remaining zero quotes", zeros.sum(), "zero volume", replayed.volume[zeros].eq(0).sum())
             validate_addition(name, replayed)
             keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
-            if not original[keys].sort_values(keys, ignore_index=True).equals(
-                replayed[keys].sort_values(keys, ignore_index=True)
+            if (
+                not original[keys]
+                .sort_values(keys, ignore_index=True)
+                .equals(replayed[keys].sort_values(keys, ignore_index=True))
             ):
                 raise ValueError("Different key set from prior run")
             print("Verified", name, len(replayed))

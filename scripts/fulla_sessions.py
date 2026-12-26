@@ -154,13 +154,18 @@ def transform(name, raw, day, fetch):
             f["amplitude"] = (f.high - f.low) / f.pre_close.replace(0, float("nan")) * 100
         else:
             adj = (
-                fetch("fund_adj", day)
-                .drop_duplicates("ts_code", keep="last")
-                .set_index("ts_code")
-                .adj_factor
+                fetch("fund_adj", day).drop_duplicates("ts_code", keep="last").set_index("ts_code").adj_factor
             )
             f["adj_factor"] = f.symbol.map(adj)
             f = f.rename(columns={"symbol": "etf_code", "change_pct": "pct_change"})
+    elif name == "convert_bond_hist":
+        # The provider can send three zero quotes for a non-trading bond.
+        # Keep the settlement close. No open, high or low was observed.
+        quotes = ["open", "high", "low"]
+        no_trade = f.volume.eq(0) & f.amount.eq(0) & f.close.gt(0) & f[quotes].eq(0).all(axis=1)
+        if no_trade.any():
+            print(f"Untraded bonds with zero OHL on {day}: {no_trade.sum()}")
+            f.loc[no_trade, quotes] = float("nan")
     elif name == "stock_valuation":
         f = f.rename(
             columns={

@@ -97,3 +97,48 @@ def test_missing_operator_gate_before_publication():
         'rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT"'
     )
     assert "inputs.dry_run" in workflow
+
+
+def test_zero_quotes_only_normalized_for_untraded_bonds(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from scripts.fulla_cycle import fulla_sessions, validate_addition
+
+    raw = pd.DataFrame(
+        [{"ts_code": "bond", "open": 0.0, "high": 0.0, "low": 0.0, "close": 110.0, "vol": 0, "amount": 0}]
+    )
+    name = "convert_bond_hist"
+    clean = fulla_sessions.transform(name, raw, "2026-12-25", None).assign(date="2026-12-25")
+    assert clean[["open", "high", "low"]].isna().all().all()
+    assert clean.close.iloc[0] == 110.0
+    validate_addition(name, clean)
+    traded = fulla_sessions.transform(name, raw.assign(vol=1), "2026-12-25", None)
+    with pytest.raises(ValueError, match="non_positive"):
+        validate_addition(name, traded.assign(date="2026-12-25"))
+
+
+def test_conflicting_disclosures_do_not_poison_weekly_cycle(tmp_path, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from scripts import fulla_cycle
+
+    name = "financial_balance"
+    folder = tmp_path / "quarterly" / name
+    folder.mkdir(parents=True)
+    frame = pd.DataFrame(
+        {
+            "symbol": ["s1", "s1", "s2"],
+            "total_assets": [100, 200, 300],
+            "report_date": "2026-09-30",
+            "pub_date": "2026-12-25",
+            "report_type": "1",
+        }
+    )
+    frame.iloc[:1].assign(pub_date="2026-12-20").to_parquet(folder / "old.parquet")
+    provider = SimpleNamespace(fetch=lambda req: SimpleNamespace(error=None, data=frame))
+    monkeypatch.setattr(fulla_cycle, "WEEKLY_EXTRA_DATASETS", [name])
+    first = fulla_cycle.weekly(tmp_path, date(2026, 12, 25), 1, provider)
+    assert first[name] == {"appended": 1, "conflicting_rows_held": 2}
+    second = fulla_cycle.weekly(tmp_path, date(2026, 12, 25), 1, provider)
+    assert second[name]["appended"] == 0
