@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Inspect partition counts and bounds without reading market records
+      - name: Inspect shard counts and dates (aggregates only)
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -31,12 +31,25 @@ jobs:
                   name = '/'.join(parts[:2]).removesuffix('.parquet')
                   if not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+', name):
                       continue
-                  dates = re.findall(r'\d{4}-\d{2}-\d{2}', path)
-                  tables[name].append(max(dates, default='-'))
+                  tables[name].append(path.strip())
           if not tables:
               raise SystemExit("Empty or unrecognized lake")
-          print('|Table|Files|Latest partition|')
-          print('|---|---:|---|')
-          for name, dates in sorted(tables.items()):
-              print(f'|{name}|{len(dates)}|{max(dates)}|')
+          with open(sys.argv[1]+".sample", "w") as sample:
+              for name, paths in sorted(tables.items()):
+                  print(f'{name}: {len(paths)} files')
+                  if name.startswith("daily/") or name == "meta/trading_calendar":
+                      print(max(paths), file=sample)
+          PY
+          rclone copy "$LAKE/market_data" "$RUNNER_TEMP/sample" --files-from "$RUNNER_TEMP/paths.sample" --transfers 8
+          pip install -q pyarrow
+          python - "$RUNNER_TEMP/sample" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import sys, pyarrow.compute as pc, pyarrow.parquet as pq
+          root = Path(sys.argv[1])
+          for path in sorted(root.rglob("*.parquet")):
+              pf = pq.ParquetFile(path)
+              cols = pf.schema_arrow.names
+              if "date" in cols:
+                  dates = pf.read(columns=["date"])["date"]
+                  print(path.relative_to(root), pc.max(dates), "rows", len(dates), "fields", ",".join(cols))
           PY
