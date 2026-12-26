@@ -70,3 +70,26 @@ jobs:
                   if key in latest:
                       print(key, latest[key].value_counts().head().to_dict())
           PY
+
+      - name: Check bulk API coverage for last stored session (no row data)
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+        run: |
+          pip install -q tushare
+          python - "$RUNNER_TEMP/sample" <<'PY'
+          from pathlib import Path
+          import os, sys, pandas as pd, tushare as ts
+          pro = ts.pro_api(os.environ['TUSHARE_TOKEN'],timeout=15)
+          pro._DataApi__http_url = "https://api.waditu.com/dataapi"
+          base = Path(sys.argv[1]) / "daily"
+          day = pd.Timestamp(max(pd.read_parquet(p,columns=['date']).date.max() for p in (base/'stock_daily').glob('*.parquet')))
+          print("Reference session",day)
+          for api in 'daily daily_basic adj_factor stk_limit moneyflow fund_daily fund_adj cb_daily top_list limit_list_d block_trade margin_detail moneyflow_hsgt index_dailybasic index_daily sw_daily'.split():
+              try:
+                  frame = getattr(pro,api)(trade_date=day.strftime('%Y%m%d'))
+                  print("Provider",api,len(frame),','.join(frame.columns))
+                  if api in ('fund_daily','cb_daily','daily_basic','index_dailybasic','moneyflow_hsgt'):
+                      print("Units",api,frame.select_dtypes('number').abs().median().round(3).to_dict())
+              except Exception as e:
+                  print('Provider',api,type(e).__name__,str(e).replace(os.environ['TUSHARE_TOKEN'],'***')[:100])
+          PY
