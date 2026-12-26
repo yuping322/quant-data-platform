@@ -270,4 +270,4 @@ def test_workflow_yaml_structure_and_guards():
     assert len(checkout_steps) == 1
     pinned_ref = str(checkout_steps[0].get("with", {}).get("ref", ""))
     assert "ROUTINE_UPDATE_REF" in pinned_ref
-    assert "routine-lake-r2" in pinned_ref
+    assert "routine-lake-r3" in pinned_ref

@@ -298,6 +298,7 @@ def run_doctor_gate(
         "critical": critical,
         "warning": warning,
         "parse_errors": parse_errors,
+        "checks": checks,
     }
 
 

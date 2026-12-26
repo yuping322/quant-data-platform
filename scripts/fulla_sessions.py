@@ -62,13 +62,17 @@ def sessions(root, today, requested):
     return days
 
 
+class EmptyBatch(ValueError):
+    """A valid provider response with no session records."""
+
+
 def batch(pro, api, day, **params):
     stamp = day.replace("-", "")
     for attempt in range(3):
         try:
             frame = getattr(pro, api)(trade_date=stamp, **params)
             if frame is None or frame.empty:
-                raise ValueError(f"{api} empty for {day}")
+                raise EmptyBatch(f"{api} empty for {day}")
             if not frame.trade_date.eq(stamp).all():
                 raise ValueError(f"{api} unexpected date for {day}")
             return frame
@@ -259,7 +263,16 @@ def update(root: Path, mode: str, requested: str | None, days: int):
                 if set(raw.ts_code) != set(codes) or len(raw) != len(codes):
                     raise ValueError(f"Incomplete index universe on {day}")
             else:
-                raw = fetch(api, day)
+                try:
+                    raw = fetch(api, day)
+                except EmptyBatch:
+                    if name != "north_money" or requested:
+                        raise
+                    # Connect and the mainland exchanges have different calendars.
+                    # Never turn a missing observation into a zero or a valid session.
+                    print(f"::warning::No Connect record for {day}, retaining the last reported date")
+                    report.setdefault("unavailable", []).append(f"{name}/{day}")
+                    continue
             frame = transform(name, raw, day, fetch)
             if name in ("stock_daily", "stock_valuation", "adj_factor", "money_flow", "stk_limit_price") and (
                 frame.symbol.duplicated().any() or frame.symbol.isna().any()
@@ -278,5 +291,7 @@ def update(root: Path, mode: str, requested: str | None, days: int):
                 report.setdefault("unavailable", []).append(f"{name}/{day}")
                 continue
             rows[day] = write_shard(directory, sample, day, frame)
+        if name == "north_money" and not requested and max([latest, *rows]) < due[-5]:
+            raise ValueError("Connect missing for five consecutive sessions")
         report["tables"][name] = {"through": max([latest, *rows]), "appended": rows}
     return report

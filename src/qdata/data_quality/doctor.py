@@ -238,6 +238,16 @@ def _check_schema() -> CheckResult:
                 "critical": sorted(issue_tables["critical"]),
                 "warning": sorted(issue_tables["warning"]),
             },
+            "audit_counts": {
+                f"{table}/{check}": sum(
+                    e.get("table") == table and e.get("check") == check
+                    for e in data.get("events", [])
+                )
+                for table, check in sorted({
+                    (e.get("table", ""), e.get("check", ""))
+                    for e in data.get("events", []) if e.get("severity") in ("critical", "warning")
+                })
+            },
             "audit_exit_code": rc,
             "tables_scanned": data.get("tables_scanned", 0),
         },

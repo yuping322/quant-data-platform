@@ -82,3 +82,21 @@ def test_append_preserves_schema_and_history(tmp_path, monkeypatch):
     assert old.read_bytes() == before
     row = pd.read_parquet(new).iloc[0]
     assert (row.adjust, row.amount, row.volume, row.amplitude) == ("none", 2000, 300, 5)
+
+
+def test_archive_schema_gate_remains_strict_for_required_fields(monkeypatch):
+    from qdata.data_quality.audit import _check_schema
+
+    schema = {"total_assets": "float64", "notes_payable": "float64"}
+    issues = []
+    monkeypatch.setenv("QDATA_FULLA_SESSIONS", "1")
+    _check_schema(issues, "financial_balance", "2025", set(), schema)
+    assert [(i.check, i.severity) for i in issues] == [
+        ("legacy_quarterly_coverage", "medium"),
+        ("missing_columns", "high"),
+    ]
+    assert issues[1].before == ["total_assets"]
+    monkeypatch.delenv("QDATA_FULLA_SESSIONS")
+    issues = []
+    _check_schema(issues, "financial_balance", "2025", {"total_assets"}, schema)
+    assert issues[0].severity == "high"

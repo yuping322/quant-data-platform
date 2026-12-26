@@ -70,6 +70,19 @@ def _check_schema(issues: list[Issue], table: str, partition: str,
                   cols: set[str], schema_def: dict[str, str]) -> None:
     expected = set(schema_def)
     missing = sorted(expected - cols)
+    # The existing FullA quarterly archive predates the additive fields introduced
+    # after v1.0.1. Surface only these absences as coverage warnings in the daily
+    # append job. Never write placeholders or excuse missing required columns.
+    if os.environ.get("QDATA_FULLA_SESSIONS") == "1":
+        additive = {
+            "financial_balance": {"noncurrent_liab_1y", "other_receivables", "notes_payable"},
+            "financial_cashflow": {"cash_dividend_paid", "cash_and_equivalents_end"},
+        }.get(table, set())
+        absent = sorted(additive.intersection(missing))
+        if absent:
+            issues.append(Issue(table, partition, "legacy_quarterly_coverage", "medium",
+                                f"Unavailable historical fields: {absent}", fixable=False))
+            missing = sorted(set(missing) - additive)
     if missing:
         issues.append(Issue(table, partition, "missing_columns", "high",
                             f"missing {len(missing)} schema cols: {missing[:5]}",
