@@ -7,9 +7,8 @@ than smoothed over.
 """
 from __future__ import annotations
 
-import os
-
 import json
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -476,7 +475,11 @@ def open_client(
     snapshot: str = "latest",
     **kwargs: Any,
 ) -> DataClient:
-    resolved = root if root is not None else (os.environ.get("QDATA_ROOT") or os.environ.get("QDATA_MARKET_DATA_DIR"))
+    resolved = (
+        root
+        if root is not None
+        else (os.environ.get("QDATA_ROOT") or os.environ.get("QDATA_MARKET_DATA_DIR"))
+    )
     if not resolved:
         raise ValueError("root is required unless QDATA_ROOT or QDATA_MARKET_DATA_DIR is set")
     return DataClient(resolved, snapshot=snapshot, **kwargs)

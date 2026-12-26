@@ -9,8 +9,8 @@ stay usable for inspecting a broken environment.  Write commands all accept
 from __future__ import annotations
 
 import argparse
-import os
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -308,7 +308,11 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qdata", description="Quant data platform")
-    parser.add_argument("--root", default=os.environ.get("QDATA_ROOT") or "./data", help="platform root directory (or QDATA_ROOT)")
+    parser.add_argument(
+        "--root",
+        default=os.environ.get("QDATA_ROOT") or "./data",
+        help="platform root directory (or QDATA_ROOT)",
+    )
     parser.add_argument("--json", action="store_true", help="machine readable output")
     sub = parser.add_subparsers(dest="command", required=True)
 
