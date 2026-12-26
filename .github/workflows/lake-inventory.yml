@@ -38,18 +38,35 @@ jobs:
               for name, paths in sorted(tables.items()):
                   print(f'{name}: {len(paths)} files')
                   if name.startswith("daily/") or name == "meta/trading_calendar":
-                      print(max(paths), file=sample)
+                      import re
+                      # Include current-year shards so Q4 does not mask later monthly additions.
+                      import datetime
+                      year = datetime.date.today().year
+                      for path in paths:
+                          if path == max(paths) or re.search(f"/{year}[_\.]", path):
+                              print(path, file=sample)
           PY
           rclone copy "$LAKE/market_data" "$RUNNER_TEMP/sample" --files-from "$RUNNER_TEMP/paths.sample" --transfers 8
-          pip install -q pyarrow
+          pip install -q pyarrow pandas
           python - "$RUNNER_TEMP/sample" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           from pathlib import Path
           import sys, pyarrow.compute as pc, pyarrow.parquet as pq
           root = Path(sys.argv[1])
+          import pandas as pd
           for path in sorted(root.rglob("*.parquet")):
               pf = pq.ParquetFile(path)
-              cols = pf.schema_arrow.names
-              if "date" in cols:
-                  dates = pf.read(columns=["date"])["date"]
-                  print(path.relative_to(root), pc.max(dates), "rows", len(dates), "fields", ",".join(cols))
+              if "date" not in pf.schema_arrow.names:
+                  continue
+              dates = pf.read(columns=["date"])["date"]
+              print(path.relative_to(root), pc.max(dates), "rows", len(dates))
+              if path.parent.name == "daily" or path != max(path.parent.glob("*.parquet")):
+                  continue
+              frame = pf.read().to_pandas()
+              latest = frame[frame.date == frame.date.max()]
+              print(path.parent.name, "sample stats", len(latest),
+                    {c:(str(frame[c].dtype), round(float(latest[c].abs().median()),4) if latest[c].count() else None)
+                     for c in frame.select_dtypes("number")})
+              for key in ("adjust","limit_type","_source"):
+                  if key in latest:
+                      print(key, latest[key].value_counts().head().to_dict())
           PY
