@@ -11,6 +11,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 LAKE_LAYERS: tuple[str, ...] = ("daily", "quarterly", "event", "macro", "meta")
@@ -169,6 +170,19 @@ def _extract_min_max_dates_from_file(
         if col not in names:
             continue
         try:
+            # Read only the footer when all row groups have typed date bounds.
+            dtype = pf.schema_arrow.field(col).type
+            if pa.types.is_date(dtype) or pa.types.is_timestamp(dtype):
+                idx = pf.schema.names.index(col)
+                stats = [pf.metadata.row_group(i).column(idx).statistics for i in range(pf.num_row_groups)]
+                if stats and all(stat is not None and stat.has_min_max for stat in stats):
+                    lo = coerce_to_date(min(stat.min for stat in stats))
+                    hi = coerce_to_date(max(stat.max for stat in stats))
+                    if lo is not None and hi is not None:
+                        return lo, hi
+        except Exception:
+            pass  # Fall back to column values for missing or unsupported statistics.
+        try:
             values = pf.read(columns=[col]).column(0).to_pylist()
         except Exception:
             continue
@@ -220,24 +234,14 @@ def extract_date_range(
         return None, None, 0
     first_d: date | None = None
     last_d: date | None = None
-    if len(files) <= 20:
-        for p in files:
-            lo, hi = _extract_min_max_dates_from_file(p, date_cols=cols)
-            if lo is not None and (first_d is None or lo < first_d):
-                first_d = lo
-            if hi is not None and (last_d is None or hi > last_d):
-                last_d = hi
-    else:
-        for p in files:
-            lo, _ = _extract_min_max_dates_from_file(p, date_cols=cols)
-            if lo is not None:
-                first_d = lo
-                break
-        for p in reversed(files):
-            _, hi = _extract_min_max_dates_from_file(p, date_cols=cols)
-            if hi is not None:
-                last_d = hi
-                break
+    # A quarterly file sorts after same-year daily additions. Filenames are
+    # insufficient for determining coverage when several shard layouts coexist.
+    for p in files:
+        lo, hi = _extract_min_max_dates_from_file(p, date_cols=cols)
+        if lo is not None and (first_d is None or lo < first_d):
+            first_d = lo
+        if hi is not None and (last_d is None or hi > last_d):
+            last_d = hi
     return first_d, last_d, len(files)
 
 

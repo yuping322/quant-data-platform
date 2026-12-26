@@ -28,7 +28,7 @@ on:
         default: false
         type: boolean
       ref:
-        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or routine-lake-r3)"
+        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or routine-lake-r4)"
         required: false
         default: ""
         type: string
@@ -66,11 +66,11 @@ jobs:
       - name: Checkout pinned release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r3' }}
+          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r4' }}
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r3' }}
+          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r4' }}
         run: |
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"

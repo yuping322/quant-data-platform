@@ -100,3 +100,15 @@ def test_archive_schema_gate_remains_strict_for_required_fields(monkeypatch):
     issues = []
     _check_schema(issues, "financial_balance", "2025", {"total_assets"}, schema)
     assert issues[0].severity == "high"
+
+
+@pytest.mark.parametrize("statistics", [True, False])
+def test_mixed_quarter_and_day_shards_use_actual_dates(tmp_path, statistics):
+    from qdata.data_quality._layout import extract_date_range
+
+    for year in range(2006, 2027):
+        pd.DataFrame({"date": [date(year, 12, 18)]}).to_parquet(tmp_path / f"{year}_Q4.parquet")
+    pd.DataFrame({"date": [date(2026, 12, 24), date(2026, 12, 25)]}).to_parquet(
+        tmp_path / "2026_12_25.parquet", write_statistics=statistics, row_group_size=1
+    )
+    assert extract_date_range(tmp_path) == (date(2006, 12, 18), date(2026, 12, 25), 22)
