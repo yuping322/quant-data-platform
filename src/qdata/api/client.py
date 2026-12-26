@@ -7,6 +7,8 @@ than smoothed over.
 """
 from __future__ import annotations
 
+import os
+
 import json
 from pathlib import Path
 from typing import Any
@@ -458,8 +460,15 @@ def _day(value: Any) -> str:
     return pd.Timestamp(value).strftime("%Y-%m-%d")
 
 
-def open_client(root: str | Path, snapshot: str = "latest", **kwargs: Any) -> DataClient:
-    return DataClient(root, snapshot=snapshot, **kwargs)
+def open_client(
+    root: str | Path | None = None,
+    snapshot: str = "latest",
+    **kwargs: Any,
+) -> DataClient:
+    resolved = root if root is not None else (os.environ.get("QDATA_ROOT") or os.environ.get("QDATA_MARKET_DATA_DIR"))
+    if not resolved:
+        raise ValueError("root is required unless QDATA_ROOT or QDATA_MARKET_DATA_DIR is set")
+    return DataClient(resolved, snapshot=snapshot, **kwargs)
 
 
 __all__ = ["DataClient", "open_client"]

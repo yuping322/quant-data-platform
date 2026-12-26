@@ -15,7 +15,7 @@ import pytest
 from qdata.core.store.parquet import PartitionManager
 from qdata.data.storage import StorageDataSource
 from qdata.providers._free_utils import is_valid_secucode, normalize_cn_symbol, normalize_iso_date
-from qdata.providers.eastmoney import EastMoneyF10Provider
+from qdata.providers.eastmoney import EastMoneyF10Provider, EastMoneyMarketProvider
 from qdata.providers.sina import SinaF10Provider
 from qdata.providers.spi import ProviderRequest
 from qdata.providers.tencent import TencentQuoteProvider
@@ -216,3 +216,67 @@ def test_storage_get_trading_calendar_count_zero():
     source = SimpleNamespace(_manager=SimpleNamespace(read=lambda _t: df))
     assert len(StorageDataSource.get_trading_calendar(source, count=0)) == 0
     assert len(StorageDataSource.get_trading_calendar(source, count=2)) == 2
+
+
+def test_etf_index_nav_free_providers_validate_symbols_and_compact_dates():
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("HTTP should not be invoked for invalid symbol")
+
+    for prov, ds in (
+        (TencentQuoteProvider(http_get=fail_if_called), "etf_hist"),
+        (TencentQuoteProvider(http_get=fail_if_called), "index_daily"),
+        (EastMoneyMarketProvider(http_get=fail_if_called), "etf_hist"),
+        (EastMoneyMarketProvider(http_get=fail_if_called), "index_daily"),
+        (EastMoneyMarketProvider(http_get=fail_if_called), "fund_nav"),
+    ):
+        for bad in ("", "   ", "../../etc/passwd", ".SH"):
+            resp = prov.fetch(ProviderRequest(dataset=ds, instruments=(bad,)))
+            assert resp.error is not None
+            assert not called
+
+    # Compact YYYYMMDD start/end must normalize for Tencent _fetch_etf_or_index
+    tc_payload = {
+        "data": {
+            "sh510300": {
+                "day": [["2026-03-31", "4.0", "4.1", "4.2", "3.9", "100"]]
+            }
+        }
+    }
+    tc = TencentQuoteProvider(http_get=lambda _u, _p: (200, json.dumps(tc_payload).encode("utf-8")))
+    res_tc = tc.fetch(
+        ProviderRequest(
+            dataset="etf_hist",
+            instruments=("510300.SH",),
+            start="20260101",
+            end="20261231",
+            parameters={"adjust": "none"},
+        )
+    )
+    assert res_tc.error is None
+    assert len(res_tc.data) == 1
+
+    # Compact YYYYMMDD start/end must normalize to YYYY-MM-DD for EastMoney fund_nav
+    captured: list[dict] = []
+
+    def nav_http(_url, params):
+        captured.append(dict(params or {}))
+        payload = {"Data": {"LSJZList": [{"FSRQ": "2026-03-31", "DWJZ": "1.23"}]}}
+        return 200, json.dumps(payload).encode("utf-8")
+
+    em = EastMoneyMarketProvider(http_get=nav_http)
+    res_em = em.fetch(
+        ProviderRequest(
+            dataset="fund_nav",
+            instruments=("510300.SH",),
+            start="20260101",
+            end="20261231",
+        )
+    )
+    assert res_em.error is None
+    assert len(res_em.data) == 1
+    assert captured[0]["startDate"] == "2026-01-01"
+    assert captured[0]["endDate"] == "2026-12-31"

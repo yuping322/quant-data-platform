@@ -33,7 +33,7 @@ def test_schema_registry_is_available_without_provider_sdk() -> None:
     from qdata.schemas import TABLES
 
     tables = TABLES.list_all()
-    assert len(tables) == 110
+    assert len(tables) == 115
     assert {"stock_daily", "financial_income", "trading_calendar"} <= set(tables)
 
 

@@ -1060,3 +1060,110 @@ TABLES.register(STOCK_SUSPEND)
 TABLES.register(STK_LIMIT_PRICE)
 TABLES.register(DAILY_BASIC)
 TABLES.register(INDEX_DAILY_BASIC)
+
+
+OPTION_DAILY = CacheTable(
+    name="option_daily",
+    universe="etf",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "ts_code": "string",
+        "date": "date",
+        "exchange": "string",
+        "pre_settle": "float64",
+        "pre_close": "float64",
+        "open": "float64",
+        "high": "float64",
+        "low": "float64",
+        "close": "float64",
+        "settle": "float64",
+        "volume": "float64",
+        "amount": "float64",
+        "open_interest": "float64",
+        "_source": "string",
+    },
+    primary_key=["ts_code", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    storage_entity_col="ts_code",
+    custom_storage=True,
+)
+
+OPTION_STATS = CacheTable(
+    name="option_stats",
+    universe="etf",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "underlying_code": "string",
+        "underlying_name": "string",
+        "date": "date",
+        "contract_count": "int64",
+        "total_amount": "float64",
+        "total_volume": "float64",
+        "call_volume": "float64",
+        "put_volume": "float64",
+        "pcr_volume": "float64",
+        "open_interest": "float64",
+        "_source": "string",
+    },
+    primary_key=["underlying_code", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    storage_entity_col="underlying_code",
+    custom_storage=True,
+)
+
+CHIP_DISTRIBUTION = CacheTable(
+    name="chip_distribution",
+    universe="stocks",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "symbol": "string",
+        "date": "date",
+        "his_low": "float64",
+        "his_high": "float64",
+        "cost_5pct": "float64",
+        "cost_15pct": "float64",
+        "cost_50pct": "float64",
+        "cost_85pct": "float64",
+        "cost_95pct": "float64",
+        "weight_avg": "float64",
+        "winner_rate": "float64",
+        "_source": "string",
+    },
+    primary_key=["symbol", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    custom_storage=True,
+)
+
+BROKER_RECOMMEND = CacheTable(
+    name="broker_recommend",
+    universe="stocks",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "month": "string",
+        "date": "date",
+        "broker": "string",
+        "symbol": "string",
+        "name": "string",
+        "_source": "string",
+    },
+    primary_key=["month", "broker", "symbol"],
+    storage_layer="daily",
+    frequency="monthly",
+    provider_method=None,
+    custom_storage=True,
+)
+
+TABLES.register(OPTION_DAILY)
+TABLES.register(OPTION_STATS)
+TABLES.register(CHIP_DISTRIBUTION)
+TABLES.register(BROKER_RECOMMEND)

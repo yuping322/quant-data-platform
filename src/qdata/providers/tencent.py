@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
-import requests
+import requests  # type: ignore[import-untyped]
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,
@@ -412,8 +412,8 @@ class TencentQuoteProvider(Provider):
     ) -> ProviderResponse:
         rows: list[dict[str, Any]] = []
         last_status: int | None = None
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         limit = int(request.parameters.get("limit", 640))
         adjust = str(request.parameters.get("adjust", "none" if is_index else "raw_with_adj_factor")).lower()
         chunks = _iter_year_chunks(start_s, end_s, years_per_chunk=2)
@@ -424,6 +424,8 @@ class TencentQuoteProvider(Provider):
 
         for sym in instruments:
             canonical, tc_code = to_tencent_symbol(sym)
+            if not is_valid_secucode(canonical):
+                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
             by_date: dict[date, dict[str, Any]] = {}
             hfq_close_by_date: dict[date, float] = {}
             for c_start, c_end in chunks:

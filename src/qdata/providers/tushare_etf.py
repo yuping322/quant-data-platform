@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import requests
+import requests  # type: ignore[import-untyped]
 
 from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse

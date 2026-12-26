@@ -113,9 +113,19 @@ if not TRUST_ENV:
 
 CACHE_DIR = PROJECT_ROOT / "data_cache"
 FACTOR_CACHE_DIR = CACHE_DIR / "factors"
-_MARKET_DATA_OVERRIDE = os.getenv(
-    "QDATA_MARKET_DATA_DIR", os.getenv("ANALYSIS_V2_MARKET_DATA_DIR", "")
-).strip()
+def _resolve_market_data_override() -> str:
+    direct = os.getenv("QDATA_MARKET_DATA_DIR", "").strip()
+    if direct:
+        return direct
+    qroot = os.getenv("QDATA_ROOT", "").strip()
+    if qroot:
+        p = Path(qroot).expanduser()
+        md = p / "market_data"
+        return str(md if md.is_dir() else p)
+    return os.getenv("ANALYSIS_V2_MARKET_DATA_DIR", "").strip()
+
+
+_MARKET_DATA_OVERRIDE = _resolve_market_data_override()
 MARKET_DATA_DIR = (
     Path(_MARKET_DATA_OVERRIDE).expanduser().resolve()
     if _MARKET_DATA_OVERRIDE

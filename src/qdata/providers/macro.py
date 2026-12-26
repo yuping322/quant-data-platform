@@ -18,12 +18,12 @@ from __future__ import annotations
 import io
 import math
 from collections.abc import Callable, Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import requests
+import requests  # type: ignore[import-untyped]
 
 from ._free_utils import DEFAULT_USER_AGENT
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
@@ -319,8 +319,8 @@ class MacroFreeProvider(Provider):
         return resp.status_code, resp.content
 
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
-        start_d = request.start.date() if hasattr(request.start, "date") else request.start
-        end_d = request.end.date() if hasattr(request.end, "date") else request.end
+        start_d = request.start.date() if isinstance(request.start, datetime) else request.start
+        end_d = request.end.date() if isinstance(request.end, datetime) else request.end
 
         if request.dataset == "bond_yield":
             return self._fetch_bond_yield(start_d, end_d)

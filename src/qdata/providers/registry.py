@@ -354,8 +354,8 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
     for spec in _CORE_BINDINGS:
         from qdata.contracts import DEFAULT_CONTRACTS as registry
 
-        contract = registry.get_or_none(spec["dataset"])
-        if contract is None:
+        spec_contract = registry.get_or_none(spec["dataset"])
+        if spec_contract is None:
             continue
         binding = ProviderBinding(
             dataset=spec["dataset"],
@@ -365,12 +365,12 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
             endpoint=spec["endpoint"],
             role=spec["role"],
             priority=spec["priority"],
-            supported_fields=contract.field_names,
+            supported_fields=spec_contract.field_names,
         )
         by_key[(spec["dataset"], spec["source_id"])] = binding
         # A curated authoritative source demotes the generic legacy route to a
         # fallback rather than leaving two sources claiming authority.
-        legacy_endpoint = contract.metadata.get("provider_method") or f"get_{contract.name}"
+        legacy_endpoint = spec_contract.metadata.get("provider_method") or f"get_{spec_contract.name}"
         legacy_key = (spec["dataset"], f"legacy.router.{legacy_endpoint}")
         if spec["role"] == "authoritative" and legacy_key in by_key:
             old = by_key[legacy_key]

@@ -20,7 +20,7 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
-import requests
+import requests  # type: ignore[import-untyped]
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,

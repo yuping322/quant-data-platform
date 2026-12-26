@@ -42,7 +42,7 @@ from qdata.providers.tushare_etf import match_option_underlying, solve_bs_iv
 
 
 def test_additive_schemas_and_contracts_registered():
-    assert len(DEFAULT_CONTRACTS) == 110
+    assert len(DEFAULT_CONTRACTS) == 115
 
     etf_hist = DEFAULT_CONTRACTS.get("etf_hist")
     assert etf_hist.primary_key == ("etf_code", "date")

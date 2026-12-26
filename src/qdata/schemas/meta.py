@@ -440,3 +440,32 @@ TABLES.register(LOF_LIST)
 TABLES.register(FUND_LIST)
 TABLES.register(NEWS_SOURCES)
 # news_data 已废弃（无数据源），被 stock_news/nwes_flash 替代
+
+
+OPTION_LIST = CacheTable(
+    name="option_list",
+    universe="etf",
+    partition_by="fetch_date",
+    ttl_hours=168,
+    schema={
+        "ts_code": "string",
+        "exchange": "string",
+        "name": "string",
+        "underlying": "string",
+        "call_put": "string",
+        "exercise_price": "float64",
+        "list_date": "date",
+        "delist_date": "date",
+        "maturity_date": "date",
+        "fetch_date": "date",
+        "_source": "string",
+    },
+    primary_key=["ts_code", "fetch_date"],
+    storage_layer="meta",
+    frequency="none",
+    provider_method=None,
+    storage_entity_col="ts_code",
+    custom_storage=True,
+)
+
+TABLES.register(OPTION_LIST)

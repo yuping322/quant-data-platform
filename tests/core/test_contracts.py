@@ -7,7 +7,7 @@ from qdata.contracts import DEFAULT_CONTRACTS, FIELD_METADATA, documented_field_
 
 
 def test_every_legacy_table_has_a_contract():
-    assert len(DEFAULT_CONTRACTS) == 110
+    assert len(DEFAULT_CONTRACTS) == 115
     assert all(c.primary_key and c.fields for c in DEFAULT_CONTRACTS.list())
 
 

@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
-import requests
+import requests  # type: ignore[import-untyped]
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,
@@ -510,6 +510,8 @@ class EastMoneyMarketProvider(Provider):
 
         for sym in request.instruments:
             canonical, secid = _to_eastmoney_secid(sym)
+            if not is_valid_secucode(canonical):
+                return ProviderResponse(error=f"Invalid EastMoney symbol: {sym!r}")
             params = {
                 "secid": secid,
                 "klt": "101",
@@ -549,8 +551,8 @@ class EastMoneyMarketProvider(Provider):
         )
 
     def _fetch_fund_nav(self, request: ProviderRequest) -> ProviderResponse:
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         page_size = int(request.parameters.get("page_size", 40))
         max_pages = int(request.parameters.get("max_pages", 100))
         rows: list[dict[str, Any]] = []
@@ -558,6 +560,8 @@ class EastMoneyMarketProvider(Provider):
 
         for sym in request.instruments:
             code6, canonical, _ = normalize_cn_symbol(sym)
+            if not is_valid_secucode(canonical):
+                return ProviderResponse(error=f"Invalid EastMoney fund symbol: {sym!r}")
             referer = f"https://fundf10.eastmoney.com/jjjz_{code6}.html"
             for page in range(1, max_pages + 1):
                 params = {
