@@ -1,6 +1,13 @@
 name: Routine Data Lake Update · FullA v2
 
+run-name: FullA v2 · ${{ github.event.schedule || inputs.mode }}
+
 on:
+  schedule:
+    - cron: "17 11 * * 1-5"  # 19:17 Shanghai
+    - cron: "37 20 * * 1-5"  # 04:37 next morning, retry if needed
+    - cron: "17 2 * * 6"     # Saturday 10:17
+    - cron: "37 11 * * 6"    # Saturday 19:37, retry if needed
   workflow_dispatch:
     inputs:
       mode:
@@ -33,11 +40,51 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
   issues: write
 
 jobs:
-  update-lake:
+  decide:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Retry missed or unsuccessful schedules only
+        id: decide
+        env:
+          CRON: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PYTHON'
+          import datetime as dt, json, os, subprocess
+          primary = {"37 20 * * 1-5": ("17 11 * * 1-5", 11), "37 11 * * 6": ("17 2 * * 6", 2)}
+          cron = os.environ["CRON"]
+          run = True
+          if cron in primary:
+              title, hour = primary[cron]
+              now = dt.datetime.now(dt.timezone.utc)
+              start = now.replace(hour=hour, minute=17, second=0, microsecond=0)
+              if start > now:
+                  start -= dt.timedelta(days=1)
+              try:
+                  path = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/routine-data-update.yml/runs"
+                  runs = json.loads(subprocess.check_output(
+                      ["gh", "api", path+"?branch=main&event=schedule&per_page=30"], timeout=45
+                  ))["workflow_runs"]
+                  run = not any(r["display_title"] == "FullA v2 · "+title and r["conclusion"] == "success"
+                                and dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")) >= start
+                                for r in runs)
+              except (subprocess.SubprocessError, ValueError, KeyError):
+                  print("::warning::Could not confirm primary, running idempotent update")
+          print("Update required:", run)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("run="+("yes" if run else "no"), file=out)
+          PYTHON
+  update-lake:
+    needs: decide
+    if: needs.decide.outputs.run == 'yes'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
     timeout-minutes: 160
@@ -54,21 +101,23 @@ jobs:
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
       - name: Checkout release ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/routine-lake-v2-r1
+          persist-credentials: false
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ github.sha }}
+          RESOLVED_REF: routine-lake-v2-r1
         run: |
+          test "$(git rev-parse HEAD)" = "c56bacab63e5b94cb6de72130cdc3fd4fab502e5"
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
           echo "RUN_SHA=${SHA}" >> "$GITHUB_ENV"
           echo "Running ref: ${RESOLVED_REF} (${SHA})"
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -215,7 +264,7 @@ jobs:
 
       - name: Upload run report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: routine-update-report-${{ github.run_number }}
           path: ${{ runner.temp }}/routine_update_report.json

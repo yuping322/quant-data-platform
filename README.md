@@ -92,9 +92,26 @@ qdata --root ./data status stock_daily
 qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索引
 ```
 
-例行调度入口 `scripts/routine_update.py`（由 `.github/workflows/routine-data-update.yml`
-调用）执行纯 v2 流程：首次自动 bootstrap → 增量 `IngestionService`（按年粗分片）→
-读路径质量/新鲜度门 → 增量 `export-legacy` 兼容投影 → 原子更新 `snapshots/CURRENT` 与 `manifest.json`。
+### GitHub FullA 例行
+
+生产入口 [routine-data-update.yml](.github/workflows/routine-data-update.yml) 从固定标签
+`routine-lake-v2-r1` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。
+主分支可独立演进。更新生产版本时应新增标签、同步修改工作流的标签和 SHA，再验收云端读写。
+
+- 工作日北京时间 19:17 更新 15 张日频表，次日 04:37 检查主任务是否成功。
+  周六 10:17 检查最近五个交易日并回查四类财报近十天的披露，19:37 为备用时段。
+  GitHub 可能推迟调度。不能确认主任务成功时，备用任务会重新检查数据。
+- 融资融券允许滞后一个交易日，互联互通缺报时保留原日期并告警。无成交的可转债
+  仅在成交量、成交额和开高低价全部为零且收盘价有效时将开高低价置空。
+  同一财报主键的冲突记录不入库，保留历史，输出冲突行数。可选披露源不可用时也会告警。
+- 兼容目录 `market_data` 只追加。原有分片消失、内容改变或快照校验失败时停止发布。
+  年份未变更的分区沿用原版本。校验新版本、旧库兼容文件和清单后最后写入并回读
+  `snapshots/CURRENT`。不要把按年导出的副本叠加到已有的季度或月度分片目录。
+- 日常手动运行保持 `candidate` 为空。`dry_run=true` 只在临时环境验收。
+  首次迁移由 `prepare-fulla-v2.yml` 暂存，确认清单后才可在无指针时显式选用候选快照。
+  已发布的指针禁止用不同候选快照替换。
+- `fulla-status.yml` 用于只读检查当前版本文件齐全性和累计占用，`verify-fulla-feeds.yml`
+  用临时副本回放近期数据。历史快照不会自动删除。通用本地入口仍为 `scripts/routine_update.py`。
 
 写命令退出码可被调度器区分：`0` 完成，`2` 部分完成，`3` 失败，`4` 用法错误。
 
