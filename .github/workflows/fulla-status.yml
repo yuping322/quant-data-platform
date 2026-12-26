@@ -1,0 +1,57 @@
+name: Inspect portable FullA storage
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Count portable versions and check manifest coverage without downloading data
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'unlink "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          rclone lsf "$LAKE/canonical" --fast-list -R --files-only --format sp --separator ' ' > files
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, datetime, os, json, subprocess, re
+          from pathlib import Path
+          sizes = {}
+          total = collections.Counter()
+          for line in Path("files").read_text().splitlines():
+              size, path = line.split(' ', 1)
+              if path in sizes:
+                  raise ValueError("Duplicate remote path")
+              sizes[path] = int(size)
+              total[path.split('/')[0]] += int(size)
+          print("Canonical tables",len(total),"files",len(sizes),"bytes",sum(total.values()))
+          print("Version markers", sum(p.endswith('/_COMMITTED') for p in sizes))
+          print("Current-year version bytes",sum(n for p,n in sizes.items() if
+                f"/partition={datetime.date.today().year}/" in p and p.endswith('/data.parquet')))
+          root = os.environ['LAKE']+'/snapshots/'
+          listing = subprocess.run(['rclone','lsf',root,'--files-only'],capture_output=True,text=True)
+          if listing.returncode not in (0,3):
+              raise SystemExit("Failed to list snapshots")
+          if 'CURRENT' not in listing.stdout.splitlines():
+              print("No published pointer yet")
+              raise SystemExit(0)
+          sid = subprocess.check_output(['rclone','cat',root+'CURRENT'],text=True).strip()
+          if not re.fullmatch(r'snap_\d{14}_[a-f0-9]{10}',sid):
+              raise ValueError("Invalid snapshot ID")
+          doc = json.loads(subprocess.check_output(['rclone','cat',root+sid+'.json']))
+          if doc['snapshot_id']!=sid or doc['status']!='COMMITTED' or not doc['partitions']:
+              raise ValueError("Invalid active manifest")
+          expected = [p['path'].removeprefix('canonical/')+'/'+f for p in doc['partitions']
+                      for f in ('data.parquet','provenance.json','field_state.parquet','_COMMITTED')]
+          if len(set(expected))!=len(expected) or any(sizes.get(p,0)<=0 for p in expected):
+              raise ValueError("Active snapshot has missing or duplicate files")
+          print("Active",sid,"files",len(expected),"bytes",sum(sizes[p] for p in expected))
+          PY
