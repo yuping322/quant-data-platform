@@ -38,3 +38,62 @@ def test_portable_migration(tmp_path):
     old.unlink()
     with pytest.raises(ValueError, match="Missing or modified"):
         snapshot.build(tmp_path, source, minimum=2)
+
+
+def test_inherit_untouched_year_and_fail_closed_on_corruption(tmp_path):
+    source = tmp_path / "market_data"
+    folder = source / "daily/stock_daily"
+    folder.mkdir(parents=True)
+
+    def append(day):
+        pd.DataFrame(
+            {"symbol": ["000001.SZ"], "date": [pd.Timestamp(day)], "close": [12.3], "adjust": ["none"]}
+        ).to_parquet(folder / f"{day}.parquet", index=False)
+
+    append("2025-12-31")
+    append("2026-12-23")
+    first = snapshot.build(tmp_path, source, minimum=1)
+    append("2026-12-24")
+    last = snapshot.build(tmp_path, source, minimum=1)
+    assert first != last
+    parts = snapshot.read_manifest(tmp_path, last)["partitions"]
+    assert parts[0] == snapshot.read_manifest(tmp_path, first)["partitions"][0]
+    assert snapshot.verify(tmp_path, source, minimum=1)["rows"] == 3
+    (tmp_path / parts[0]["path"] / "_COMMITTED").unlink()
+    with pytest.raises(FileNotFoundError):
+        snapshot.verify(tmp_path, source, minimum=1)
+
+
+def test_disclosure_revisions_never_overwrite_history(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from scripts.fulla_cycle import new_disclosures, validate_addition
+
+    name = "financial_income"
+    hist = pd.DataFrame(
+        {
+            "symbol": ["000001.SZ"],
+            "report_date": [pd.Timestamp("2025-12-31")],
+            "report_type": [1.0],
+            "pub_date": [pd.Timestamp("2026-04-15")],
+            "total_revenue": [120.0],
+        }
+    )
+    hist.to_parquet(tmp_path / "2025.parquet")
+    fresh = hist.assign(report_type="1", report_date="2025-12-31", pub_date="2026-04-15")
+    assert new_disclosures(name, tmp_path, fresh).empty
+    revision = fresh.assign(pub_date="2026-04-21", total_revenue=130.0)
+    result = new_disclosures(name, tmp_path, pd.concat([fresh, revision]))
+    assert result["total_revenue"].tolist() == [130.0]
+    validate_addition(name, result)
+    with pytest.raises(ValueError):
+        validate_addition(name, pd.concat([revision, revision]))
+
+
+def test_missing_operator_gate_before_publication():
+    workflow = (Path(__file__).parents[1] / ".github/workflows/routine-data-update.yml").read_text()
+    assert "|| true" not in workflow.split("Publish run summary")[0]
+    assert "rclone check" in workflow
+    assert workflow.index("rclone check") < workflow.index(
+        'rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT"'
+    )
+    assert "inputs.dry_run" in workflow

@@ -189,6 +189,7 @@ def refresh_manifest(
     updated["updated_at_utc"] = now_utc
     if snapshot_id:
         updated["v1_snapshot_id"] = snapshot_id
+        updated["v2_snapshot_id"] = snapshot_id
     if isinstance(updated.get("summary"), dict):
         updated["summary"] = {**updated["summary"], **stats}
     if "generated_at" in updated:
@@ -215,6 +216,7 @@ def refresh_manifest(
         "manifest_path": str(manifest_path),
         "dry_run": dry_run,
         "v1_snapshot_id": snapshot_id,
+        "v2_snapshot_id": snapshot_id,
         **stats,
         "updated_at_utc": now_utc,
     }

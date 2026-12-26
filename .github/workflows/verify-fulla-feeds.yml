@@ -1,0 +1,51 @@
+name: Verify FullA provider replay in temporary storage
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Load a read-only sample from the compatibility archive
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          pip install -q -e '.[tushare]'
+          umask 077
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          root="$RUNNER_TEMP/replay"
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          rclone lsf "$LAKE/market_data" -R --files-only --fast-list > "$RUNNER_TEMP/list"
+          python - "$RUNNER_TEMP/list" > "$RUNNER_TEMP/required" <<'PY'
+          import re,sys
+          from pathlib import Path
+          from scripts.fulla_sessions import APIS
+          from scripts.routine_update import WEEKLY_EXTRA_DATASETS
+          files=Path(sys.argv[1]).read_text().splitlines()
+          print("meta/trading_calendar.parquet")
+          for name in APIS:
+              shards=sorted(f for f in files if re.fullmatch(fr"daily/{name}/\d{{4}}_\d{{2}}_\d{{2}}\.parquet",f))
+              if len(shards)<2:
+                  raise ValueError("Need two daily shards for "+name)
+              print(*shards[-7:],sep="\n")
+          for name in WEEKLY_EXTRA_DATASETS:
+              print(*(f for f in files if re.fullmatch(fr"quarterly/{name}/[^/]+\.parquet",f)),sep="\n")
+          PY
+          rclone copy "$LAKE/market_data" "$root" --files-from "$RUNNER_TEMP/required" --transfers 12 --retries 5
+      - name: Re-fetch latest session and check financial disclosure keys
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+        run: python -u -m scripts.fulla_replay "$ROOT"

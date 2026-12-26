@@ -1,4 +1,4 @@
-name: Manual v2 local rehearsal
+name: Routine Data Lake Update · FullA v2
 
 on:
   workflow_dispatch:
@@ -18,14 +18,13 @@ on:
         default: ""
         type: string
       dry_run:
-        description: "Preview without fetching or writing back to Google Drive"
+        description: "Validate on runner without publishing to Drive"
         required: false
         default: false
         type: boolean
-      ref:
-        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or main)"
+      candidate:
+        description: "Promote a verified candidate on first deployment only. Blank uses CURRENT."
         required: false
-        default: ""
         type: string
 
 concurrency:
@@ -41,7 +40,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 160
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -57,11 +56,11 @@ jobs:
       - name: Checkout release ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'main' }}
+          ref: ${{ github.sha }}
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'main' }}
+          RESOLVED_REF: ${{ github.sha }}
         run: |
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
@@ -71,7 +70,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
 
       - name: Install qdata with Tushare provider
@@ -99,86 +98,105 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
           chmod 600 "$HOME/.config/rclone/rclone.conf"
 
-      - name: Pull canonical store, snapshot manifests, and compat lake from Google Drive
+      - name: Load pinned manifest, payloads and FullA compatibility data
+        timeout-minutes: 75
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
         run: |
-          mkdir -p "${LOCAL_LAKE_DIR}/canonical" "${LOCAL_LAKE_DIR}/snapshots" "${LOCAL_LAKE_DIR}/market_data"
-          # NOTE: Do NOT pull binary catalog/qdata.duckdb -- snapshots/CURRENT + JSON manifests are the portable SSoT.
-          rclone copy "${GDRIVE_LAKE_PATH}/canonical" "${LOCAL_LAKE_DIR}/canonical" \
-            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --exclude "**/.*" --stats 30s || true
-          rclone copy "${GDRIVE_LAKE_PATH}/snapshots" "${LOCAL_LAKE_DIR}/snapshots" \
-            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --exclude "**/.*" --stats 30s || true
-          rclone copy "${GDRIVE_LAKE_PATH}/market_data" "${LOCAL_LAKE_DIR}/market_data" \
-            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --exclude "_rollback*/**" --exclude "_backup*/**" --exclude "**/.*" --stats 30s || true
-          rclone copyto "${GDRIVE_LAKE_PATH}/manifest.json" "${LOCAL_LAKE_DIR}/manifest.json" \
-            --retries 5 --low-level-retries 10 || true
-
-      - name: Rebuild local DuckDB index from portable snapshots (if present)
-        run: |
-          if [ -f "${LOCAL_LAKE_DIR}/snapshots/CURRENT" ]; then
-            python -m qdata --root "${LOCAL_LAKE_DIR}" catalog-rebuild
+          set -euo pipefail
+          # Do NOT pull binary catalog/qdata.duckdb. Read portable manifests directly.
+          mkdir -p "$LOCAL_LAKE_DIR"
+          cd "$LOCAL_LAKE_DIR"
+          mkdir -p snapshots canonical market_data
+          rclone lsf "$GDRIVE_LAKE_PATH/snapshots" --files-only > "$RUNNER_TEMP/snapshot-list"
+          if grep -qx CURRENT "$RUNNER_TEMP/snapshot-list"; then
+            rclone copyto "$GDRIVE_LAKE_PATH/snapshots/CURRENT" snapshots/CURRENT
+            sid=$(cat snapshots/CURRENT)
+            if [[ -n "$CANDIDATE" && "$CANDIDATE" != "$sid" ]]; then
+              echo "::error::Cannot replace an active snapshot with an older candidate"
+              exit 1
+            fi
+            cp snapshots/CURRENT "$RUNNER_TEMP/base-pointer"
+          else
+            sid="$CANDIDATE"
+            printf '%s\n' "$sid" > snapshots/CURRENT
           fi
+          [[ "$sid" =~ ^snap_[0-9]{14}_[0-9a-f]{10}$ ]] || exit 1
+          rclone copyto "$GDRIVE_LAKE_PATH/snapshots/$sid.json" "snapshots/$sid.json"
+          python - "$sid" <<'PYTHON'
+          import json,re,sys
+          from pathlib import Path
+          doc=json.loads(Path("snapshots",sys.argv[1]+".json").read_text())
+          if doc["snapshot_id"]!=sys.argv[1] or doc["status"]!="COMMITTED" or not doc["partitions"]:
+              raise SystemExit("Invalid snapshot")
+          with open("include.txt","w") as out:
+              for part in doc["partitions"]:
+                  path=part["path"]
+                  if not re.fullmatch(r"canonical/dataset=\w+/partition=(?:all|\d{4})/version=v_[a-f0-9]{24}",path):
+                      raise SystemExit("Invalid partition path")
+                  print("/"+path+"/**",file=out)
+          PYTHON
+          args=(--fast-list --transfers 16 --checkers 16 --tpslimit 12 --retries 5 --stats 1m)
+          rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}"
+          rclone copy "$GDRIVE_LAKE_PATH/market_data" market_data "${args[@]}" \
+            --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
+          rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
 
       - name: Resolve update mode
         id: resolve
+        env:
+          MODE: ${{ inputs.mode }}
+          CRON: ${{ github.event.schedule }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MODE="${{ inputs.mode }}"
-          elif [ "${{ github.event.schedule }}" = "17 2 * * 6" ]; then
-            MODE="weekly"
-          else
-            MODE="daily"
-          fi
-          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved mode: ${MODE}"
+          if [[ "$CRON" == '17 2 * * 6' || "$CRON" == '37 11 * * 6' ]]; then MODE=weekly; fi
+          echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
-      - name: Run unified v2 ingestion, quality gate, and compat export
+      - name: Build and validate portable FullA snapshot
+        timeout-minutes: 40
+        env:
+          REQUEST_DATE: ${{ inputs.date }}
+          CANDIDATE: ${{ inputs.candidate }}
+          MODE: ${{ steps.resolve.outputs.mode }}
         run: |
-          ARGS=(
-            "--root" "${LOCAL_LAKE_DIR}"
-            "--market-data-dir" "${LOCAL_LAKE_DIR}/market_data"
-            "--manifest" "${LOCAL_LAKE_DIR}/manifest.json"
-            "--mode" "${{ steps.resolve.outputs.mode }}"
-            "--source" "tushare"
-            "--granularity" "year"
-            "--report-json" "${REPORT_JSON}"
-          )
-          if [ -n "${{ inputs.date }}" ]; then
-            ARGS+=("--date" "${{ inputs.date }}")
+          set -euo pipefail
+          args=(--mode "$MODE")
+          if [[ -n "$REQUEST_DATE" ]]; then args+=(--date "$REQUEST_DATE"); fi
+          if [[ -n "$CANDIDATE" ]]; then
+            [[ -z "$REQUEST_DATE" ]] || exit 1
+            args+=(--promote)
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            ARGS+=("--dry-run")
-          fi
-          python scripts/routine_update.py "${ARGS[@]}"
+          python -u -m scripts.fulla_cycle "$LOCAL_LAKE_DIR" "${args[@]}"
+          if [[ -d "$LOCAL_LAKE_DIR/catalog" ]]; then mv "$LOCAL_LAKE_DIR/catalog" "$RUNNER_TEMP/local-index"; fi
+          python scripts/fulla_snapshot.py verify "$LOCAL_LAKE_DIR"
 
-      - name: Push canonical store, snapshot manifests, CURRENT pointer, and compat view atomically
-        if: ${{ false }}
+      - name: Publish immutable data and verify before moving CURRENT
+        timeout-minutes: 35
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         run: |
-          # 1. Immutable canonical version payloads first
+          set -euo pipefail
+          args=(--fast-list --checkers 16 --tpslimit 10 --retries 5 --low-level-retries 12)
           rclone copy "${LOCAL_LAKE_DIR}/canonical" "${GDRIVE_LAKE_PATH}/canonical" \
-            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --exclude "**/.*" --stats 15s
-          # 2. Snapshot JSON manifests (excluding CURRENT pointer)
-          rclone copy "${LOCAL_LAKE_DIR}/snapshots" "${GDRIVE_LAKE_PATH}/snapshots" \
-            --exclude "CURRENT" --exclude "**/.*" \
-            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --stats 15s
-          # 3. Flip CURRENT pointer LAST so remote readers never observe a dangling snapshot
-          if [ -f "${LOCAL_LAKE_DIR}/snapshots/CURRENT" ]; then
-            rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT" "${GDRIVE_LAKE_PATH}/snapshots/CURRENT" \
-              --retries 5 --low-level-retries 10
+            "${args[@]}" --immutable --checksum --transfers 12
+          rclone check "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" "${args[@]}" --one-way
+          rclone copy "$LOCAL_LAKE_DIR/snapshots" "$GDRIVE_LAKE_PATH/snapshots" \
+            --exclude "CURRENT" --immutable --checksum "${args[@]}"
+          sid=$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")
+          rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
+          rclone copy "$LOCAL_LAKE_DIR/market_data" "$GDRIVE_LAKE_PATH/market_data" \
+            "${args[@]}" --immutable --checksum --transfers 12
+          rclone check "$LOCAL_LAKE_DIR/market_data" "$GDRIVE_LAKE_PATH/market_data" \
+            "${args[@]}" --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
+          if [[ -f "$RUNNER_TEMP/base-pointer" ]]; then
+            rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
+          else
+            rclone lsf "$GDRIVE_LAKE_PATH/snapshots" --files-only > "$RUNNER_TEMP/snapshot-list"
+            if grep -qx CURRENT "$RUNNER_TEMP/snapshot-list"; then exit 1; fi
           fi
-          # 4. Backward-compatible coarse market_data/ view
-          rclone copy "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
-            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
-            --exclude "_rollback*/**" --exclude "_backup*/**" --exclude "**/.*" --stats 15s
-          # 5. Summary manifest.json
-          if [ -f "${LOCAL_LAKE_DIR}/manifest.json" ]; then
-            rclone copyto "${LOCAL_LAKE_DIR}/manifest.json" "${GDRIVE_LAKE_PATH}/manifest.json" \
-              --retries 5 --low-level-retries 10
-          fi
+          rclone copyto "$LOCAL_LAKE_DIR/manifest.json" "$GDRIVE_LAKE_PATH/manifest.json" --retries 5
+          rclone cat "$GDRIVE_LAKE_PATH/manifest.json" | cmp - "$LOCAL_LAKE_DIR/manifest.json"
+          rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT" "${GDRIVE_LAKE_PATH}/snapshots/CURRENT" --retries 5
+          rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$LOCAL_LAKE_DIR/snapshots/CURRENT"
+          echo "Published and verified $sid"
 
       - name: Publish run summary
         if: always()

@@ -75,7 +75,8 @@ def build(root: Path, source: Path, *, minimum: int = 40) -> str:
     db = duckdb.connect()
     db.execute("SET threads=2")
     db.execute("SET memory_limit='3GB'")
-    parts = [p for p in base.get("partitions", []) if p["dataset"] not in changed]
+    prior = {(p["dataset"], p["partition_value"]): p for p in base.get("partitions", [])}
+    parts = [p for p in prior.values() if p["dataset"] not in changed]
     for name in sorted(changed):
         contract = DEFAULT_CONTRACTS.get(name)
         files = groups[name]
@@ -90,10 +91,18 @@ def build(root: Path, source: Path, *, minimum: int = 40) -> str:
             and Path(files[0]).relative_to(source).parts[0] in ("daily", "quarterly")
         ):
             bucket = f"""coalesce(strftime(try_cast("{col}" as date), '%Y'), 'all')"""
+        added = [f for f in files if Path(f).relative_to(source).as_posix() not in old]
+        delta = db.read_parquet(added, union_by_name=True, hive_partitioning=False)
+        touched = {row[0] for row in delta.project(f"{bucket} AS bucket").distinct().fetchall()}
         years = sorted(row[0] for row in view.project(f"{bucket} AS bucket").distinct().fetchall())
         total = 0
         print(f"Building {name} rows={counts[name]} buckets={len(years)}", flush=True)
         for year in years:
+            if year not in touched and (name, year) in prior:
+                part = prior[name, year]
+                parts.append(part)
+                total += pq.read_metadata(root / part["path"] / "data.parquet").num_rows
+                continue
             subset = view.filter(f"{bucket}='{year}'")
             frame = subset.to_arrow_table().to_pandas()
             fields = pd.DataFrame(
@@ -108,7 +117,12 @@ def build(root: Path, source: Path, *, minimum: int = 40) -> str:
                 year,
                 frame,
                 contract_version=contract.version,
-                provenance={"source": "fulla.parquet", "provenance_state": FieldState.UNKNOWN_LEGACY.value},
+                provenance={
+                    "source": "fulla.parquet",
+                    "provenance_state": FieldState.UNKNOWN_LEGACY.value,
+                    "source_ids": ["fulla.parquet"],
+                    "input_files": [Path(f).relative_to(source).as_posix() for f in files],
+                },
                 field_state=fields,
             )
             total += len(frame)
