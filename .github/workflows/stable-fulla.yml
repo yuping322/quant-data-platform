@@ -1,0 +1,243 @@
+name: Stable FullA update during migration
+
+on:
+  schedule:
+    # Mon-Fri 19:17 Asia/Shanghai (11:17 UTC): post-close daily incremental update
+    - cron: "17 11 * * 1-5"
+    # Saturday 10:17 Asia/Shanghai (02:17 UTC): weekly completeness verify & gap fill
+    - cron: "17 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Update mode (daily / weekly / monthly)"
+        required: true
+        default: "daily"
+        type: choice
+        options:
+          - daily
+          - weekly
+          - monthly
+      date:
+        description: "Optional specific date YYYY-MM-DD (leave empty for auto incremental)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Preview without fetching or writing back to Google Drive"
+        required: false
+        default: false
+        type: boolean
+concurrency:
+  group: routine-data-lake-update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  update-lake:
+    name: Update Shared_Quant_Market_Data_FullA
+    # Switch to `self-hosted` if you prefer a mainland China runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      ANALYSIS_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      QDATA_FULLA_SESSIONS: "1"
+      QDATA_DEFAULT_DATA_SOURCE: tushare
+      QDATA_ALLOWED_SOURCES: tushare
+      GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+
+    steps:
+      - name: Initialize workspace paths
+        run: |
+          echo "LOCAL_LAKE_DIR=${RUNNER_TEMP}/Shared_Quant_Market_Data_FullA" >> "$GITHUB_ENV"
+          echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
+
+      - name: Checkout pinned release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ 'routine-lake-r4' }}
+
+      - name: Log checked-out release
+        env:
+          RESOLVED_REF: ${{ 'routine-lake-r4' }}
+        run: |
+          test "$(git rev-parse HEAD)" = 2526b99f6bd0cc867b3020cfb3e153f06a02f572
+          SHA="$(git rev-parse --short HEAD)"
+          echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
+          echo "RUN_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "Running pinned ref: ${RESOLVED_REF} (${SHA})"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install qdata with Tushare provider
+        run: pip install -e '.[tushare]'
+
+      - name: Validate required secrets
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "${TUSHARE_TOKEN}" ]; then
+            echo "::error::Missing required secret TUSHARE_TOKEN"
+            exit 1
+          fi
+          if [ -z "${RCLONE_CONF}" ]; then
+            echo "::error::Missing required secret RCLONE_CONF (rclone config for Google Drive)"
+            exit 1
+          fi
+
+      - name: Install and configure rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+
+      - name: Pull Google Drive data lake into runner workspace
+        timeout-minutes: 30
+        run: |
+          mkdir -p "${LOCAL_LAKE_DIR}/market_data"
+          rclone copy "${GDRIVE_LAKE_PATH}/market_data" "${LOCAL_LAKE_DIR}/market_data" \
+            --fast-list \
+            --transfers 16 \
+            --checkers 8 \
+            --tpslimit 12 \
+            --retries 5 \
+            --low-level-retries 10 \
+            --exclude "_rollback*/**" \
+            --exclude "_backup*/**" \
+            --exclude "**/.*" \
+            --stats 30s
+          rclone copyto "${GDRIVE_LAKE_PATH}/manifest.json" "${LOCAL_LAKE_DIR}/manifest.json" \
+            --retries 5 --low-level-retries 10
+          python -c 'import json, sys; assert isinstance(json.load(open(sys.argv[1])), dict)' "${LOCAL_LAKE_DIR}/manifest.json"
+
+      - name: Resolve update mode
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode }}"
+          elif [ "${{ github.event.schedule }}" = "17 2 * * 6" ]; then
+            MODE="weekly"
+          else
+            MODE="daily"
+          fi
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved mode: ${MODE}"
+
+      - name: Run routine incremental update & doctor quality gate
+        timeout-minutes: 30
+        env:
+          REQUEST_DATE: ${{ inputs.date }}
+        run: |
+          ARGS=(
+            "--mode" "${{ steps.resolve.outputs.mode }}"
+            "--market-data-dir" "${LOCAL_LAKE_DIR}/market_data"
+            "--manifest" "${LOCAL_LAKE_DIR}/manifest.json"
+            "--source" "tushare"
+            "--report-json" "${REPORT_JSON}"
+          )
+          if [ -n "$REQUEST_DATE" ]; then
+            ARGS+=("--date" "$REQUEST_DATE")
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          python scripts/routine_update.py "${ARGS[@]}"
+
+      - name: Push updated Parquet shards & manifest.json back to Google Drive
+        timeout-minutes: 20
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        run: |
+          # Additive upload. Reject any overwrite of an existing shard.
+          rclone copy "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
+            --immutable \
+            --fast-list \
+            --transfers 16 \
+            --checkers 16 \
+            --tpslimit 12 \
+            --retries 5 \
+            --low-level-retries 10 \
+            --exclude "_rollback*/**" \
+            --exclude "_backup*/**" \
+            --exclude "**/.*" \
+            --stats 15s
+          # Verify bytes before advancing the remote summary. Drive provides MD5.
+          rclone check "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
+            --one-way --fast-list --checkers 16 --tpslimit 12 --exclude "**/.*" \
+            --exclude "_rollback*/**" --exclude "_backup*/**"
+          if [ -f "${LOCAL_LAKE_DIR}/manifest.json" ]; then
+            rclone copyto "${LOCAL_LAKE_DIR}/manifest.json" "${GDRIVE_LAKE_PATH}/manifest.json" \
+              --retries 5 --low-level-retries 10
+          fi
+
+      - name: Publish run summary
+        if: always()
+        run: |
+          if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
+            {
+              echo "### Routine Data Lake Update Summary"
+              echo ""
+              echo "- **Release Ref**: \`${RUN_REF:-unknown}\` (\`${RUN_SHA:-unknown}\`)"
+              echo ""
+              echo '```json'
+              cat "${REPORT_JSON}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload run report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: routine-update-report-${{ github.run_number }}
+          path: ${{ runner.temp }}/routine_update_report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Open or update failure alert issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERT_TITLE: "[Alert] Routine Data Lake Update Failed"
+          RUN_MODE: ${{ steps.resolve.outputs.mode || github.event_name }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BODY_FILE="${RUNNER_TEMP}/alert_body.md"
+          {
+            echo "Routine data lake update failed."
+            echo ""
+            echo "- **Run**: ${RUN_URL}"
+            echo "- **Release Ref**: \`${RUN_REF:-unknown}\` (\`${RUN_SHA:-unknown}\`)"
+            echo "- **Event / Mode**: \`${GITHUB_EVENT_NAME}\` / \`${RUN_MODE}\`"
+            echo "- **Time (UTC)**: ${NOW_UTC}"
+            if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
+              echo ""
+              echo "### Report"
+              echo '```json'
+              cat "${REPORT_JSON}"
+              echo '```'
+            fi
+          } > "${BODY_FILE}"
+          EXISTING="$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --search "\"${ALERT_TITLE}\" in:title" \
+            --json number \
+            --jq '.[0].number // empty')"
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body-file "${BODY_FILE}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${ALERT_TITLE}" --body-file "${BODY_FILE}"
+          fi

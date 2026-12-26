@@ -1,11 +1,6 @@
-name: Routine Data Lake Update
+name: Manual v2 local rehearsal
 
 on:
-  schedule:
-    # Mon-Fri 19:17 Asia/Shanghai (11:17 UTC): post-close daily incremental update
-    - cron: "17 11 * * 1-5"
-    # Saturday 10:17 Asia/Shanghai (02:17 UTC): weekly completeness verify & financials
-    - cron: "17 2 * * 6"
   workflow_dispatch:
     inputs:
       mode:
@@ -43,6 +38,7 @@ permissions:
 
 jobs:
   update-lake:
+    if: github.ref == 'refs/heads/main'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -158,7 +154,7 @@ jobs:
           python scripts/routine_update.py "${ARGS[@]}"
 
       - name: Push canonical store, snapshot manifests, CURRENT pointer, and compat view atomically
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        if: ${{ false }}
         run: |
           # 1. Immutable canonical version payloads first
           rclone copy "${LOCAL_LAKE_DIR}/canonical" "${GDRIVE_LAKE_PATH}/canonical" \

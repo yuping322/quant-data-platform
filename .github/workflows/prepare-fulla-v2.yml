@@ -1,0 +1,71 @@
+name: Prepare and verify FullA v2 candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: routine-data-lake-update
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Set up isolated runner
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          pip install -q -e .
+          umask 077
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          echo "ROOT=$RUNNER_TEMP/fullav2" >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP"
+      - name: Download immutable source and verify all Drive checksums
+        run: |
+          set -euo pipefail
+          mkdir -p "$ROOT/market_data"
+          common=(--fast-list --checkers 16 --tpslimit 12 --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*')
+          rclone copy "$LAKE/market_data" "$ROOT/market_data" "${common[@]}" --transfers 16 --retries 5 --stats 1m
+          rclone check "$LAKE/market_data" "$ROOT/market_data" "${common[@]}"
+          rclone copyto "$LAKE/manifest.json" "$ROOT/manifest.json"
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          from scripts.routine_update import scan_lake_stats
+          root=Path(os.environ['ROOT'])
+          source=json.loads((root/'manifest.json').read_text())
+          stats=scan_lake_stats(root/'market_data')
+          print(stats)
+          for key in ['total_rows','total_files','total_tables']:
+              if stats[key]!=source[key]:
+                  raise SystemExit('Source manifest mismatch: '+key)
+          PY
+      - name: Build lossless partitions and test idempotence
+        run: python -u scripts/fulla_snapshot.py build "$ROOT"
+      - name: Verify portable snapshot without the local catalog
+        run: |
+          set -euo pipefail
+          mv "$ROOT/catalog" "$RUNNER_TEMP/initial-catalog"
+          python scripts/fulla_snapshot.py verify "$ROOT" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "SID=$(cat "$ROOT/snapshots/CURRENT")" >> "$GITHUB_ENV"
+      - name: Stage immutable payloads and candidate manifest without changing CURRENT
+        run: |
+          set -euo pipefail
+          common=(--fast-list --checkers 16 --tpslimit 10 --retries 5 --low-level-retries 12)
+          rclone copy "$ROOT/canonical" "$LAKE/canonical" "${common[@]}" --transfers 12 --immutable --stats 1m
+          rclone check "$ROOT/canonical" "$LAKE/canonical" "${common[@]}" --one-way
+          rclone copyto "$ROOT/snapshots/$SID.json" "$LAKE/snapshots/$SID.json" --immutable
+          rclone cat "$LAKE/snapshots/$SID.json" | cmp - "$ROOT/snapshots/$SID.json"
+          echo "Verified candidate $SID. CURRENT unchanged." | tee -a "$GITHUB_STEP_SUMMARY"

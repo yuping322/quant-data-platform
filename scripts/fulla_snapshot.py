@@ -1,0 +1,206 @@
+"""Import an immutable FullA shard set into a portable v2 snapshot, one bucket at a time.
+
+The compatibility archive has extra columns, irregular date splits and legitimate
+null dates. Never drop a column, deduplicate revisions or discard undated rows.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pandas as pd
+import pyarrow.parquet as pq
+
+from qdata.api import DataQuery, ResultStatus, open_client
+from qdata.catalog import Catalog
+from qdata.contracts import DEFAULT_CONTRACTS
+from qdata.ingestion import IngestionService
+from qdata.providers import FieldState
+
+
+def digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def inventory(source: Path) -> tuple[dict[str, list[str]], dict[str, str], dict[str, int]]:
+    groups: dict[str, list[str]] = defaultdict(list)
+    hashes: dict[str, str] = {}
+    counts: dict[str, int] = defaultdict(int)
+    for file in sorted(source.rglob("*.parquet")):
+        rel = file.relative_to(source)
+        if any(x.startswith((".", "_")) for x in rel.parts):
+            continue
+        name = rel.parts[1].removesuffix(".parquet")
+        DEFAULT_CONTRACTS.get(name)
+        groups[name].append(str(file))
+        hashes[rel.as_posix()] = digest(file)
+        counts[name] += pq.read_metadata(file).num_rows
+    if not groups:
+        raise ValueError("No source shards")
+    return groups, hashes, counts
+
+
+def read_manifest(root: Path, sid: str) -> dict[str, Any]:
+    return dict(json.loads((root / "snapshots" / f"{sid}.json").read_text(encoding="utf-8")))
+
+
+def build(root: Path, source: Path, *, minimum: int = 40) -> str:
+    groups, hashes, counts = inventory(source)
+    if len(groups) < minimum:
+        raise ValueError("Incomplete FullA archive")
+    parent = Catalog(root, read_only=True).current_snapshot()
+    base = read_manifest(root, parent) if parent else {}
+    old = base.get("metadata", {}).get("fulla_files", {})
+    if parent and not old:
+        raise ValueError("Unexpected parent snapshot format")
+    if any(hashes.get(k) != v for k, v in old.items()):
+        raise ValueError("Missing or modified existing FullA files")
+    if parent and hashes == old:
+        print("Identical inventory, reusing verified snapshot", parent, flush=True)
+        return parent
+
+    changed = {k.split("/")[1].removesuffix(".parquet") for k in hashes if k not in old}
+    service = IngestionService(root)
+    service.register_contracts()
+    db = duckdb.connect()
+    db.execute("SET threads=2")
+    db.execute("SET memory_limit='3GB'")
+    parts = [p for p in base.get("partitions", []) if p["dataset"] not in changed]
+    for name in sorted(changed):
+        contract = DEFAULT_CONTRACTS.get(name)
+        files = groups[name]
+        view = db.read_parquet(files, union_by_name=True, hive_partitioning=False)
+        col = contract.partition_spec
+        # Split large panels by year. Keep sparse events, meta, macro and records
+        # without a date together, including unresolved announcement dates.
+        bucket = "'all'"
+        if (
+            col in ("date", "report_date")
+            and col in view.columns
+            and Path(files[0]).relative_to(source).parts[0] in ("daily", "quarterly")
+        ):
+            bucket = f"""coalesce(strftime(try_cast("{col}" as date), '%Y'), 'all')"""
+        years = sorted(row[0] for row in view.project(f"{bucket} AS bucket").distinct().fetchall())
+        total = 0
+        print(f"Building {name} rows={counts[name]} buckets={len(years)}", flush=True)
+        for year in years:
+            subset = view.filter(f"{bucket}='{year}'")
+            frame = subset.to_arrow_table().to_pandas()
+            fields = pd.DataFrame(
+                {
+                    "field": list(frame.columns),
+                    "state": FieldState.UNKNOWN_LEGACY.value,
+                    "source_id": "fulla.parquet",
+                }
+            )
+            result = service.materializer.materialize(
+                name,
+                year,
+                frame,
+                contract_version=contract.version,
+                provenance={"source": "fulla.parquet", "provenance_state": FieldState.UNKNOWN_LEGACY.value},
+                field_state=fields,
+            )
+            total += len(frame)
+            del frame
+            # Compare full multisets, including duplicates and nulls, before publishing.
+            actual = db.read_parquet(result["data_path"], hive_partitioning=False)
+            if (
+                set(subset.columns) != set(actual.columns)
+                or actual.count("*").fetchall()[0][0] != subset.count("*").fetchall()[0][0]
+            ):
+                raise ValueError(f"{name}/{year} shape changed")
+            columns = ",".join('"' + c.replace('"', '""') + '"' for c in subset.columns)
+            if subset.except_(actual.project(columns)).limit(1).fetchall():
+                raise ValueError(f"{name}/{year} content changed")
+            parts.append(
+                {
+                    "dataset": name,
+                    "partition_value": year,
+                    "version_id": result["version_id"],
+                    "path": result["path"],
+                }
+            )
+        if total != counts[name]:
+            raise ValueError(f"Row mismatch for {name}")
+    db.close()
+    return service.catalog.create_snapshot(
+        parts, metadata={"fulla_files": hashes, "rows": counts, "source": "FullA", "granularity": "year"}
+    )
+
+
+def verify(root: Path, source: Path, *, minimum: int = 40) -> dict[str, Any]:
+    catalog = Catalog(root, read_only=True)
+    sid = catalog.current_snapshot()
+    if not sid:
+        raise ValueError("Missing snapshot")
+    groups, hashes, counts = inventory(source)
+    doc = read_manifest(root, sid)
+    if len(groups) < minimum or hashes != doc["metadata"]["fulla_files"] or counts != doc["metadata"]["rows"]:
+        raise ValueError("Snapshot source inventory changed")
+    rows: dict[str, int] = defaultdict(int)
+    for p in doc["partitions"]:
+        folder = root / p["path"]
+        if not folder.resolve().is_relative_to((root / "canonical").resolve()):
+            raise ValueError("Non-portable partition")
+        data = folder / "data.parquet"
+        checksum = digest(data)
+        if (folder / "_COMMITTED").read_text().strip() != checksum or p["version_id"] != "v_" + checksum[:24]:
+            raise ValueError("Uncommitted or corrupt version")
+        if json.loads((folder / "provenance.json").read_text())["checksum"] != checksum:
+            raise ValueError("Provenance mismatch")
+        rows[p["dataset"]] += pq.read_metadata(data).num_rows
+    if rows != counts:
+        raise ValueError("Per-table row count mismatch")
+    checked = {}
+    client = open_client(root, snapshot=sid)
+    for name in ("stock_daily", "etf_hist", "adj_factor", "stock_valuation", "stk_limit_price", "money_flow"):
+        if name not in groups:
+            continue
+        db = duckdb.connect()
+        latest, n = (
+            db.read_parquet(groups[name], union_by_name=True, hive_partitioning=False)
+            .aggregate('"date",count(*)', '"date"')
+            .order('"date" desc nulls last')
+            .limit(1)
+            .fetchall()[0]
+        )
+        db.close()
+        day = str(latest)[:10]
+        result = client.query(DataQuery(name, start=day, end=day, columns=("date",), all_revisions=True))
+        if result.status != ResultStatus.COMPLETE or len(result.data) != n:
+            raise ValueError(f"Read mismatch {name} {day}: {result.status} {len(result.data)} vs {n}")
+        checked[name] = {"day": day, "rows": n}
+    return {
+        "snapshot": sid,
+        "tables": len(rows),
+        "partitions": len(doc["partitions"]),
+        "files": len(hashes),
+        "rows": sum(rows.values()),
+        "by_table": dict(rows),
+        "latest": checked,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["build", "verify"])
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--source", type=Path)
+    args = parser.parse_args()
+    src = args.source or args.root / "market_data"
+    if args.mode == "build":
+        snapshot = build(args.root, src)
+        if build(args.root, src) != snapshot:
+            raise ValueError("Non-idempotent snapshot")
+    print(json.dumps(verify(args.root, src), sort_keys=True), flush=True)
