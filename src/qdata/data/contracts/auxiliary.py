@@ -113,8 +113,9 @@ TABLES = [
     ),
     TableDef(
         name="chip_distribution",
-        provider_method=None,
-        api_expose=False,
+        provider_method="get_chip_distribution",
+        api_expose=True,
+        route_category="auxiliary",
         schema={
             "symbol": "string",
             "date": "date",
@@ -139,8 +140,9 @@ TABLES = [
     ),
     TableDef(
         name="broker_recommend",
-        provider_method=None,
-        api_expose=False,
+        provider_method="get_broker_recommend",
+        api_expose=True,
+        route_category="auxiliary",
         schema={
             "month": "string",
             "date": "date",

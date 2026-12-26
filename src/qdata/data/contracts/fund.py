@@ -275,8 +275,9 @@ TABLES = [
     ),
     TableDef(
         name="option_list",
-        provider_method=None,
-        api_expose=False,
+        provider_method="get_option_list",
+        api_expose=True,
+        route_category="fund",
         schema={
             "ts_code": "string",
             "exchange": "string",
@@ -301,8 +302,9 @@ TABLES = [
     ),
     TableDef(
         name="option_daily",
-        provider_method=None,
-        api_expose=False,
+        provider_method="get_option_hist",
+        api_expose=True,
+        route_category="fund",
         schema={
             "ts_code": "string",
             "date": "date",

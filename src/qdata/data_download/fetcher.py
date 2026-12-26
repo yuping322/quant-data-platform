@@ -3205,6 +3205,8 @@ class DataFetcher:
         invalid_tables = [t for t in target_tables if not _has_handler(t)]
         if invalid_tables:
             logger.warning("Unknown tables: %s (skipped)", invalid_tables)
+            for t in invalid_tables:
+                self._fetch_failures[t] = "no_handler"
             target_tables = [t for t in target_tables if _has_handler(t)]
 
         # 单天模式（每日增量）走并行，范围模式也并行
@@ -3219,7 +3221,7 @@ class DataFetcher:
         completed = 0
         if total_tables == 0:
             self._active_context = None
-            return True
+            return not bool(invalid_tables)
         failed_core = []
 
         with ThreadPoolExecutor(max_workers=min(max_workers, total_tables)) as ex:

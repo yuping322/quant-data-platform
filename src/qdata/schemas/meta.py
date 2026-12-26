@@ -463,7 +463,7 @@ OPTION_LIST = CacheTable(
     primary_key=["ts_code", "fetch_date"],
     storage_layer="meta",
     frequency="none",
-    provider_method=None,
+    provider_method="get_option_list",
     storage_entity_col="ts_code",
     custom_storage=True,
 )

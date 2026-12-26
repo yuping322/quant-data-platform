@@ -68,3 +68,48 @@ def test_fetch_option_stats_and_unsupported_dataset(monkeypatch: pytest.MonkeyPa
 
     r_bad = prov.fetch(ProviderRequest(dataset="unknown_ds"))
     assert r_bad.error is not None
+
+
+def test_fetch_option_stats_multi_day_range_and_fault_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_sse(date: str) -> pd.DataFrame:
+        if date == "20261224":
+            raise RuntimeError("holiday/empty upstream")
+        return pd.DataFrame(
+            {
+                "合约标的代码": ["510050"],
+                "合约标的名称": ["50ETF"],
+                "合约数量": [104],
+                "总成交额": [5.0e8],
+                "总成交量": [1000000],
+                "认购成交量": [500000],
+                "认沽成交量": [500000],
+                "认沽/认购": [1.0],
+            }
+        )
+
+    monkeypatch.setattr(
+        "qdata.providers.akshare_option_stats._ak",
+        lambda: SimpleNamespace(option_daily_stats_sse=_fake_sse),
+    )
+    prov = AkShareOptionStatsProvider()
+    resp = prov.fetch(
+        ProviderRequest(
+            dataset="option_stats",
+            start=date(2026, 12, 23),
+            end=date(2026, 12, 25),
+        )
+    )
+    assert resp.error is None
+    assert sorted(resp.data["date"].tolist()) == ["2026-12-23", "2026-12-25"]
+    assert "20261224" in resp.metadata["failed_dates"]
+
+
+def test_register_etf_macro_providers_includes_option_stats() -> None:
+    from qdata.providers.registry import register_etf_macro_providers
+
+    reg = ProviderRegistry()
+    bindings = register_etf_macro_providers(reg, tushare_token="dummy")
+    assert "option_stats" in {b.dataset for b in bindings}
+    assert reg.get("akshare.option.option_stats") is not None

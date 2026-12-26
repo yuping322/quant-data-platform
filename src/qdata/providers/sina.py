@@ -367,7 +367,8 @@ class SinaF10Provider(Provider):
         for sym in instruments:
             code6, ts_code, _ = _normalize_symbol(sym)
             if not is_valid_secucode(ts_code):
-                return ProviderResponse(error=f"Invalid Sina symbol: {sym!r}")
+                failed[sym] = f"Invalid Sina symbol: {sym!r}"
+                continue
             url = SINA_F10_URL.format(endpoint=endpoint, code=code6)
             try:
                 status, content = self._get(url, None)
@@ -419,7 +420,8 @@ class SinaF10Provider(Provider):
         for sym in instruments:
             _, ts_code, sina_code = _normalize_symbol(sym)
             if not is_valid_secucode(ts_code):
-                return ProviderResponse(error=f"Invalid Sina symbol: {sym!r}")
+                failed[sym] = f"Invalid Sina symbol: {sym!r}"
+                continue
             params = {"symbol": sina_code, "scale": "240", "ma": "no", "datalen": str(datalen)}
             try:
                 status, content = self._get(SINA_KLINE_URL, params)

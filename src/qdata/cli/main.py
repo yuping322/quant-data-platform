@@ -308,10 +308,15 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qdata", description="Quant data platform")
+    default_root = (
+        os.environ.get("QDATA_ROOT", "").strip()
+        or os.environ.get("QDATA_MARKET_DATA_DIR", "").strip()
+        or "./data"
+    )
     parser.add_argument(
         "--root",
-        default=os.environ.get("QDATA_ROOT") or "./data",
-        help="platform root directory (or QDATA_ROOT)",
+        default=default_root,
+        help="platform root directory (or QDATA_ROOT / QDATA_MARKET_DATA_DIR)",
     )
     parser.add_argument("--json", action="store_true", help="machine readable output")
     sub = parser.add_subparsers(dest="command", required=True)

@@ -344,7 +344,8 @@ class TencentQuoteProvider(Provider):
         for sym in instruments:
             ts_code, tc_code = to_tencent_symbol(sym)
             if not is_valid_secucode(ts_code):
-                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
+                failed[sym] = f"Invalid Tencent symbol: {sym!r}"
+                continue
             try:
                 status, content = self._get(TENCENT_QT_URL.format(code=tc_code), None)
                 last_status = status
@@ -395,7 +396,8 @@ class TencentQuoteProvider(Provider):
         for sym in instruments:
             ts_code, tc_code = to_tencent_symbol(sym)
             if not is_valid_secucode(ts_code):
-                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
+                failed[sym] = f"Invalid Tencent symbol: {sym!r}"
+                continue
             # Empty 6th argument requests unadjusted bars (not "none").
             param = f"{tc_code},day,{start_s},{end_s},{limit},"
             try:
@@ -439,6 +441,7 @@ class TencentQuoteProvider(Provider):
         is_index: bool,
     ) -> ProviderResponse:
         rows: list[dict[str, Any]] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
         start_s = normalize_iso_date(request.start)
         end_s = normalize_iso_date(request.end)
@@ -453,7 +456,8 @@ class TencentQuoteProvider(Provider):
         for sym in instruments:
             canonical, tc_code = to_tencent_symbol(sym)
             if not is_valid_secucode(canonical):
-                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
+                failed[sym] = f"Invalid Tencent symbol: {sym!r}"
+                continue
             by_date: dict[date, dict[str, Any]] = {}
             hfq_close_by_date: dict[date, float] = {}
             for c_start, c_end in chunks:
@@ -473,7 +477,8 @@ class TencentQuoteProvider(Provider):
                         for hr in parse_tencent_kline_bars(hfq_payload, tc_code, adjust="hfq"):
                             hfq_close_by_date[hr["date"]] = hr["close"]
                 except Exception as exc:
-                    return ProviderResponse(error=f"tencent kline failed for {sym}: {exc}")
+                    failed[sym] = str(exc)
+                    break
 
             for d in sorted(by_date):
                 d_str = d.isoformat()
@@ -493,10 +498,20 @@ class TencentQuoteProvider(Provider):
                         rec["adj_factor"] = 1.0
                 rows.append(rec)
 
+        meta: dict[str, Any] = {"endpoint": "ifzq_kline", "count": len(rows), "adjust": adjust}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"tencent kline failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             status_code=last_status or 200,
-            metadata={"endpoint": "ifzq_kline", "count": len(rows), "adjust": adjust},
+            metadata=meta,
         )
 
 

@@ -308,7 +308,7 @@ class DataClient:
         if (
             query.adjustment == "qfq"
             and query.end is not None
-            and pd.Timestamp(anchor) > pd.Timestamp(query.end)
+            and anchor > _day(query.end)
         ):
             warning = DataWarning(
                 "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END",
@@ -478,7 +478,10 @@ def open_client(
     resolved = (
         root
         if root is not None
-        else (os.environ.get("QDATA_ROOT") or os.environ.get("QDATA_MARKET_DATA_DIR"))
+        else (
+            os.environ.get("QDATA_ROOT", "").strip()
+            or os.environ.get("QDATA_MARKET_DATA_DIR", "").strip()
+        )
     )
     if not resolved:
         raise ValueError("root is required unless QDATA_ROOT or QDATA_MARKET_DATA_DIR is set")

@@ -440,8 +440,10 @@ def register_etf_macro_providers(
 ) -> tuple[ProviderBinding, ...]:
     """Register all free ETF/Macro providers plus optional pure-HTTP Tushare ETF provider."""
     registered = list(register_free_providers(registry))
+    from .akshare_option_stats import register_akshare_option_stats_provider
     from .tushare_etf import TushareETFProvider
 
+    registered.extend(register_akshare_option_stats_provider(registry))
     ts_prov = TushareETFProvider(token=tushare_token)
     for b in ts_prov.capabilities():
         registry.register(b.source_id, ts_prov)

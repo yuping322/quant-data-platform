@@ -37,3 +37,12 @@ def test_open_client_requires_root_when_env_unset(monkeypatch: pytest.MonkeyPatc
     monkeypatch.delenv("QDATA_MARKET_DATA_DIR", raising=False)
     with pytest.raises(ValueError, match="QDATA_ROOT"):
         open_client()
+
+
+def test_cli_root_falls_back_to_qdata_market_data_dir_and_strips_whitespace(monkeypatch):
+    from qdata.cli.main import build_parser
+
+    monkeypatch.setenv("QDATA_ROOT", "   ")
+    monkeypatch.setenv("QDATA_MARKET_DATA_DIR", " /tmp/custom_md_root ")
+    args = build_parser().parse_args(["datasets"])
+    assert args.root == "/tmp/custom_md_root"

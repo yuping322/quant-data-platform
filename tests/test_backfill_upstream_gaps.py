@@ -109,3 +109,67 @@ def test_cli_list_and_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
     assert "bond_yield" in out2
     assert "option_stats" in out2
     assert "industry" not in out2
+
+
+def test_all_tushare_backfill_specs_have_executable_handlers(tmp_path: Path) -> None:
+    from qdata.data_download.fetcher import DataFetcher
+    from qdata.providers.registry import legacy_bindings
+
+    fetcher = DataFetcher(base_dir=str(tmp_path / "market_data"))
+    missing = [
+        s.table
+        for s in backfill.BACKFILL_SPECS
+        if s.source == "tushare"
+        and s.table != "etf_nav_premium"
+        and fetcher._get_handler(s.table) is None
+    ]
+    assert not missing, f"Tushare backfill tables missing DataFetcher handlers: {missing}"
+
+    opt_daily_ids = [b.source_id for b in legacy_bindings() if b.dataset == "option_daily"]
+    assert "legacy.router.get_option_hist" in opt_daily_ids
+
+
+def test_data_fetcher_returns_false_for_unknown_table(tmp_path: Path) -> None:
+    from qdata.data_download.fetcher import DataFetcher
+
+    fetcher = DataFetcher(base_dir=str(tmp_path / "market_data"))
+    ok = fetcher.fetch(
+        symbols=["000001.SZ"],
+        start_date="2026-12-24",
+        end_date="2026-12-25",
+        tables=["nonexistent_table_xyz"],
+    )
+    assert ok is False
+    assert fetcher._fetch_failures.get("nonexistent_table_xyz") == "no_handler"
+
+
+def test_backfill_etf_nav_premium_routes_via_provider(tmp_path: Path) -> None:
+    class FakeETFProv:
+        def fetch(self, _req):
+            return ProviderResponse(
+                data=pd.DataFrame(
+                    [
+                        {
+                            "etf_code": "510300.SH",
+                            "date": "2026-12-25",
+                            "unit_nav": 4.12,
+                            "accum_nav": 4.55,
+                            "close": 4.13,
+                            "premium_rate": 0.0024,
+                        }
+                    ]
+                )
+            )
+
+    spec = next(s for s in backfill.BACKFILL_SPECS if s.table == "etf_nav_premium")
+    md = tmp_path / "market_data"
+    res = backfill.backfill_tushare_table(
+        spec,
+        md,
+        start_date="2026-12-24",
+        end_date="2026-12-25",
+        etf_provider=FakeETFProv(),
+    )
+    assert res["status"] == "ok"
+    assert res["rows"] == 1
+    assert (md / spec.storage_relpath).exists()

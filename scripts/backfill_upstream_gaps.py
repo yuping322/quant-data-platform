@@ -331,9 +331,11 @@ def backfill_akshare_table(
     if target.exists():
         existing = pd.read_parquet(target)
         df = pd.concat([existing, df], ignore_index=True)
+        if "date" in df.columns:
+            df["date"] = df["date"].astype(str).str.slice(0, 10)
         dedup_cols = [
             c
-            for c in ("date", "index_code", "underlying_code", "pair", "currency")
+            for c in ("date", "index_code", "underlying_code", "etf_code", "pair", "currency")
             if c in df.columns
         ]
         if dedup_cols:
@@ -357,6 +359,7 @@ def backfill_tushare_table(
     *,
     start_date: str,
     end_date: str,
+    etf_provider: Any | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     token = (
@@ -365,13 +368,62 @@ def backfill_tushare_table(
         or os.environ.get("ANALYSIS_TUSHARE_TOKEN")
         or ""
     ).strip()
-    if not token:
+    if not token and etf_provider is None:
         return {
             "table": spec.table,
             "source": spec.source,
             "status": "skipped_no_token",
             "rows": 0,
             "error": "Missing TUSHARE_TOKEN / QDATA_TUSHARE_TOKEN",
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    if spec.table == "etf_nav_premium":
+        from qdata.providers.tushare_etf import TushareETFProvider
+
+        prov = etf_provider or TushareETFProvider(token=token)
+        req = ProviderRequest(
+            dataset="etf_nav_premium",
+            start=_parse_iso_date(start_date),
+            end=_parse_iso_date(end_date),
+        )
+        resp = prov.fetch(req)
+        if resp.error:
+            return {
+                "table": spec.table,
+                "source": spec.source,
+                "status": "failed",
+                "rows": 0,
+                "error": resp.error,
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        df = resp.data if isinstance(resp.data, pd.DataFrame) else pd.DataFrame()
+        if df.empty:
+            return {
+                "table": spec.table,
+                "source": spec.source,
+                "status": "empty",
+                "rows": 0,
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
+        target = market_data_dir / spec.storage_relpath
+        if target.exists():
+            existing = pd.read_parquet(target)
+            df = pd.concat([existing, df], ignore_index=True)
+            if "date" in df.columns:
+                df["date"] = df["date"].astype(str).str.slice(0, 10)
+            dedup_cols = [c for c in ("etf_code", "date") if c in df.columns]
+            if dedup_cols:
+                df = df.drop_duplicates(subset=dedup_cols, keep="last")
+            if "date" in df.columns:
+                df = df.sort_values("date").reset_index(drop=True)
+        atomic_write_parquet(df, target)
+        return {
+            "table": spec.table,
+            "source": spec.source,
+            "status": "ok",
+            "rows": len(df),
+            "file": str(target.relative_to(market_data_dir)),
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
 

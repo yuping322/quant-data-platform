@@ -707,6 +707,14 @@ class FundMixin(metaclass=RegistryMeta):
     def get_etf_list(self) -> pd.DataFrame:
         raise NotImplementedError
 
+    def get_option_list(self, exchange: str = "SSE") -> pd.DataFrame:
+        raise NotImplementedError
+
+    def get_option_hist(
+        self, symbol: str, start_date: str | None = None, end_date: str | None = None
+    ) -> pd.DataFrame:
+        raise NotImplementedError
+
     def get_etf_hist(
         self,
         symbol: str,
@@ -818,6 +826,14 @@ class AuxiliaryMixin(metaclass=RegistryMeta):
     ) -> pd.DataFrame:
         raise NotImplementedError
     def get_share_structure(self, symbol: str) -> pd.DataFrame:
+        raise NotImplementedError
+
+    def get_chip_distribution(
+        self, symbol: str, start_date: str | None = None, end_date: str | None = None
+    ) -> pd.DataFrame:
+        raise NotImplementedError
+
+    def get_broker_recommend(self, report_date: str | None = None) -> pd.DataFrame:
         raise NotImplementedError
 
     def get_new_high_low_stat(self) -> pd.DataFrame:

@@ -1086,7 +1086,7 @@ OPTION_DAILY = CacheTable(
     primary_key=["ts_code", "date"],
     storage_layer="daily",
     frequency="daily",
-    provider_method=None,
+    provider_method="get_option_hist",
     storage_entity_col="ts_code",
     custom_storage=True,
 )
@@ -1139,7 +1139,7 @@ CHIP_DISTRIBUTION = CacheTable(
     primary_key=["symbol", "date"],
     storage_layer="daily",
     frequency="daily",
-    provider_method=None,
+    provider_method="get_chip_distribution",
     custom_storage=True,
 )
 
@@ -1159,7 +1159,7 @@ BROKER_RECOMMEND = CacheTable(
     primary_key=["month", "broker", "symbol"],
     storage_layer="daily",
     frequency="monthly",
-    provider_method=None,
+    provider_method="get_broker_recommend",
     custom_storage=True,
 )
 

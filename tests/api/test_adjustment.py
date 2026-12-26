@@ -119,3 +119,19 @@ def test_qfq_without_knowledge_time_warns_when_snapshot_anchor_ahead_of_end(tmp_
     assert result.data["close"].tolist() == [5.0]
     assert result.provenance.algorithm_version.endswith("anchor=2025-01-03")
     assert "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END" in {w.code for w in result.warnings}
+
+
+def test_qfq_tz_aware_query_end_does_not_raise_type_error(tmp_path):
+    _publish(tmp_path)
+    result = open_client(tmp_path).query(
+        DataQuery(
+            "stock_daily",
+            instruments=("000001",),
+            start="2025-01-02",
+            end=pd.Timestamp("2025-01-02", tz="Asia/Shanghai"),
+            columns=("symbol", "date", "close"),
+            adjustment="qfq",
+        )
+    )
+    assert result.status is ResultStatus.COMPLETE
+    assert "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END" in {w.code for w in result.warnings}

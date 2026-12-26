@@ -558,3 +558,62 @@ def test_p2_eastmoney_f10_paginates_multi_page_history() -> None:
     assert pages_seen == [1, 2]
     assert len(resp.data) == 2
     assert set(resp.data["report_date"]) == {date(2025, 12, 31), date(2016, 12, 31)}
+
+
+def test_tencent_etf_batch_fault_isolation_and_invalid_symbol():
+    def fake_get(url, params):
+        param = (params or {}).get("param", "")
+        if param.startswith("sh510500"):
+            raise RuntimeError("timeout for 510500")
+        payload = {
+            "data": {
+                "sh510300": {
+                    "day": [["2025-01-02", "4.00", "4.05", "4.08", "3.98", "100000"]],
+                }
+            }
+        }
+        return 200, json.dumps(payload).encode("utf-8")
+
+    prov = TencentQuoteProvider(http_get=fake_get)
+    resp = prov.fetch(
+        ProviderRequest(
+            dataset="etf_hist",
+            instruments=("BAD_SYM", "510500.SH", "510300.SH"),
+            start="2025-01-01",
+            end="2025-01-03",
+            parameters={"adjust": "none"},
+        )
+    )
+    assert resp.error is None
+    assert len(resp.data) == 1
+    assert resp.data["etf_code"].iloc[0] == "510300.SH"
+    assert set(resp.metadata["failed_instruments"]) == {"BAD_SYM", "510500.SH"}
+
+
+def test_sina_invalid_symbol_isolated_in_batch():
+    def fake_get(url, params):
+        bars = [
+            {
+                "day": "2025-01-02",
+                "open": "10.0",
+                "high": "10.5",
+                "low": "9.9",
+                "close": "10.2",
+                "volume": "5000",
+            }
+        ]
+        return 200, json.dumps(bars).encode("utf-8")
+
+    prov = SinaF10Provider(http_get=fake_get)
+    resp = prov.fetch(
+        ProviderRequest(
+            dataset="stock_daily",
+            instruments=("INVALID_CODE", "000001.SZ"),
+            start="2025-01-01",
+            end="2025-01-05",
+        )
+    )
+    assert resp.error is None
+    assert len(resp.data) == 1
+    assert resp.data["symbol"].iloc[0] == "000001.SZ"
+    assert "INVALID_CODE" in resp.metadata["failed_instruments"]

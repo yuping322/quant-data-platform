@@ -61,54 +61,78 @@ class AkShareOptionStatsProvider:
     def capabilities(self) -> tuple[ProviderBinding, ...]:
         return self._BINDINGS
 
+    @staticmethod
+    def _normalize_day(raw: pd.DataFrame, trade_date: str) -> pd.DataFrame:
+        rename_map = {
+            "合约标的代码": "underlying_code",
+            "合约标的名称": "underlying_name",
+            "合约数量": "contract_count",
+            "总成交额": "total_amount",
+            "总成交量": "total_volume",
+            "认购成交量": "call_volume",
+            "认沽成交量": "put_volume",
+            "认沽/认购": "pcr_volume",
+            "未平仓合约总数": "open_interest",
+        }
+        cols = [c for c in rename_map if c in raw.columns]
+        out = raw[cols].rename(columns=rename_map).copy()
+        out["date"] = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
+        for c in out.columns:
+            if c not in {"date", "underlying_code", "underlying_name"}:
+                out[c] = pd.to_numeric(out[c], errors="coerce")
+        if "underlying_code" in out.columns:
+            out["underlying_code"] = out["underlying_code"].astype(str).str.strip()
+        out["_source"] = "akshare.option_daily_stats_sse"
+        return out.reset_index(drop=True)
+
+    @staticmethod
+    def _resolve_dates(request: ProviderRequest) -> list[str]:
+        today_str = datetime.now().strftime("%Y%m%d")
+        start_s = _to_yyyymmdd(request.start, "") if request.start is not None else ""
+        end_s = _to_yyyymmdd(request.end, "") if request.end is not None else ""
+        if start_s and end_s and start_s < end_s:
+            return [ts.strftime("%Y%m%d") for ts in pd.bdate_range(start_s, end_s)]
+        return [end_s or start_s or today_str]
+
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         if request.dataset != "option_stats":
             return ProviderResponse(error=f"Unsupported dataset: {request.dataset}")
+        trade_dates = self._resolve_dates(request)
+        frames: list[pd.DataFrame] = []
+        failed_dates: dict[str, str] = {}
         try:
-            trade_date = _to_yyyymmdd(
-                request.end or request.start,
-                datetime.now().strftime("%Y%m%d"),
-            )
-            raw = _ak().option_daily_stats_sse(date=trade_date)
-            if raw is None or raw.empty:
-                return ProviderResponse(
-                    data=pd.DataFrame(),
-                    metadata={"dataset": "option_stats", "rows": 0},
-                )
-            rename_map = {
-                "合约标的代码": "underlying_code",
-                "合约标的名称": "underlying_name",
-                "合约数量": "contract_count",
-                "总成交额": "total_amount",
-                "总成交量": "total_volume",
-                "认购成交量": "call_volume",
-                "认沽成交量": "put_volume",
-                "认沽/认购": "pcr_volume",
-                "未平仓合约总数": "open_interest",
-            }
-            cols = [c for c in rename_map if c in raw.columns]
-            out = raw[cols].rename(columns=rename_map).copy()
-            out["date"] = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
-            for c in out.columns:
-                if c not in {"date", "underlying_code", "underlying_name"}:
-                    out[c] = pd.to_numeric(out[c], errors="coerce")
-            if "underlying_code" in out.columns:
-                out["underlying_code"] = out["underlying_code"].astype(str).str.strip()
-            out["_source"] = "akshare.option_daily_stats_sse"
-            out = out.reset_index(drop=True)
-            return ProviderResponse(
-                data=out,
-                metadata={
-                    "dataset": "option_stats",
-                    "rows": len(out),
-                    "provider": "akshare_option_stats",
-                },
-            )
+            ak = _ak()
         except Exception as exc:
             return ProviderResponse(
                 error=f"{type(exc).__name__}: {exc}",
                 metadata={"dataset": "option_stats", "provider": "akshare_option_stats"},
             )
+        for trade_date in trade_dates:
+            try:
+                raw = ak.option_daily_stats_sse(date=trade_date)
+                if raw is not None and not raw.empty:
+                    frames.append(self._normalize_day(raw, trade_date))
+            except Exception as exc:
+                failed_dates[trade_date] = f"{type(exc).__name__}: {exc}"
+        meta: dict[str, Any] = {
+            "dataset": "option_stats",
+            "provider": "akshare_option_stats",
+            "dates_requested": len(trade_dates),
+        }
+        if failed_dates:
+            meta["failed_dates"] = failed_dates
+        if not frames:
+            if len(failed_dates) == len(trade_dates):
+                first_date, first_err = next(iter(failed_dates.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"option_stats failed for {first_date}: {first_err}",
+                    metadata={**meta, "rows": 0},
+                )
+            return ProviderResponse(data=pd.DataFrame(), metadata={**meta, "rows": 0})
+        out = pd.concat(frames, ignore_index=True)
+        meta["rows"] = len(out)
+        return ProviderResponse(data=out, metadata=meta)
 
 
 def register_akshare_option_stats_provider(registry: Any) -> tuple[ProviderBinding, ...]:

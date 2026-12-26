@@ -66,7 +66,8 @@ class DataQuery:
         if (
             self.start is not None
             and self.end is not None
-            and _as_datetime(self.start) > _as_datetime(self.end)
+            and _as_datetime(self.start).replace(tzinfo=None)
+            > _as_datetime(self.end).replace(tzinfo=None)
         ):
             raise ValueError("start must not be after end")
 
