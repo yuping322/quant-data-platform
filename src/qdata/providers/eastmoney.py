@@ -280,51 +280,77 @@ class EastMoneyF10Provider(Provider):
 
         deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
         raw_payloads: list[dict[str, Any]] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
+        max_pages = max(1, int(request.parameters.get("max_pages", 20)))
         for sym in instruments:
             secucode = _to_secucode(sym)
             if not is_valid_secucode(secucode):
-                return ProviderResponse(error=f"Invalid EastMoney secucode: {sym!r}")
-            params = {
-                "reportName": report_name,
-                "columns": "ALL",
-                "filter": f'(SECUCODE="{secucode}")',
-                "pageNumber": 1,
-                "pageSize": page_size,
-                "sortTypes": -1,
-                "sortColumns": "REPORT_DATE",
-            }
-            try:
-                status, payload = self._get_json(DATACENTER_URL, params)
-                last_status = status
-                raw_payloads.append(payload)
-            except Exception as exc:
-                return ProviderResponse(error=f"eastmoney F10 {report_name} failed for {secucode}: {exc}")
-            data_list = (payload.get("result") or {}).get("data") if isinstance(payload, dict) else None
-            if not isinstance(data_list, list):
+                failed[sym] = f"Invalid EastMoney secucode: {sym!r}"
                 continue
-            for raw_row in data_list:
-                if not isinstance(raw_row, dict):
-                    continue
-                mapped = mapper(secucode, raw_row, source_id)
-                if mapped is None:
-                    continue
-                rd_s = mapped["report_date"].isoformat()
-                if start_s and rd_s < start_s:
-                    continue
-                if end_s and rd_s > end_s:
-                    continue
-                pk = (mapped["symbol"], mapped["report_date"], mapped["report_type"])
-                existing = deduped.get(pk)
-                if existing is None or mapped["pub_date"] >= existing["pub_date"]:
-                    deduped[pk] = mapped
+            page_num = 1
+            while page_num <= max_pages:
+                params = {
+                    "reportName": report_name,
+                    "columns": "ALL",
+                    "filter": f'(SECUCODE="{secucode}")',
+                    "pageNumber": page_num,
+                    "pageSize": page_size,
+                    "sortTypes": -1,
+                    "sortColumns": "REPORT_DATE",
+                }
+                try:
+                    status, payload = self._get_json(DATACENTER_URL, params)
+                    last_status = status
+                    raw_payloads.append(payload)
+                except Exception as exc:
+                    failed[secucode] = str(exc)
+                    break
+                result_obj = payload.get("result") if isinstance(payload, dict) else None
+                data_list = result_obj.get("data") if isinstance(result_obj, dict) else None
+                if not isinstance(data_list, list) or not data_list:
+                    break
+                min_rd_on_page: str | None = None
+                for raw_row in data_list:
+                    if not isinstance(raw_row, dict):
+                        continue
+                    mapped = mapper(secucode, raw_row, source_id)
+                    if mapped is None:
+                        continue
+                    rd_s = mapped["report_date"].isoformat()
+                    if min_rd_on_page is None or rd_s < min_rd_on_page:
+                        min_rd_on_page = rd_s
+                    if start_s and rd_s < start_s:
+                        continue
+                    if end_s and rd_s > end_s:
+                        continue
+                    pk = (mapped["symbol"], mapped["report_date"], mapped["report_type"])
+                    existing = deduped.get(pk)
+                    if existing is None or mapped["pub_date"] >= existing["pub_date"]:
+                        deduped[pk] = mapped
+                total_pages = int(result_obj.get("pages") or 1) if isinstance(result_obj, dict) else 1
+                if page_num >= total_pages:
+                    break
+                if start_s and min_rd_on_page is not None and min_rd_on_page < start_s:
+                    break
+                page_num += 1
 
         rows = list(deduped.values())
+        meta: dict[str, Any] = {"endpoint": report_name, "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"eastmoney F10 {report_name} failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             raw=json.dumps(raw_payloads, ensure_ascii=False),
             status_code=last_status or 200,
-            metadata={"endpoint": report_name, "count": len(rows)},
+            metadata=meta,
         )
 
 

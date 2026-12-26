@@ -390,3 +390,171 @@ def test_eastmoney_missing_notice_date_uses_statutory_deadline() -> None:
     resp = prov.fetch(ProviderRequest(dataset="financial_income", instruments=("600546.SH",)))
     assert resp.error is None
     assert resp.data.loc[0, "pub_date"] == date(2026, 4, 30)
+
+
+def test_p2_batch_fault_isolation_preserves_succeeded_instruments() -> None:
+    # 1) EastMoneyF10Provider: 1 bad symbol + 1 good symbol
+    def fake_em_json(url: str, params: dict) -> tuple[int, dict]:
+        if "000001.SZ" in params.get("filter", ""):
+            raise RuntimeError("timeout on 000001.SZ")
+        return 200, {
+            "result": {
+                "data": [
+                    {
+                        "REPORT_DATE": "2025-12-31 00:00:00",
+                        "NOTICE_DATE": "2026-04-20 00:00:00",
+                        "TOTAL_OPERATE_INCOME": 300e8,
+                    }
+                ]
+            }
+        }
+
+    em = EastMoneyF10Provider(http_get_json=fake_em_json)
+    em_resp = em.fetch(
+        ProviderRequest(dataset="financial_income", instruments=("000001.SZ", "600546.SH"))
+    )
+    assert em_resp.error is None
+    assert len(em_resp.data) == 1
+    assert em_resp.data.loc[0, "symbol"] == "600546.SH"
+    assert "000001.SZ" in em_resp.metadata["failed_instruments"]
+
+    # 2) TencentQuoteProvider: 1 failing symbol + 1 good symbol
+    def fake_tc_get(url: str, params: dict | None) -> tuple[int, bytes]:
+        if "sz000001" in url or (params and "sz000001" in str(params.get("param", ""))):
+            raise RuntimeError("tencent timeout")
+        if "qt.gtimg.cn" in url:
+            return 200, _sample_tencent_qt()
+        return 200, _sample_tencent_kline()
+
+    tc = TencentQuoteProvider(http_get=fake_tc_get)
+    tc_val = tc.fetch(
+        ProviderRequest(
+            dataset="stock_valuation",
+            instruments=("000001.SZ", "600546.SH"),
+            end=date(2026, 12, 23),
+        )
+    )
+    assert tc_val.error is None
+    assert len(tc_val.data) == 1
+    assert "000001.SZ" in tc_val.metadata["failed_instruments"]
+
+    tc_day = tc.fetch(
+        ProviderRequest(
+            dataset="stock_daily",
+            instruments=("000001.SZ", "600546.SH"),
+            start=date(2026, 12, 22),
+            end=date(2026, 12, 23),
+        )
+    )
+    assert tc_day.error is None
+    assert len(tc_day.data) == 2
+    assert "000001.SZ" in tc_day.metadata["failed_instruments"]
+
+    # 3) SinaF10Provider: 1 failing symbol + 1 good symbol
+    kline_json = json.dumps(
+        [
+            {
+                "day": "2026-12-23", "open": "11.21", "high": "11.38",
+                "low": "11.19", "close": "11.22", "volume": "100",
+            }
+        ]
+    ).encode("utf-8")
+
+    def fake_sina_get(url: str, params: dict | None) -> tuple[int, bytes]:
+        if params and params.get("symbol") == "sz000001":
+            raise RuntimeError("sina timeout")
+        return 200, kline_json
+
+    sina = SinaF10Provider(http_get=fake_sina_get)
+    sina_day = sina.fetch(
+        ProviderRequest(
+            dataset="stock_daily",
+            instruments=("000001.SZ", "600546.SH"),
+            start=date(2026, 12, 23),
+            end=date(2026, 12, 23),
+        )
+    )
+    assert sina_day.error is None
+    assert len(sina_day.data) == 1
+    assert "000001.SZ" in sina_day.metadata["failed_instruments"]
+
+
+def test_p2_dynamic_kline_limit_expands_for_long_ranges() -> None:
+    tc_params: list[dict | None] = []
+    sina_params: list[dict | None] = []
+
+    tc = TencentQuoteProvider(
+        http_get=lambda u, p: (tc_params.append(p) or 200, _sample_tencent_kline())
+    )
+    tc.fetch(
+        ProviderRequest(
+            dataset="stock_daily",
+            instruments=("600546.SH",),
+            start=date(2020, 1, 1),
+            end=date(2026, 12, 23),
+        )
+    )
+    assert tc_params[0] is not None
+    tc_limit = int(tc_params[0]["param"].split(",")[4])
+    assert tc_limit > 1500
+
+    sina = SinaF10Provider(
+        http_get=lambda u, p: (sina_params.append(p) or 200, b"[]")
+    )
+    sina.fetch(
+        ProviderRequest(
+            dataset="stock_daily",
+            instruments=("600546.SH",),
+            start=date(2022, 1, 1),
+            end=date(2022, 12, 31),
+        )
+    )
+    assert sina_params[0] is not None
+    assert int(sina_params[0]["datalen"]) > 1000
+
+
+def test_p2_eastmoney_f10_paginates_multi_page_history() -> None:
+    pages_seen: list[int] = []
+
+    def fake_paged_json(url: str, params: dict) -> tuple[int, dict]:
+        pn = int(params["pageNumber"])
+        pages_seen.append(pn)
+        if pn == 1:
+            return 200, {
+                "result": {
+                    "pages": 2,
+                    "data": [
+                        {
+                            "REPORT_DATE": "2025-12-31 00:00:00",
+                            "NOTICE_DATE": "2026-04-20 00:00:00",
+                            "TOTAL_OPERATE_INCOME": 300e8,
+                        }
+                    ],
+                }
+            }
+        return 200, {
+            "result": {
+                "pages": 2,
+                "data": [
+                    {
+                        "REPORT_DATE": "2016-12-31 00:00:00",
+                        "NOTICE_DATE": "2017-04-20 00:00:00",
+                        "TOTAL_OPERATE_INCOME": 100e8,
+                    }
+                ],
+            }
+        }
+
+    em = EastMoneyF10Provider(http_get_json=fake_paged_json)
+    resp = em.fetch(
+        ProviderRequest(
+            dataset="financial_income",
+            instruments=("600546.SH",),
+            start=date(2016, 1, 1),
+            end=date(2026, 1, 1),
+        )
+    )
+    assert resp.error is None
+    assert pages_seen == [1, 2]
+    assert len(resp.data) == 2
+    assert set(resp.data["report_date"]) == {date(2025, 12, 31), date(2016, 12, 31)}

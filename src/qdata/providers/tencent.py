@@ -17,6 +17,7 @@ import requests  # type: ignore[import-untyped]
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,
+    estimate_kline_limit,
     is_valid_secucode,
     normalize_cn_symbol,
     normalize_iso_date,
@@ -336,6 +337,7 @@ class TencentQuoteProvider(Provider):
     ) -> ProviderResponse:
         rows: list[dict[str, Any]] = []
         raw_chunks: list[str] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
         start_s = normalize_iso_date(request.start)
         end_s = normalize_iso_date(request.end)
@@ -357,12 +359,22 @@ class TencentQuoteProvider(Provider):
                         continue
                     rows.append(row)
             except Exception as exc:
-                return ProviderResponse(error=f"tencent qt failed for {sym}: {exc}")
+                failed[sym] = str(exc)
+        meta: dict[str, Any] = {"endpoint": "qt_gtimg", "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"tencent qt failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             raw="\n".join(raw_chunks),
             status_code=last_status or 200,
-            metadata={"endpoint": "qt_gtimg", "count": len(rows)},
+            metadata=meta,
         )
 
     def _fetch_daily(
@@ -370,10 +382,16 @@ class TencentQuoteProvider(Provider):
     ) -> ProviderResponse:
         rows: list[dict[str, Any]] = []
         raw_chunks: list[bytes] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
         start_s = normalize_iso_date(request.start)
         end_s = normalize_iso_date(request.end)
-        limit = int(request.parameters.get("limit", 320))
+        limit = estimate_kline_limit(
+            request.start,
+            request.end,
+            request.parameters.get("limit"),
+            from_today=False,
+        )
         for sym in instruments:
             ts_code, tc_code = to_tencent_symbol(sym)
             if not is_valid_secucode(ts_code):
@@ -394,12 +412,22 @@ class TencentQuoteProvider(Provider):
                         continue
                     rows.append(r)
             except Exception as exc:
-                return ProviderResponse(error=f"tencent kline failed for {sym}: {exc}")
+                failed[sym] = str(exc)
+        meta: dict[str, Any] = {"endpoint": "ifzq_kline", "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"tencent kline failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             raw=b"\n".join(raw_chunks),
             status_code=last_status or 200,
-            metadata={"endpoint": "ifzq_kline", "count": len(rows)},
+            metadata=meta,
         )
 
 

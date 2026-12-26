@@ -104,3 +104,38 @@ def resolve_instruments(
     if isinstance(param_inst, (list, tuple)) and param_inst:
         return tuple(str(x) for x in param_inst)
     return tuple(str(x) for x in default_instruments)
+
+
+def estimate_kline_limit(
+    start: object,
+    end: object,
+    explicit_limit: object = None,
+    *,
+    from_today: bool = False,
+    default_limit: int = 320,
+) -> int:
+    """Compute a safe kline bar count so long historical date spans are not truncated."""
+    if explicit_limit is not None:
+        return max(1, int(str(explicit_limit)))
+    if start is None:
+        return default_limit
+    start_iso = normalize_iso_date(start)
+    if not start_iso:
+        return default_limit
+    try:
+        start_d = date.fromisoformat(start_iso)
+    except ValueError:
+        return default_limit
+    if from_today:
+        ref_end = shanghai_today()
+    else:
+        end_iso = normalize_iso_date(end)
+        if end_iso:
+            try:
+                ref_end = date.fromisoformat(end_iso)
+            except ValueError:
+                ref_end = shanghai_today()
+        else:
+            ref_end = shanghai_today()
+    cal_days = max(0, (ref_end - start_d).days) + 1
+    return max(default_limit, int(cal_days * 0.75) + 30)

@@ -24,6 +24,7 @@ import requests  # type: ignore[import-untyped]
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,
+    estimate_kline_limit,
     is_valid_secucode,
     normalize_cn_symbol,
     normalize_iso_date,
@@ -360,6 +361,7 @@ class SinaF10Provider(Provider):
         end_s = normalize_iso_date(request.end)
         rows: list[dict[str, Any]] = []
         raw_texts: list[str] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
 
         for sym in instruments:
@@ -373,7 +375,8 @@ class SinaF10Provider(Provider):
                 text = content.decode("gbk", errors="ignore")
                 raw_texts.append(text)
             except Exception as exc:
-                return ProviderResponse(error=f"sina F10 {endpoint} failed for {ts_code}: {exc}")
+                failed[ts_code] = str(exc)
+                continue
             for row in parse_sina_financial_table(request.dataset, ts_code, text, source_id):
                 rd_s = row["report_date"].isoformat()
                 if start_s and rd_s < start_s:
@@ -382,19 +385,35 @@ class SinaF10Provider(Provider):
                     continue
                 rows.append(row)
 
+        meta: dict[str, Any] = {"endpoint": endpoint, "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"sina F10 {endpoint} failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             raw="\n---\n".join(raw_texts),
             status_code=last_status or 200,
-            metadata={"endpoint": endpoint, "count": len(rows)},
+            metadata=meta,
         )
 
     def _fetch_daily(self, request: ProviderRequest, instruments: tuple[str, ...]) -> ProviderResponse:
         start_s = normalize_iso_date(request.start)
         end_s = normalize_iso_date(request.end)
-        datalen = int(request.parameters.get("limit", 320))
+        datalen = estimate_kline_limit(
+            request.start,
+            request.end,
+            request.parameters.get("limit"),
+            from_today=True,
+        )
         rows: list[dict[str, Any]] = []
         raw_chunks: list[bytes] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
 
         for sym in instruments:
@@ -408,7 +427,8 @@ class SinaF10Provider(Provider):
                 raw_chunks.append(content)
                 bars = json.loads(content.decode("utf-8", errors="ignore"))
             except Exception as exc:
-                return ProviderResponse(error=f"sina kline failed for {ts_code}: {exc}")
+                failed[ts_code] = str(exc)
+                continue
             if not isinstance(bars, list):
                 continue
             for bar in bars:
@@ -441,11 +461,21 @@ class SinaF10Provider(Provider):
                         }
                     )
 
+        meta: dict[str, Any] = {"endpoint": SINA_DAILY_BINDING.endpoint, "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"sina kline failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             raw=b"\n".join(raw_chunks),
             status_code=last_status or 200,
-            metadata={"endpoint": SINA_DAILY_BINDING.endpoint, "count": len(rows)},
+            metadata=meta,
         )
 
 
