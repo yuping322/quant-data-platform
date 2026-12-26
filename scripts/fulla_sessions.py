@@ -1,0 +1,282 @@
+"""Append missing post-close cross sections to the existing FullA coarse lake.
+
+FullA has one unadjusted bar per symbol. Keep its original column names,
+percentage points, units and Arrow types. Never mutate existing shards.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+APIS = {
+    "stock_daily": "daily",
+    "stock_valuation": "daily_basic",
+    "adj_factor": "adj_factor",
+    "stk_limit_price": "stk_limit",
+    "etf_hist": "fund_daily",
+    "money_flow": "moneyflow",
+    "convert_bond_hist": "cb_daily",
+    "industry_daily": "sw_daily",
+    "index_daily_basic": "index_dailybasic",
+    "index_daily": "index_daily",
+    "limit_data": "limit_list_d",
+    "dragon_tiger": "top_list",
+    "block_trade": "block_trade",
+    "north_money": "moneyflow_hsgt",
+    "margin_trading": "margin_detail",
+}
+MIN_ROWS = {
+    "stock_daily": 4000,
+    "stock_valuation": 4000,
+    "adj_factor": 4000,
+    "stk_limit_price": 4000,
+    "money_flow": 4000,
+    "margin_trading": 2000,
+    "etf_hist": 1000,
+    "index_daily": 10,
+    "index_daily_basic": 10,
+    "industry_daily": 100,
+    "convert_bond_hist": 100,
+}
+
+
+def sessions(root, today, requested):
+    frame = pd.read_parquet(root / "meta/trading_calendar.parquet")
+    dates = pd.to_datetime(frame.date)
+    if dates.max().date() < today:
+        raise ValueError("Trading calendar expired")
+    opened = frame.is_trading_day.astype(str).str.lower().isin(["1", "true", "1.0"])
+    days = sorted(
+        set(dates[opened & (dates.dt.day_of_week < 5) & (dates.dt.date <= today)].dt.strftime("%Y-%m-%d"))
+    )
+    if not days or (requested and requested not in days):
+        raise ValueError("No confirmed closed trading session for requested date")
+    return days
+
+
+def batch(pro, api, day, **params):
+    stamp = day.replace("-", "")
+    for attempt in range(3):
+        try:
+            frame = getattr(pro, api)(trade_date=stamp, **params)
+            if frame is None or frame.empty:
+                raise ValueError(f"{api} empty for {day}")
+            if not frame.trade_date.eq(stamp).all():
+                raise ValueError(f"{api} unexpected date for {day}")
+            return frame
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(2 ** (attempt + 1))
+
+
+def coverage(directory):
+    counts = {}
+    latest, sample = "", None
+    for file in sorted(directory.glob("*.parquet")):
+        values = pd.to_datetime(pd.read_parquet(file, columns=["date"]).date)
+        if values.empty:
+            continue
+        end = values.max().strftime("%Y-%m-%d")
+        if end > latest:
+            latest, sample = end, file
+        for d, n in values.value_counts().items():
+            key = d.strftime("%Y-%m-%d")
+            counts[key] = counts.get(key, 0) + int(n)
+    if not sample:
+        raise ValueError(f"No existing FullA schema: {directory.name}")
+    return counts, sample
+
+
+def write_shard(directory, sample, day, frame):
+    name = directory.name
+    if len(frame) < MIN_ROWS.get(name, 1):
+        raise ValueError(f"{name} {day} incomplete ({len(frame)})")
+    frame = frame.copy()
+    frame["date"] = pd.Timestamp(day)
+    frame["_source"] = "tushare"
+    schema = pq.read_schema(sample).remove_metadata()
+    columns = {}
+    for field in schema:
+        values = frame.get(field.name)
+        if values is None or pa.types.is_null(field.type):
+            col = pa.nulls(len(frame), type=field.type)
+        else:
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+                if field.name in ("date", "pub_date"):
+                    values = pd.to_datetime(values).dt.strftime("%Y-%m-%d")
+                values = values.astype("string")
+            elif pa.types.is_floating(field.type):
+                values = pd.to_numeric(values, errors="raise")
+            elif pa.types.is_integer(field.type):
+                values = pd.to_numeric(values, errors="raise").round().astype("Int64")
+            col = pa.array(values, type=field.type, from_pandas=True)
+        columns[field.name] = col
+    table = pa.table(columns)
+    path = directory / (day.replace("-", "_") + ".parquet")
+    if path.exists():
+        raise ValueError(f"Refusing to replace {path}")
+    pq.write_table(table, path, compression="zstd")
+    if pq.read_table(path).num_rows != len(frame):
+        raise ValueError("Read-back count mismatch")
+    print(f"Appended {name} {day} {len(frame)}", flush=True)
+    return len(frame)
+
+
+def transform(name, raw, day, fetch):
+    f = raw.rename(columns={"ts_code": "symbol", "vol": "volume", "pct_chg": "change_pct"}).copy()
+    if name in ("stock_daily", "etf_hist"):
+        f["volume"] *= 100
+        f["amount"] *= 1000
+        if name == "stock_daily":
+            f["adjust"] = "none"
+            f["amplitude"] = (f.high - f.low) / f.pre_close.replace(0, float("nan")) * 100
+        else:
+            adj = fetch("fund_adj", day).set_index("ts_code").adj_factor
+            f["adj_factor"] = f.symbol.map(adj)
+            f = f.rename(columns={"symbol": "etf_code", "change_pct": "pct_change"})
+    elif name == "stock_valuation":
+        f = f.rename(
+            columns={
+                "pe": "pe_ratio",
+                "pb": "pb_ratio",
+                "ps": "ps_ratio",
+                "total_mv": "market_cap",
+                "circ_mv": "circulating_market_cap",
+                "total_share": "total_shares",
+                "float_share": "circulating_shares",
+                "turnover_rate": "turnover_ratio",
+            }
+        )
+        for col in ["market_cap", "circulating_market_cap", "total_shares", "circulating_shares"]:
+            f[col] *= 10000
+        f["pub_date"] = pd.Timestamp(day)
+    elif name == "stk_limit_price":
+        f = f.rename(columns={"up_limit": "limit_up_price", "down_limit": "limit_down_price"})
+    elif name == "money_flow":
+        f["net_inflow"] = f.net_mf_amount * 10000
+        total = 0
+        for tag, role in zip(
+            ["sm", "md", "lg", "elg"], ["small", "medium", "large", "super_large"], strict=True
+        ):
+            buy, sell = f["buy_" + tag + "_amount"], f["sell_" + tag + "_amount"]
+            f[role + "_net_inflow"] = (buy - sell) * 10000
+            total = total + buy + sell
+        for col in list(f):
+            if col.endswith("net_inflow"):
+                f[col + "_pct"] = f[col] / (total * 5000).replace(0, float("nan")) * 100
+    elif name == "margin_trading":
+        for source, dest in {
+            "rzye": "margin_balance",
+            "rzmre": "margin_buy",
+            "rzche": "margin_repay",
+            "rqye": "short_balance",
+            "rqmcl": "short_sell",
+        }.items():
+            f[dest] = f[source]
+    elif name == "industry_daily":
+        f = f.rename(columns={"symbol": "industry_code", "name": "industry_name", "pct_change": "change_pct"})
+    elif name == "limit_data":
+        f = f.rename(
+            columns={"limit": "limit_type", "float_mv": "float_mkt_cap", "turnover_ratio": "turnover_rate"}
+        )
+    elif name in ("dragon_tiger", "block_trade"):
+        f = f.rename(
+            columns={
+                "l_buy": "buy_amount",
+                "l_sell": "sell_amount",
+                "net_amount": "net_amount",
+                "buyer": "buyer_broker",
+                "seller": "seller_broker",
+            }
+        )
+        f["rank"] = f.groupby("symbol").cumcount() + 1
+    elif name == "north_money":
+        f = f.rename(
+            columns={
+                "hgt": "sh_north_net_inflow",
+                "sgt": "sz_north_net_inflow",
+                "north_money": "north_net_inflow",
+                "south_money": "south_net_inflow",
+            }
+        )
+        f["net_inflow"] = f.north_net_inflow
+    elif name.startswith("index_daily"):
+        f = f.rename(columns={"symbol": "index_code", "change_pct": "pct_change"})
+    return f
+
+
+def update(root: Path, mode: str, requested: str | None, days: int):
+    from functools import lru_cache
+
+    import tushare as ts
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = now.date() - timedelta(days=int(now.hour < 16))
+    calendar = sessions(root, today, requested)
+    pro = ts.pro_api(os.environ["TUSHARE_TOKEN"], timeout=25)
+    pro._DataApi__http_url = "https://api.waditu.com/dataapi"
+
+    @lru_cache(maxsize=10)
+    def fetch(api, day):
+        return batch(pro, api, day)
+
+    report = {"ok": True, "mode": mode, "through": requested or calendar[-1], "tables": {}}
+    for name, api in APIS.items():
+        directory = root / "daily" / name
+        counts, sample = coverage(directory)
+        latest = max(counts)
+        due = calendar[:-1] if name == "margin_trading" else calendar
+        if requested:
+            due = [requested]
+        window = days if mode == "weekly" else 22 if mode == "monthly" else 1
+        targets = sorted(set(due[-window:]) | {d for d in due if d > latest})
+        if name == "north_money" and not requested:
+            targets = targets[-max(window, 5) :]
+        if len(targets) > 62:
+            raise ValueError(f"{name}: over 62 sessions missing, run explicit backfill")
+        rows = {}
+        print(f"{name}: through {latest}, checking {len(targets)} sessions", flush=True)
+        for day in targets:
+            if day in counts:
+                if counts[day] < MIN_ROWS.get(name, 1):
+                    raise ValueError(f"{name} {day} existing partial shard")
+                continue
+            if name == "index_daily":
+                # The all-index endpoint is truncated at 10,000 rows. Request only
+                # the existing index universe, never accept an arbitrary subset.
+                previous = pd.read_parquet(sample, columns=["date", "index_code"])
+                codes = previous.loc[previous.date == previous.date.max(), "index_code"].unique()
+                raw = pd.concat([batch(pro, api, day, ts_code=code) for code in codes], ignore_index=True)
+                if set(raw.ts_code) != set(codes) or len(raw) != len(codes):
+                    raise ValueError(f"Incomplete index universe on {day}")
+            else:
+                raw = fetch(api, day)
+            frame = transform(name, raw, day, fetch)
+            if name in ("stock_daily", "stock_valuation", "adj_factor", "money_flow", "stk_limit_price") and (
+                frame.symbol.duplicated().any() or frame.symbol.isna().any()
+            ):
+                raise ValueError(f"{name} duplicate or missing symbols")
+            if name == "stock_daily":
+                if not frame.close.gt(0).all():
+                    raise ValueError(f"Invalid closes on {day}")
+                factors = fetch("adj_factor", day)
+                if set(frame.symbol) - set(factors[factors.adj_factor.gt(0)].ts_code):
+                    raise ValueError(f"Incomplete adjustment coverage on {day}")
+            if name == "north_money" and frame.north_net_inflow.isna().all():
+                # This feed may withhold northbound flows. Do not create a blank
+                # partition or infer flows from turnover. Revisit on the next run.
+                print(f"::warning::Northbound flow unavailable for {day}")
+                report.setdefault("unavailable", []).append(f"{name}/{day}")
+                continue
+            rows[day] = write_shard(directory, sample, day, frame)
+        report["tables"][name] = {"through": max([latest, *rows]), "appended": rows}
+    return report

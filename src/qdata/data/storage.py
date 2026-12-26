@@ -979,6 +979,12 @@ class StorageDataSource(AbstractDataSource):
         df = self._manager.read("trading_calendar")
         if df.empty:
             return pd.DatetimeIndex([])
+        for flag in ("is_trading_day", "is_open"):
+            if flag in df:
+                df = df[df[flag].astype(str).str.lower().isin(("true", "1", "1.0"))]
+                break
+        df = df.assign(date=pd.to_datetime(df["date"])).sort_values("date")
+        df = df[df["date"].dt.day_of_week < 5].drop_duplicates("date")
         if start_date:
             df = df[df["date"] >= pd.Timestamp(start_date)]
         if end_date:

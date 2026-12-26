@@ -28,7 +28,7 @@ on:
         default: false
         type: boolean
       ref:
-        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or v1.0.1)"
+        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or routine-lake-r2)"
         required: false
         default: ""
         type: string
@@ -52,6 +52,7 @@ jobs:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       ANALYSIS_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      QDATA_FULLA_SESSIONS: "1"
       QDATA_DEFAULT_DATA_SOURCE: tushare
       QDATA_ALLOWED_SOURCES: tushare
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -65,11 +66,11 @@ jobs:
       - name: Checkout pinned release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'v1.0.1' }}
+          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r2' }}
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'v1.0.1' }}
+          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r2' }}
         run: |
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
@@ -108,13 +109,14 @@ jobs:
           chmod 600 "$HOME/.config/rclone/rclone.conf"
 
       - name: Pull Google Drive data lake into runner workspace
+        timeout-minutes: 30
         run: |
           mkdir -p "${LOCAL_LAKE_DIR}/market_data"
           rclone copy "${GDRIVE_LAKE_PATH}/market_data" "${LOCAL_LAKE_DIR}/market_data" \
             --fast-list \
-            --transfers 8 \
+            --transfers 16 \
             --checkers 8 \
-            --tpslimit 8 \
+            --tpslimit 12 \
             --retries 5 \
             --low-level-retries 10 \
             --exclude "_rollback*/**" \
@@ -122,7 +124,8 @@ jobs:
             --exclude "**/.*" \
             --stats 30s
           rclone copyto "${GDRIVE_LAKE_PATH}/manifest.json" "${LOCAL_LAKE_DIR}/manifest.json" \
-            --retries 5 --low-level-retries 10 || true
+            --retries 5 --low-level-retries 10
+          python -c 'import json, sys; assert isinstance(json.load(open(sys.argv[1])), dict)' "${LOCAL_LAKE_DIR}/manifest.json"
 
       - name: Resolve update mode
         id: resolve
@@ -138,6 +141,9 @@ jobs:
           echo "Resolved mode: ${MODE}"
 
       - name: Run routine incremental update & doctor quality gate
+        timeout-minutes: 30
+        env:
+          REQUEST_DATE: ${{ inputs.date }}
         run: |
           ARGS=(
             "--mode" "${{ steps.resolve.outputs.mode }}"
@@ -146,8 +152,8 @@ jobs:
             "--source" "tushare"
             "--report-json" "${REPORT_JSON}"
           )
-          if [ -n "${{ inputs.date }}" ]; then
-            ARGS+=("--date" "${{ inputs.date }}")
+          if [ -n "$REQUEST_DATE" ]; then
+            ARGS+=("--date" "$REQUEST_DATE")
           fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS+=("--dry-run")
@@ -155,21 +161,26 @@ jobs:
           python scripts/routine_update.py "${ARGS[@]}"
 
       - name: Push updated Parquet shards & manifest.json back to Google Drive
+        timeout-minutes: 20
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         run: |
-          # Additive incremental upload only (--update never deletes remote files)
+          # Additive upload. Reject any overwrite of an existing shard.
           rclone copy "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
-            --update \
+            --immutable \
             --fast-list \
-            --transfers 8 \
+            --transfers 16 \
             --checkers 16 \
-            --tpslimit 8 \
+            --tpslimit 12 \
             --retries 5 \
             --low-level-retries 10 \
             --exclude "_rollback*/**" \
             --exclude "_backup*/**" \
             --exclude "**/.*" \
             --stats 15s
+          # Verify bytes before advancing the remote summary. Drive provides MD5.
+          rclone check "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
+            --one-way --fast-list --checkers 16 --tpslimit 12 --exclude "**/.*" \
+            --exclude "_rollback*/**" --exclude "_backup*/**"
           if [ -f "${LOCAL_LAKE_DIR}/manifest.json" ]; then
             rclone copyto "${LOCAL_LAKE_DIR}/manifest.json" "${GDRIVE_LAKE_PATH}/manifest.json" \
               --retries 5 --low-level-retries 10

@@ -196,6 +196,17 @@ def run_fetch(
             "tables": tables,
         }
 
+    if os.environ.get("QDATA_FULLA_SESSIONS") == "1":
+        from fulla_sessions import update
+
+        if tables or force:
+            raise ValueError("FullA scheduled runs only append missing sessions")
+        try:
+            return update(market_data_dir, mode, date, days)
+        except Exception as exc:
+            logger.exception("FullA batch failed. No publication permitted.")
+            return {"mode": mode, "ok": False, "error": str(exc)[:300]}
+
     from qdata.data.router import AutoDataSource
     from qdata.data_download.fetcher import DataFetcher
 

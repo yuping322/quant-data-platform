@@ -1548,7 +1548,7 @@ class TushareDataSource(AbstractDataSource):
             )
             if df is None or df.empty:
                 return pd.DatetimeIndex([])
-            trading_days = df[df["is_open"] == 1]["cal_date"]
+            trading_days = df[pd.to_numeric(df["is_open"], errors="coerce") == 1]["cal_date"]
             dates = pd.to_datetime(trading_days)
             dates = dates.sort_values()
             if count is not None:
