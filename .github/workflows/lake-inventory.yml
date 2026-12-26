@@ -1,0 +1,42 @@
+name: Read-only lake inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Inspect partition counts and bounds without reading market records
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'unlink "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          rclone lsf -R --files-only --fast-list --include '*.parquet' "$LAKE/market_data" > "$RUNNER_TEMP/paths"
+          python - "$RUNNER_TEMP/paths" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, re, sys
+          tables = collections.defaultdict(list)
+          with open(sys.argv[1]) as stream:
+              for path in stream:
+                  parts = path.strip().split('/')
+                  if len(parts) < 2 or any(p.startswith(('.', '_')) for p in parts):
+                      continue
+                  name = '/'.join(parts[:2]).removesuffix('.parquet')
+                  if not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+', name):
+                      continue
+                  dates = re.findall(r'\d{4}-\d{2}-\d{2}', path)
+                  tables[name].append(max(dates, default='-'))
+          if not tables:
+              raise SystemExit("Empty or unrecognized lake")
+          print('|Table|Files|Latest partition|')
+          print('|---|---:|---|')
+          for name, dates in sorted(tables.items()):
+              print(f'|{name}|{len(dates)}|{max(dates)}|')
+          PY
