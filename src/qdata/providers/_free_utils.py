@@ -43,16 +43,32 @@ def normalize_cn_symbol(symbol: str) -> tuple[str, str, str]:
     - ``"sz000001"`` -> ``("000001", "000001.SZ", "sz000001")``
     """
     raw = str(symbol or "").strip().upper()
+    if not raw:
+        return "", "", ""
     if "." in raw:
         code_part, exch_part = raw.split(".", 1)
-        code = code_part.zfill(6)
+        code = code_part.zfill(6) if code_part.isdigit() and len(code_part) <= 6 else code_part
         exch = _EXCH_ALIASES.get(exch_part.upper(), market_prefix(raw, uppercase=True))
     elif len(raw) == 8 and raw[:2] in ("SH", "SZ", "BJ") and raw[2:].isdigit():
         exch, code = raw[:2], raw[2:]
     else:
-        code = raw.zfill(6)
+        code = raw.zfill(6) if raw.isdigit() and len(raw) <= 6 else raw
         exch = market_prefix(code, uppercase=True)
     return code, f"{code}.{exch}", f"{exch.lower()}{code}"
+
+
+def normalize_iso_date(value: object) -> str:
+    """Normalize date/datetime/YYYYMMDD/YYYY-MM-DD into canonical ``YYYY-MM-DD`` (or ``""``)."""
+    if value is None:
+        return ""
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    s = str(value).strip()
+    if not s:
+        return ""
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s[:10]
 
 
 def is_valid_secucode(secucode: str) -> bool:

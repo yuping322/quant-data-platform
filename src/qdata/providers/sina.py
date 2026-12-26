@@ -24,7 +24,9 @@ import requests
 
 from ._free_utils import (
     DEFAULT_USER_AGENT,
+    is_valid_secucode,
     normalize_cn_symbol,
+    normalize_iso_date,
     resolve_instruments,
     statutory_pub_date,
 )
@@ -354,14 +356,16 @@ class SinaF10Provider(Provider):
 
     def _fetch_f10(self, request: ProviderRequest, instruments: tuple[str, ...]) -> ProviderResponse:
         endpoint, source_id = _SINA_F10_ENDPOINTS[request.dataset]
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         rows: list[dict[str, Any]] = []
         raw_texts: list[str] = []
         last_status: int | None = None
 
         for sym in instruments:
             code6, ts_code, _ = _normalize_symbol(sym)
+            if not is_valid_secucode(ts_code):
+                return ProviderResponse(error=f"Invalid Sina symbol: {sym!r}")
             url = SINA_F10_URL.format(endpoint=endpoint, code=code6)
             try:
                 status, content = self._get(url, None)
@@ -386,8 +390,8 @@ class SinaF10Provider(Provider):
         )
 
     def _fetch_daily(self, request: ProviderRequest, instruments: tuple[str, ...]) -> ProviderResponse:
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         datalen = int(request.parameters.get("limit", 320))
         rows: list[dict[str, Any]] = []
         raw_chunks: list[bytes] = []
@@ -395,6 +399,8 @@ class SinaF10Provider(Provider):
 
         for sym in instruments:
             _, ts_code, sina_code = _normalize_symbol(sym)
+            if not is_valid_secucode(ts_code):
+                return ProviderResponse(error=f"Invalid Sina symbol: {sym!r}")
             params = {"symbol": sina_code, "scale": "240", "ma": "no", "datalen": str(datalen)}
             try:
                 status, content = self._get(SINA_KLINE_URL, params)

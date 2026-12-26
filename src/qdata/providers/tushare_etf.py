@@ -1,0 +1,662 @@
+"""Pure-HTTP Tushare Pro provider for ETF orthogonal, macro, and daily datasets.
+
+Zero ``tushare`` SDK dependency: talks directly to ``https://api.tushare.pro`` via
+JSON POST so the read path and light environments remain SDK-free.
+
+Serves:
+- ``etf_share_flow`` (authoritative, priority=10): ``fund_share``
+- ``etf_nav_premium`` (authoritative, priority=10): ``fund_nav`` (+ optional ``fund_daily`` close)
+- ``etf_option_iv_surface`` (authoritative, priority=10): ``opt_basic`` + ``opt_daily`` + BS IV
+- ``etf_hist`` (supplement, priority=20): ``fund_daily``
+- ``bond_yield`` (supplement, priority=20): ``us_tycr`` + ``shibor``
+- ``currency_exchange_rate`` (supplement, priority=20): ``fx_daily``
+- ``index_valuation`` (supplement, priority=20): ``index_dailybasic``
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from collections.abc import Callable
+from datetime import date
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+
+from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol
+from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
+
+TUSHARE_API_URL = "https://api.tushare.pro"
+
+TUSHARE_ETF_SHARE_FLOW_BINDING = ProviderBinding(
+    source_id="tushare.fund_share.etf_share_flow",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="fund_share",
+    dataset="etf_share_flow",
+    role="authoritative",
+    priority=10,
+    supported_markets=("CN",),
+)
+
+TUSHARE_ETF_NAV_PREMIUM_BINDING = ProviderBinding(
+    source_id="tushare.fund_nav.etf_nav_premium",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="fund_nav",
+    dataset="etf_nav_premium",
+    role="authoritative",
+    priority=10,
+    supported_markets=("CN",),
+)
+
+TUSHARE_ETF_OPTION_IV_BINDING = ProviderBinding(
+    source_id="tushare.opt_daily.etf_option_iv_surface",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="opt_daily",
+    dataset="etf_option_iv_surface",
+    role="authoritative",
+    priority=10,
+    supported_markets=("CN",),
+)
+
+TUSHARE_ETF_HIST_BINDING = ProviderBinding(
+    source_id="tushare.fund_daily.etf_hist",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="fund_daily",
+    dataset="etf_hist",
+    role="supplement",
+    priority=20,
+    supported_markets=("CN",),
+)
+
+TUSHARE_BOND_YIELD_BINDING = ProviderBinding(
+    source_id="tushare.us_tycr.bond_yield",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="us_tycr",
+    dataset="bond_yield",
+    role="supplement",
+    priority=20,
+    supported_markets=("CN", "US"),
+)
+
+TUSHARE_FX_BINDING = ProviderBinding(
+    source_id="tushare.fx_daily.currency_exchange_rate",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="fx_daily",
+    dataset="currency_exchange_rate",
+    role="supplement",
+    priority=20,
+    supported_markets=("CN", "FX"),
+)
+
+TUSHARE_INDEX_VALUATION_BINDING = ProviderBinding(
+    source_id="tushare.index_dailybasic.index_valuation",
+    provider_family="tushare",
+    upstream="tushare",
+    endpoint="index_dailybasic",
+    dataset="index_valuation",
+    role="supplement",
+    priority=20,
+    supported_markets=("CN",),
+)
+
+_OPTION_UNDERLYING_MAP: tuple[tuple[str, str], ...] = (
+    ("50ETF", "510050.SH"),
+    ("300ETF", "510300.SH"),
+    ("500ETF", "510500.SH"),
+    ("科创50", "588000.SH"),
+    ("科创板50", "588000.SH"),
+    ("创业板ETF", "159915.SZ"),
+    ("深证100", "159901.SZ"),
+)
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _bs_price(s: float, k: float, t: float, r: float, sigma: float, is_call: bool) -> float:
+    if t <= 0.0 or sigma <= 0.0 or s <= 0.0 or k <= 0.0:
+        return max(s - k, 0.0) if is_call else max(k - s, 0.0)
+    sqrt_t = math.sqrt(t)
+    d1 = (math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    if is_call:
+        return s * _norm_cdf(d1) - k * math.exp(-r * t) * _norm_cdf(d2)
+    return k * math.exp(-r * t) * _norm_cdf(-d2) - s * _norm_cdf(-d1)
+
+
+def solve_bs_iv(
+    price: float,
+    s: float,
+    k: float,
+    t: float,
+    r: float,
+    is_call: bool,
+    *,
+    lo: float = 1e-4,
+    hi: float = 5.0,
+    max_iter: int = 60,
+    tol: float = 1e-6,
+) -> float | None:
+    """Solve Black-Scholes implied volatility via bisection."""
+    if not all(math.isfinite(v) and v > 0.0 for v in (price, s, k, t)):
+        return None
+    intrinsic = max(s - k * math.exp(-r * t), 0.0) if is_call else max(k * math.exp(-r * t) - s, 0.0)
+    if price <= intrinsic:
+        return None
+    p_lo = _bs_price(s, k, t, r, lo, is_call)
+    p_hi = _bs_price(s, k, t, r, hi, is_call)
+    if price < p_lo or price > p_hi:
+        return None
+    a, b = lo, hi
+    for _ in range(max_iter):
+        mid = 0.5 * (a + b)
+        val = _bs_price(s, k, t, r, mid, is_call)
+        if abs(val - price) <= tol:
+            return mid
+        if val < price:
+            a = mid
+        else:
+            b = mid
+    return 0.5 * (a + b)
+
+
+def match_option_underlying(opt_name: str, exchange: str = "") -> str | None:
+    """Map Chinese ETF option contract name/exchange to canonical ETF code."""
+    text = str(opt_name or "")
+    exch = str(exchange or "").upper()
+    if "300ETF" in text and exch in ("SZSE", "SZ"):
+        return "159919.SZ"
+    if "500ETF" in text and exch in ("SZSE", "SZ"):
+        return "159922.SZ"
+    for kw, code in _OPTION_UNDERLYING_MAP:
+        if kw in text:
+            return code
+    return None
+
+
+class TushareHTTPClient:
+    """Lightweight JSON-POST Tushare Pro client with retry & zero SDK dependency."""
+
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        api_url: str = TUSHARE_API_URL,
+        timeout: float = 30.0,
+        pause: float = 0.25,
+        http_post: Callable[[str, dict[str, Any]], tuple[int, bytes]] | None = None,
+    ) -> None:
+        self.token = (token or os.environ.get("TUSHARE_TOKEN", "")).strip()
+        self.api_url = api_url
+        self.timeout = timeout
+        self.pause = pause
+        self._http_post = http_post
+
+    def query(
+        self,
+        api_name: str,
+        params: dict[str, Any] | None = None,
+        fields: str = "",
+    ) -> pd.DataFrame:
+        if not self.token and self._http_post is None:
+            raise ValueError("TUSHARE_TOKEN is required for TushareHTTPClient")
+        payload = {
+            "api_name": api_name,
+            "token": self.token,
+            "params": params or {},
+            "fields": fields,
+        }
+        if self._http_post is not None:
+            _, content = self._http_post(self.api_url, payload)
+            body = json.loads(content.decode("utf-8"))
+        else:
+            resp = requests.post(
+                self.api_url,
+                json=payload,
+                headers={"User-Agent": DEFAULT_USER_AGENT},
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if self.pause > 0:
+                time.sleep(self.pause)
+
+        code = body.get("code", 0)
+        if code != 0:
+            raise RuntimeError(f"Tushare API error ({api_name}): code={code} msg={body.get('msg')}")
+        data = body.get("data") or {}
+        cols = data.get("fields") or []
+        items = data.get("items") or []
+        return pd.DataFrame(items, columns=cols)
+
+
+def _fmt_ts_date(val: date | Any | None) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "strftime"):
+        return val.strftime("%Y%m%d")
+    return str(val).replace("-", "")[:8]
+
+
+class TushareETFProvider(Provider):
+    """Tushare Pro pure-HTTP provider for ETF orthogonal & macro datasets."""
+
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        client: TushareHTTPClient | None = None,
+    ) -> None:
+        self._client = client or TushareHTTPClient(token=token)
+
+    def capabilities(self) -> tuple[ProviderBinding, ...]:
+        return (
+            TUSHARE_ETF_SHARE_FLOW_BINDING,
+            TUSHARE_ETF_NAV_PREMIUM_BINDING,
+            TUSHARE_ETF_OPTION_IV_BINDING,
+            TUSHARE_ETF_HIST_BINDING,
+            TUSHARE_BOND_YIELD_BINDING,
+            TUSHARE_FX_BINDING,
+            TUSHARE_INDEX_VALUATION_BINDING,
+        )
+
+    def fetch(self, request: ProviderRequest) -> ProviderResponse:
+        start_s = _fmt_ts_date(request.start)
+        end_s = _fmt_ts_date(request.end)
+        try:
+            if request.dataset == "etf_share_flow":
+                df = self._fetch_etf_share_flow(request.instruments, start_s, end_s)
+            elif request.dataset == "etf_nav_premium":
+                df = self._fetch_etf_nav_premium(
+                    request.instruments,
+                    start_s,
+                    end_s,
+                    existing_prices=request.parameters.get("existing_prices"),
+                )
+            elif request.dataset == "etf_option_iv_surface":
+                df = self._fetch_etf_option_iv_surface(
+                    start_s,
+                    end_s,
+                    risk_free_rate=float(request.parameters.get("risk_free_rate", 0.02)),
+                    max_trade_dates=int(request.parameters.get("max_trade_dates", 40)),
+                )
+            elif request.dataset == "etf_hist":
+                df = self._fetch_etf_hist(request.instruments, start_s, end_s)
+            elif request.dataset == "bond_yield":
+                df = self._fetch_bond_yield(start_s, end_s)
+            elif request.dataset == "currency_exchange_rate":
+                df = self._fetch_fx(start_s, end_s)
+            elif request.dataset == "index_valuation":
+                df = self._fetch_index_valuation(request.instruments, start_s, end_s)
+            else:
+                return ProviderResponse(
+                    error=f"Unsupported dataset for TushareETFProvider: {request.dataset}"
+                )
+            return ProviderResponse(data=df, status_code=200, metadata={"count": len(df)})
+        except Exception as exc:
+            return ProviderResponse(error=f"TushareETFProvider({request.dataset}) failed: {exc}")
+
+    def _fetch_etf_share_flow(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for sym in instruments:
+            _, ts_code, _ = normalize_cn_symbol(sym)
+            raw = self._client.query(
+                "fund_share",
+                params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
+            )
+            if raw.empty:
+                continue
+            df = pd.DataFrame(
+                {
+                    "etf_code": ts_code,
+                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "fd_share": pd.to_numeric(raw["fd_share"], errors="coerce"),
+                    "ann_date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "_source": TUSHARE_ETF_SHARE_FLOW_BINDING.source_id,
+                }
+            ).dropna(subset=["date", "fd_share"])
+            frames.append(df)
+        if not frames:
+            return pd.DataFrame(columns=["etf_code", "date", "fd_share", "ann_date", "_source"])
+        out = pd.concat(frames, ignore_index=True)
+        return (
+            out.drop_duplicates(subset=["etf_code", "date"], keep="last")
+            .sort_values(["date", "etf_code"])
+            .reset_index(drop=True)
+        )
+
+    def _fetch_etf_nav_premium(
+        self,
+        instruments: tuple[str, ...],
+        start_s: str,
+        end_s: str,
+        *,
+        existing_prices: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for sym in instruments:
+            _, ts_code, _ = normalize_cn_symbol(sym)
+            raw = self._client.query(
+                "fund_nav",
+                params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
+            )
+            if raw.empty:
+                continue
+            date_col = "nav_date" if "nav_date" in raw.columns else "end_date"
+            ann_col = "ann_date" if "ann_date" in raw.columns else date_col
+            df = pd.DataFrame(
+                {
+                    "etf_code": ts_code,
+                    "date": pd.to_datetime(raw[date_col], errors="coerce").dt.date,
+                    "unit_nav": pd.to_numeric(raw.get("unit_nav"), errors="coerce"),
+                    "accum_nav": pd.to_numeric(raw.get("accum_nav"), errors="coerce"),
+                    "ann_date": pd.to_datetime(raw.get(ann_col), errors="coerce").dt.date,
+                }
+            ).dropna(subset=["date", "unit_nav"])
+            df["ann_date"] = df["ann_date"].fillna(df["date"])
+            frames.append(df)
+        if not frames:
+            return pd.DataFrame(
+                columns=[
+                    "etf_code",
+                    "date",
+                    "unit_nav",
+                    "accum_nav",
+                    "close",
+                    "premium_rate",
+                    "ann_date",
+                    "_source",
+                ]
+            )
+        out = pd.concat(frames, ignore_index=True)
+        out = out.drop_duplicates(subset=["etf_code", "date"], keep="last")
+        out["close"] = np.nan
+        if existing_prices is not None and not existing_prices.empty:
+            px = existing_prices.copy()
+            c_col = "security_code" if "security_code" in px.columns else "etf_code"
+            d_col = "trade_date" if "trade_date" in px.columns else "date"
+            px = px[[c_col, d_col, "close"]].rename(
+                columns={c_col: "etf_code", d_col: "date", "close": "_px_close"}
+            )
+            px["date"] = pd.to_datetime(px["date"], errors="coerce").dt.date
+            px = px.drop_duplicates(subset=["etf_code", "date"], keep="last")
+            out = out.merge(px, on=["etf_code", "date"], how="left")
+            out["close"] = out["_px_close"]
+            out = out.drop(columns=["_px_close"])
+        out["premium_rate"] = np.where(
+            (out["unit_nav"] > 0) & out["close"].notna(),
+            out["close"] / out["unit_nav"] - 1.0,
+            np.nan,
+        )
+        out["_source"] = TUSHARE_ETF_NAV_PREMIUM_BINDING.source_id
+        return (
+            out[["etf_code", "date", "unit_nav", "accum_nav", "close", "premium_rate", "ann_date", "_source"]]
+            .sort_values(["date", "etf_code"])
+            .reset_index(drop=True)
+        )
+
+    def _fetch_etf_option_iv_surface(
+        self,
+        start_s: str,
+        end_s: str,
+        *,
+        risk_free_rate: float = 0.02,
+        max_trade_dates: int = 40,
+    ) -> pd.DataFrame:
+        basics_frames: list[pd.DataFrame] = []
+        for exch in ("SSE", "SZSE"):
+            b = self._client.query("opt_basic", params={"exchange": exch})
+            if not b.empty:
+                b["exchange"] = exch
+                basics_frames.append(b)
+        if not basics_frames:
+            return pd.DataFrame()
+        basics = pd.concat(basics_frames, ignore_index=True)
+        basics["underlying_code"] = [
+            match_option_underlying(n, e)
+            for n, e in zip(basics.get("name", ""), basics.get("exchange", ""), strict=False)
+        ]
+        basics = basics.dropna(subset=["underlying_code"])
+        if basics.empty:
+            return pd.DataFrame()
+
+        # Query opt_daily per trading date (via trade_cal) to avoid Tushare 2000-row cap
+        cal = self._client.query(
+            "trade_cal",
+            params={"exchange": "SSE", "start_date": start_s, "end_date": end_s, "is_open": "1"},
+        )
+        trade_dates: list[str] = []
+        if not cal.empty and "cal_date" in cal.columns:
+            trade_dates = sorted(str(x) for x in cal["cal_date"].dropna().unique())
+            if max_trade_dates > 0 and len(trade_dates) > max_trade_dates:
+                trade_dates = trade_dates[-max_trade_dates:]
+
+        daily_frames: list[pd.DataFrame] = []
+        if trade_dates:
+            for td in trade_dates:
+                for exch in ("SSE", "SZSE"):
+                    d = self._client.query("opt_daily", params={"exchange": exch, "trade_date": td})
+                    if not d.empty:
+                        daily_frames.append(d)
+        else:
+            for exch in ("SSE", "SZSE"):
+                d = self._client.query(
+                    "opt_daily",
+                    params={"exchange": exch, "start_date": start_s, "end_date": end_s},
+                )
+                if not d.empty:
+                    daily_frames.append(d)
+        if not daily_frames:
+            return pd.DataFrame()
+        daily = pd.concat(daily_frames, ignore_index=True)
+        merged = daily.merge(
+            basics[["ts_code", "underlying_code", "call_put", "exercise_price", "maturity_date"]],
+            on="ts_code",
+            how="inner",
+        )
+        if merged.empty:
+            return pd.DataFrame()
+
+        merged["trade_dt"] = pd.to_datetime(merged["trade_date"], errors="coerce")
+        merged["mat_dt"] = pd.to_datetime(merged["maturity_date"], errors="coerce")
+        merged["ttm"] = (merged["mat_dt"] - merged["trade_dt"]).dt.days / 365.0
+        merged["strike"] = pd.to_numeric(merged["exercise_price"], errors="coerce")
+        merged["close"] = pd.to_numeric(merged["close"], errors="coerce")
+        merged["oi"] = pd.to_numeric(merged.get("oi", 0.0), errors="coerce").fillna(0.0)
+        merged["vol"] = pd.to_numeric(merged.get("vol", 0.0), errors="coerce").fillna(0.0)
+        merged = merged[(merged["ttm"] > 5.0 / 365.0) & (merged["close"] > 0) & (merged["strike"] > 0)]
+
+        # Limit dates if requested
+        unique_dates = sorted(merged["trade_dt"].dropna().unique())
+        if max_trade_dates > 0 and len(unique_dates) > max_trade_dates:
+            keep = set(unique_dates[-max_trade_dates:])
+            merged = merged[merged["trade_dt"].isin(keep)]
+
+        rows: list[dict[str, Any]] = []
+        for (tdt, ucode), grp in merged.groupby(["trade_dt", "underlying_code"]):
+            calls = grp[grp["call_put"].astype(str).str.upper() == "C"]
+            puts = grp[grp["call_put"].astype(str).str.upper() == "P"]
+            if calls.empty or puts.empty:
+                continue
+            # Put-call parity proxy for underlying spot S
+            paired = calls[["strike", "ttm", "close"]].merge(
+                puts[["strike", "ttm", "close"]],
+                on=["strike", "ttm"],
+                suffixes=("_c", "_p"),
+            )
+            if paired.empty:
+                continue
+            paired["implied_s"] = (
+                paired["close_c"]
+                - paired["close_p"]
+                + paired["strike"] * np.exp(-risk_free_rate * paired["ttm"])
+            )
+            spot = float(paired["implied_s"].median())
+            if not math.isfinite(spot) or spot <= 0:
+                continue
+
+            call_ivs: list[tuple[float, float]] = []
+            put_ivs: list[tuple[float, float]] = []
+            for row in grp.itertuples(index=False):
+                is_call = str(row.call_put).upper() == "C"
+                iv = solve_bs_iv(
+                    float(row.close), spot, float(row.strike), float(row.ttm), risk_free_rate, is_call
+                )
+                if iv is None:
+                    continue
+                moneyness = float(row.strike) / spot
+                if is_call:
+                    call_ivs.append((moneyness, iv))
+                else:
+                    put_ivs.append((moneyness, iv))
+
+            if not call_ivs or not put_ivs:
+                continue
+            atm_c = min(call_ivs, key=lambda x: abs(x[0] - 1.0))[1]
+            atm_p = min(put_ivs, key=lambda x: abs(x[0] - 1.0))[1]
+            atm_iv = 0.5 * (atm_c + atm_p)
+            otm_puts = [iv for m, iv in put_ivs if 0.85 <= m <= 0.97]
+            otm_calls = [iv for m, iv in call_ivs if 1.03 <= m <= 1.15]
+            put_skew = (float(np.mean(otm_puts)) - atm_iv) if otm_puts else np.nan
+            rr_25d = (
+                (float(np.mean(otm_calls)) - float(np.mean(otm_puts))) if (otm_calls and otm_puts) else np.nan
+            )
+            c_oi, p_oi = float(calls["oi"].sum()), float(puts["oi"].sum())
+            c_vol, p_vol = float(calls["vol"].sum()), float(puts["vol"].sum())
+            rows.append(
+                {
+                    "underlying_code": str(ucode),
+                    "date": pd.Timestamp(tdt).date(),
+                    "atm_iv": atm_iv,
+                    "atm_call_iv": atm_c,
+                    "atm_put_iv": atm_p,
+                    "rr_25d": rr_25d,
+                    "put_skew": put_skew,
+                    "pcr_oi": p_oi / c_oi if c_oi > 0 else np.nan,
+                    "pcr_vol": p_vol / c_vol if c_vol > 0 else np.nan,
+                    "total_oi": c_oi + p_oi,
+                    "total_vol": c_vol + p_vol,
+                    "n_contracts": len(grp),
+                    "_source": TUSHARE_ETF_OPTION_IV_BINDING.source_id,
+                }
+            )
+        if not rows:
+            return pd.DataFrame()
+        return pd.DataFrame(rows).sort_values(["date", "underlying_code"]).reset_index(drop=True)
+
+    def _fetch_etf_hist(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for sym in instruments:
+            _, ts_code, _ = normalize_cn_symbol(sym)
+            raw = self._client.query(
+                "fund_daily",
+                params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
+            )
+            if raw.empty:
+                continue
+            df = pd.DataFrame(
+                {
+                    "etf_code": ts_code,
+                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "open": pd.to_numeric(raw["open"], errors="coerce"),
+                    "high": pd.to_numeric(raw["high"], errors="coerce"),
+                    "low": pd.to_numeric(raw["low"], errors="coerce"),
+                    "close": pd.to_numeric(raw["close"], errors="coerce"),
+                    # Tushare fund_daily: vol in lots (x100 shares), amount in kCNY (x1000 yuan)
+                    "volume": pd.to_numeric(raw["vol"], errors="coerce") * 100.0,
+                    "amount": pd.to_numeric(raw["amount"], errors="coerce") * 1000.0,
+                    "adj_factor": 1.0,
+                    "_source": TUSHARE_ETF_HIST_BINDING.source_id,
+                }
+            ).dropna(subset=["date", "close"])
+            frames.append(df)
+        if not frames:
+            return pd.DataFrame()
+        return pd.concat(frames, ignore_index=True).sort_values(["date", "etf_code"]).reset_index(drop=True)
+
+    def _fetch_bond_yield(self, start_s: str, end_s: str) -> pd.DataFrame:
+        us = self._client.query("us_tycr", params={"start_date": start_s, "end_date": end_s})
+        if us.empty:
+            return pd.DataFrame()
+        out = pd.DataFrame(
+            {
+                "date": pd.to_datetime(us["date"], errors="coerce").dt.date,
+                "yield_us_2y": pd.to_numeric(us.get("y2"), errors="coerce"),
+                "yield_us_5y": pd.to_numeric(us.get("y5"), errors="coerce"),
+                "yield_us_10y": pd.to_numeric(us.get("y10"), errors="coerce"),
+                "yield_us_30y": pd.to_numeric(us.get("y30"), errors="coerce"),
+                "_source": TUSHARE_BOND_YIELD_BINDING.source_id,
+            }
+        ).dropna(subset=["date"])
+        return out.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+
+    def _fetch_fx(self, start_s: str, end_s: str) -> pd.DataFrame:
+        raw = self._client.query(
+            "fx_daily",
+            params={"ts_code": "USDCNH.FXCM", "start_date": start_s, "end_date": end_s},
+        )
+        if raw.empty:
+            return pd.DataFrame()
+        out = pd.DataFrame(
+            {
+                "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                "usd_cny": pd.to_numeric(raw.get("bid_close", raw.get("close")), errors="coerce"),
+                "_source": TUSHARE_FX_BINDING.source_id,
+            }
+        ).dropna(subset=["date", "usd_cny"])
+        return out.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+
+    def _fetch_index_valuation(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:
+        codes = instruments or ("000300.SH",)
+        frames: list[pd.DataFrame] = []
+        for sym in codes:
+            _, ts_code, _ = normalize_cn_symbol(sym)
+            raw = self._client.query(
+                "index_dailybasic",
+                params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
+            )
+            if raw.empty:
+                continue
+            df = pd.DataFrame(
+                {
+                    "index_code": ts_code,
+                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "pe": pd.to_numeric(raw.get("pe"), errors="coerce"),
+                    "pe_ttm": pd.to_numeric(raw.get("pe_ttm"), errors="coerce"),
+                    "pb": pd.to_numeric(raw.get("pb"), errors="coerce"),
+                    "pb_mrq": pd.to_numeric(raw.get("pb"), errors="coerce"),
+                    "dividend_yield": np.nan,
+                    "_source": TUSHARE_INDEX_VALUATION_BINDING.source_id,
+                }
+            ).dropna(subset=["date"])
+            frames.append(df)
+        if not frames:
+            return pd.DataFrame()
+        return pd.concat(frames, ignore_index=True).sort_values(["date", "index_code"]).reset_index(drop=True)
+
+
+__all__ = [
+    "TUSHARE_API_URL",
+    "TUSHARE_BOND_YIELD_BINDING",
+    "TUSHARE_ETF_HIST_BINDING",
+    "TUSHARE_ETF_NAV_PREMIUM_BINDING",
+    "TUSHARE_ETF_OPTION_IV_BINDING",
+    "TUSHARE_ETF_SHARE_FLOW_BINDING",
+    "TUSHARE_FX_BINDING",
+    "TUSHARE_INDEX_VALUATION_BINDING",
+    "TushareETFProvider",
+    "TushareHTTPClient",
+    "match_option_underlying",
+    "solve_bs_iv",
+]

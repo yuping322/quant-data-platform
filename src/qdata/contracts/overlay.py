@@ -156,7 +156,7 @@ def apply_overlay(contract: DatasetContract) -> DatasetContract:
     )
     quality = QUALITY_OVERRIDES.get(contract.name, contract.quality_policy)
     adjustment = contract.adjustment_policy
-    if contract.name == "stock_daily":
+    if contract.name in ("stock_daily", "etf_hist"):
         adjustment = AdjustmentPolicy(
             supported=("none", "qfq", "hfq"),
             factor_dataset="adj_factor",

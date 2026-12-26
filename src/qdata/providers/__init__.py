@@ -1,10 +1,21 @@
 from .eastmoney import (
     EM_BALANCE_BINDING,
     EM_CASHFLOW_BINDING,
+    EM_ETF_HIST_BINDING,
+    EM_FUND_NAV_BINDING,
     EM_INCOME_BINDING,
+    EM_INDEX_DAILY_BINDING,
     EastMoneyF10Provider,
+    EastMoneyMarketProvider,
 )
 from .legacy import FrameProvider, LegacyRouterProvider
+from .macro import (
+    AKSHARE_BOND_YIELD_BINDING,
+    AKSHARE_FX_BINDING,
+    AKSHARE_INDEX_VALUATION_BINDING,
+    FRED_FX_BINDING,
+    MacroFreeProvider,
+)
 from .merge import (
     DEFAULT_TOLERANCE,
     MAX_RECORDED_CONFLICTS,
@@ -14,7 +25,12 @@ from .merge import (
     SourcePolicy,
     merge_sources,
 )
-from .registry import ProviderRegistry, legacy_bindings, register_free_providers
+from .registry import (
+    ProviderRegistry,
+    legacy_bindings,
+    register_etf_macro_providers,
+    register_free_providers,
+)
 from .sina import (
     SINA_BALANCE_BINDING,
     SINA_CASHFLOW_BINDING,
@@ -25,15 +41,35 @@ from .sina import (
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse, ProviderRole
 from .tencent import (
     TENCENT_DAILY_BINDING,
+    TENCENT_ETF_HIST_BINDING,
+    TENCENT_INDEX_DAILY_BINDING,
     TENCENT_VALUATION_BINDING,
     TencentQuoteProvider,
 )
+from .tushare_etf import (
+    TUSHARE_BOND_YIELD_BINDING,
+    TUSHARE_ETF_HIST_BINDING,
+    TUSHARE_ETF_NAV_PREMIUM_BINDING,
+    TUSHARE_ETF_OPTION_IV_BINDING,
+    TUSHARE_ETF_SHARE_FLOW_BINDING,
+    TUSHARE_FX_BINDING,
+    TUSHARE_INDEX_VALUATION_BINDING,
+    TushareETFProvider,
+    TushareHTTPClient,
+)
 
 __all__ = [
+    "AKSHARE_BOND_YIELD_BINDING",
+    "AKSHARE_FX_BINDING",
+    "AKSHARE_INDEX_VALUATION_BINDING",
     "DEFAULT_TOLERANCE",
     "EM_BALANCE_BINDING",
     "EM_CASHFLOW_BINDING",
+    "EM_ETF_HIST_BINDING",
+    "EM_FUND_NAV_BINDING",
     "EM_INCOME_BINDING",
+    "EM_INDEX_DAILY_BINDING",
+    "FRED_FX_BINDING",
     "MAX_RECORDED_CONFLICTS",
     "ROLE_ORDER",
     "SINA_BALANCE_BINDING",
@@ -41,11 +77,22 @@ __all__ = [
     "SINA_DAILY_BINDING",
     "SINA_INCOME_BINDING",
     "TENCENT_DAILY_BINDING",
+    "TENCENT_ETF_HIST_BINDING",
+    "TENCENT_INDEX_DAILY_BINDING",
     "TENCENT_VALUATION_BINDING",
+    "TUSHARE_BOND_YIELD_BINDING",
+    "TUSHARE_ETF_HIST_BINDING",
+    "TUSHARE_ETF_NAV_PREMIUM_BINDING",
+    "TUSHARE_ETF_OPTION_IV_BINDING",
+    "TUSHARE_ETF_SHARE_FLOW_BINDING",
+    "TUSHARE_FX_BINDING",
+    "TUSHARE_INDEX_VALUATION_BINDING",
     "EastMoneyF10Provider",
+    "EastMoneyMarketProvider",
     "FieldState",
     "FrameProvider",
     "LegacyRouterProvider",
+    "MacroFreeProvider",
     "MergeResult",
     "Provider",
     "ProviderBinding",
@@ -56,7 +103,10 @@ __all__ = [
     "SinaF10Provider",
     "SourcePolicy",
     "TencentQuoteProvider",
+    "TushareETFProvider",
+    "TushareHTTPClient",
     "legacy_bindings",
     "merge_sources",
+    "register_etf_macro_providers",
     "register_free_providers",
 ]

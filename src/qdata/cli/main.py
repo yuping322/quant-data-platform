@@ -5,6 +5,7 @@ Read-only commands (``datasets``, ``describe``, ``query``, ``snapshots``,
 stay usable for inspecting a broken environment.  Write commands all accept
 ``--dry-run`` and report a structured exit code.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -80,8 +81,12 @@ def cmd_describe(args: argparse.Namespace) -> int:
         "quality": contract.quality_policy.__dict__,
         "fields": [
             {
-                "name": f.name, "dtype": f.dtype, "unit": f.unit, "currency": f.currency,
-                "required": f.required, "description": f.description,
+                "name": f.name,
+                "dtype": f.dtype,
+                "unit": f.unit,
+                "currency": f.currency,
+                "required": f.required,
+                "description": f.description,
             }
             for f in contract.fields
         ],
@@ -166,9 +171,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     for binding in bindings:
         if binding.provider_family == "legacy":
             # Bound lazily: the SDK is imported only if this source is actually used.
-            registry.register_factory(
-                binding.source_id, lambda b=binding: LegacyRouterProvider(b)
-            )
+            registry.register_factory(binding.source_id, lambda b=binding: LegacyRouterProvider(b))
     service = IngestionService(args.root, providers=registry)
     service.register_contracts()
     service.register_bindings(bindings)
@@ -224,6 +227,82 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 
 # ----------------------------------------------------------------------- parser
+
+
+def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
+    from qdata.export.etf_bundle import (
+        build_historical_pit_bundle,
+        export_etf_pit_bundle,
+        sync_macro_datasets_to_bundle,
+        sync_orthogonal_datasets_to_bundle,
+        update_etf_pit_bundle,
+        verify_etf_bundle_manifest,
+    )
+
+    action = args.bundle_action
+    if action == "build":
+        symbols = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+        out = export_etf_pit_bundle(
+            args.output,
+            symbols=symbols,
+            start=args.start,
+            end=args.end,
+            catalog_config=args.catalog_config,
+            price_basis=args.price_basis,
+            skip_nav=args.skip_nav,
+        )
+        print(json.dumps({"ok": True, "action": "build", "output": str(out)}, ensure_ascii=False))
+        return EXIT_OK
+    if action == "update":
+        out = update_etf_pit_bundle(
+            args.previous,
+            args.output_root,
+            args.target_date,
+            pointer=args.pointer,
+            price_basis=args.price_basis,
+            skip_nav=args.skip_nav,
+        )
+        print(json.dumps({"ok": True, "action": "update", "output": str(out)}, ensure_ascii=False))
+        return EXIT_OK
+    if action == "sync-macro":
+        written = sync_macro_datasets_to_bundle(
+            args.output_dir,
+            start_date=args.start_date,
+            fx_only=args.fx_only,
+            skip_fx=args.skip_fx,
+            fx_source=args.fx_source,
+            expand_daily=not args.no_expand_daily,
+            proxy_code=args.proxy_code,
+            refresh_manifest=args.refresh_manifest,
+            refresh_manifest_only=args.refresh_manifest_only,
+        )
+        print(json.dumps({"ok": True, "action": "sync-macro", "written": written}, ensure_ascii=False))
+        return EXIT_OK
+    if action == "sync-orthogonal":
+        codes = [s.strip() for s in args.codes.split(",") if s.strip()] if args.codes else None
+        written = sync_orthogonal_datasets_to_bundle(
+            args.output_dir,
+            codes=codes,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            token=args.token,
+            skip_options=args.skip_options,
+            max_option_days=args.max_option_days,
+            refresh_manifest=args.refresh_manifest,
+        )
+        print(json.dumps({"ok": True, "action": "sync-orthogonal", "written": written}, ensure_ascii=False))
+        return EXIT_OK
+    if action == "build-historical-pit":
+        out = build_historical_pit_bundle(args.source, args.output)
+        print(
+            json.dumps({"ok": True, "action": "build-historical-pit", "output": str(out)}, ensure_ascii=False)
+        )
+        return EXIT_OK
+    if action == "verify":
+        receipt = verify_etf_bundle_manifest(args.root_dir)
+        print(json.dumps(receipt, ensure_ascii=False))
+        return EXIT_OK if receipt.get("ok") else EXIT_FAILED
+    return EXIT_USAGE
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,6 +369,60 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("download", help="legacy downloader (migration only)")
     p.add_argument("passthrough", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_download)
+
+    p_eb = sub.add_parser("export-etf-bundle", help="export/update/verify standardized ETF PIT bundles")
+    eb_sub = p_eb.add_subparsers(dest="bundle_action", required=True)
+
+    pb = eb_sub.add_parser("build", help="export full ETF PIT bundle")
+    pb.add_argument("--output", required=True)
+    pb.add_argument("--symbols", default="")
+    pb.add_argument("--catalog-config", default=None)
+    pb.add_argument("--start", default="2015-01-01")
+    pb.add_argument("--end", default=None)
+    pb.add_argument("--price-basis", default="raw_with_adj_factor")
+    pb.add_argument("--skip-nav", action="store_true")
+    pb.set_defaults(func=cmd_export_etf_bundle)
+
+    pu = eb_sub.add_parser("update", help="incrementally update ETF PIT bundle")
+    pu.add_argument("--previous", required=True)
+    pu.add_argument("--output-root", required=True)
+    pu.add_argument("--target-date", required=True)
+    pu.add_argument("--pointer", default=None)
+    pu.add_argument("--price-basis", default="raw_with_adj_factor")
+    pu.add_argument("--skip-nav", action="store_true", default=True)
+    pu.set_defaults(func=cmd_export_etf_bundle)
+
+    pm = eb_sub.add_parser("sync-macro", help="sync macro/valuation/FX tables into a bundle")
+    pm.add_argument("--output-dir", required=True)
+    pm.add_argument("--start-date", default="2015-01-01")
+    pm.add_argument("--fx-only", action="store_true")
+    pm.add_argument("--skip-fx", action="store_true")
+    pm.add_argument("--fx-source", default="auto", choices=("auto", "akshare", "safe", "fred"))
+    pm.add_argument("--no-expand-daily", action="store_true")
+    pm.add_argument("--proxy-code", default="510300.SH")
+    pm.add_argument("--refresh-manifest", action="store_true")
+    pm.add_argument("--refresh-manifest-only", action="store_true")
+    pm.set_defaults(func=cmd_export_etf_bundle)
+
+    po = eb_sub.add_parser("sync-orthogonal", help="sync Tushare orthogonal ETF tables into a bundle")
+    po.add_argument("--output-dir", required=True)
+    po.add_argument("--codes", default="")
+    po.add_argument("--start-date", default="2018-01-01")
+    po.add_argument("--end-date", default=None)
+    po.add_argument("--token", default=None)
+    po.add_argument("--skip-options", action="store_true")
+    po.add_argument("--max-option-days", type=int, default=40)
+    po.add_argument("--refresh-manifest", action="store_true")
+    po.set_defaults(func=cmd_export_etf_bundle)
+
+    ph = eb_sub.add_parser("build-historical-pit", help="reconstruct historical publication-time PIT bundle")
+    ph.add_argument("--source", required=True)
+    ph.add_argument("--output", required=True)
+    ph.set_defaults(func=cmd_export_etf_bundle)
+
+    pv = eb_sub.add_parser("verify", help="verify bundle_manifest.yaml integrity")
+    pv.add_argument("--root", dest="root_dir", required=True)
+    pv.set_defaults(func=cmd_export_etf_bundle)
 
     return parser
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,6 +16,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from qdata.core.store.parquet import is_valid_parquet_file
 
 APIS = {
     "stock_daily": "daily",
@@ -73,7 +76,7 @@ def batch(pro, api, day, **params):
             frame = getattr(pro, api)(trade_date=stamp, **params)
             if frame is None or frame.empty:
                 raise EmptyBatch(f"{api} empty for {day}")
-            if not frame.trade_date.eq(stamp).all():
+            if not frame.trade_date.astype(str).str.replace("-", "", regex=False).eq(stamp).all():
                 raise ValueError(f"{api} unexpected date for {day}")
             return frame
         except Exception:
@@ -85,7 +88,7 @@ def batch(pro, api, day, **params):
 def coverage(directory):
     counts = {}
     latest, sample = "", None
-    for file in sorted(directory.glob("*.parquet")):
+    for file in sorted(f for f in directory.glob("*.parquet") if is_valid_parquet_file(f)):
         values = pd.to_datetime(pd.read_parquet(file, columns=["date"]).date)
         if values.empty:
             continue
@@ -128,9 +131,15 @@ def write_shard(directory, sample, day, frame):
     path = directory / (day.replace("-", "_") + ".parquet")
     if path.exists():
         raise ValueError(f"Refusing to replace {path}")
-    pq.write_table(table, path, compression="zstd")
-    if pq.read_table(path).num_rows != len(frame):
-        raise ValueError("Read-back count mismatch")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        pq.write_table(table, tmp_path, compression="zstd")
+        if pq.read_table(tmp_path).num_rows != len(frame):
+            raise ValueError("Read-back count mismatch")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"Appended {name} {day} {len(frame)}", flush=True)
     return len(frame)
 
@@ -144,7 +153,7 @@ def transform(name, raw, day, fetch):
             f["adjust"] = "none"
             f["amplitude"] = (f.high - f.low) / f.pre_close.replace(0, float("nan")) * 100
         else:
-            adj = fetch("fund_adj", day).set_index("ts_code").adj_factor
+            adj = fetch("fund_adj", day).drop_duplicates("ts_code", keep="last").set_index("ts_code").adj_factor
             f["adj_factor"] = f.symbol.map(adj)
             f = f.rename(columns={"symbol": "etf_code", "change_pct": "pct_change"})
     elif name == "stock_valuation":
@@ -291,7 +300,7 @@ def update(root: Path, mode: str, requested: str | None, days: int):
                 report.setdefault("unavailable", []).append(f"{name}/{day}")
                 continue
             rows[day] = write_shard(directory, sample, day, frame)
-        if name == "north_money" and not requested and max([latest, *rows]) < due[-5]:
+        if name == "north_money" and not requested and due and max([latest, *rows]) < due[-min(5, len(due))]:
             raise ValueError("Connect missing for five consecutive sessions")
         report["tables"][name] = {"through": max([latest, *rows]), "appended": rows}
     return report

@@ -203,6 +203,7 @@ ETF_HIST = CacheTable(
         "close": "float64",
         "volume": "float64",
         "amount": "float64",
+        "adj_factor": "float64",
         "_source": "string",
     },
     primary_key=["etf_code", "date"],
@@ -223,6 +224,8 @@ FUND_NAV = CacheTable(
         "nav": "float64",
         "acc_nav": "float64",
         "daily_return": "float64",
+        "iopv": "float64",
+        "ann_date": "date",
         "_source": "string",
     },
     primary_key=["fund_code", "date"],
@@ -355,7 +358,79 @@ NEWS_SOURCES = CacheTable(
     custom_storage=True,
 )
 
+
+ETF_SHARE_FLOW = CacheTable(
+    name="etf_share_flow",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "etf_code": "string",
+        "date": "date",
+        "fd_share": "float64",
+        "ann_date": "date",
+        "_source": "string",
+    },
+    primary_key=["etf_code", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    custom_storage=True,
+    universe="etf",
+)
+
+ETF_NAV_PREMIUM = CacheTable(
+    name="etf_nav_premium",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "etf_code": "string",
+        "date": "date",
+        "unit_nav": "float64",
+        "accum_nav": "float64",
+        "close": "float64",
+        "premium_rate": "float64",
+        "ann_date": "date",
+        "_source": "string",
+    },
+    primary_key=["etf_code", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    custom_storage=True,
+    universe="etf",
+)
+
+ETF_OPTION_IV_SURFACE = CacheTable(
+    name="etf_option_iv_surface",
+    partition_by="date",
+    ttl_hours=0,
+    schema={
+        "underlying_code": "string",
+        "date": "date",
+        "atm_iv": "float64",
+        "atm_call_iv": "float64",
+        "atm_put_iv": "float64",
+        "rr_25d": "float64",
+        "put_skew": "float64",
+        "pcr_oi": "float64",
+        "pcr_vol": "float64",
+        "total_oi": "float64",
+        "total_vol": "float64",
+        "n_contracts": "int64",
+        "_source": "string",
+    },
+    primary_key=["underlying_code", "date"],
+    storage_layer="daily",
+    frequency="daily",
+    provider_method=None,
+    custom_storage=True,
+    universe="etf",
+)
+
 TABLES.register(ETF_LIST)
+TABLES.register(ETF_SHARE_FLOW)
+TABLES.register(ETF_NAV_PREMIUM)
+TABLES.register(ETF_OPTION_IV_SURFACE)
 TABLES.register(ETF_HIST)
 TABLES.register(FUND_NAV)
 TABLES.register(CONVERT_BOND_LIST)

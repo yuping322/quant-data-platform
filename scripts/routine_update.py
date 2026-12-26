@@ -197,7 +197,10 @@ def run_fetch(
         }
 
     if os.environ.get("QDATA_FULLA_SESSIONS") == "1":
-        from fulla_sessions import update
+        try:
+            from fulla_sessions import update
+        except ImportError:
+            from scripts.fulla_sessions import update
 
         if tables or force:
             raise ValueError("FullA scheduled runs only append missing sessions")

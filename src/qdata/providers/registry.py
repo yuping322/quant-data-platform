@@ -6,6 +6,7 @@ available -- that is :class:`ProviderRegistry`'s job -- so a dataset with a
 declared but unimplemented source reports ``UNSUPPORTED`` instead of failing
 somewhere deep inside a fetch.
 """
+
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
@@ -16,46 +17,313 @@ from .spi import Provider, ProviderBinding
 # AKShare is an SDK brand, not an upstream.  Where the real upstream is known it
 # is named, so provenance does not claim a source that never served the bytes.
 _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
-    {"dataset": "stock_daily", "source_id": "tushare.daily", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "daily", "role": "authoritative", "priority": 10},
-    {"dataset": "stock_daily", "source_id": "akshare.eastmoney.stock_zh_a_hist", "provider_family": "akshare",
-     "upstream": "eastmoney", "endpoint": "stock_zh_a_hist", "role": "supplement", "priority": 20},
-    {"dataset": "stock_valuation", "source_id": "tushare.daily_basic", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "daily_basic", "role": "authoritative", "priority": 10},
-    {"dataset": "adj_factor", "source_id": "tushare.adj_factor", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "adj_factor", "role": "authoritative", "priority": 10},
-    {"dataset": "financial_income", "source_id": "tushare.income", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "income", "role": "authoritative", "priority": 10},
-    {"dataset": "financial_balance", "source_id": "tushare.balancesheet", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "balancesheet", "role": "authoritative", "priority": 10},
-    {"dataset": "financial_cashflow", "source_id": "tushare.cashflow", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "cashflow", "role": "authoritative", "priority": 10},
-    {"dataset": "trading_calendar", "source_id": "tushare.trade_cal", "provider_family": "tushare",
-     "upstream": "tushare", "endpoint": "trade_cal", "role": "authoritative", "priority": 10},
-    {"dataset": "trading_calendar", "source_id": "akshare.sse.tool_trade_date_hist_sina",
-     "provider_family": "akshare", "upstream": "sina",
-     "endpoint": "tool_trade_date_hist_sina", "role": "verification", "priority": 30},
-    {"dataset": "stock_daily", "source_id": "tencent.quote.stock_daily", "provider_family": "tencent",
-     "upstream": "tencent", "endpoint": "ifzq_kline", "role": "supplement", "priority": 25},
-    {"dataset": "stock_valuation", "source_id": "tencent.quote.stock_valuation", "provider_family": "tencent",
-     "upstream": "tencent", "endpoint": "qt_gtimg", "role": "supplement", "priority": 25},
-    {"dataset": "stock_daily", "source_id": "sina.quote.stock_daily", "provider_family": "sina",
-     "upstream": "sina", "endpoint": "CN_MarketData.getKLineData", "role": "emergency", "priority": 40},
-    {"dataset": "financial_income", "source_id": "eastmoney.f10.financial_income",
-     "provider_family": "eastmoney",
-     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GINCOME", "role": "supplement", "priority": 20},
-    {"dataset": "financial_balance", "source_id": "eastmoney.f10.financial_balance",
-     "provider_family": "eastmoney",
-     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GBALANCE", "role": "supplement", "priority": 20},
-    {"dataset": "financial_cashflow", "source_id": "eastmoney.f10.financial_cashflow",
-     "provider_family": "eastmoney",
-     "upstream": "eastmoney", "endpoint": "RPT_F10_FINANCE_GCASHFLOW", "role": "supplement", "priority": 20},
-    {"dataset": "financial_income", "source_id": "sina.f10.financial_income", "provider_family": "sina",
-     "upstream": "sina", "endpoint": "vDOWN_ProfitStatement", "role": "supplement", "priority": 30},
-    {"dataset": "financial_balance", "source_id": "sina.f10.financial_balance", "provider_family": "sina",
-     "upstream": "sina", "endpoint": "vDOWN_BalanceSheet", "role": "supplement", "priority": 30},
-    {"dataset": "financial_cashflow", "source_id": "sina.f10.financial_cashflow", "provider_family": "sina",
-     "upstream": "sina", "endpoint": "vDOWN_CashFlow", "role": "supplement", "priority": 30},
+    {
+        "dataset": "stock_daily",
+        "source_id": "tushare.daily",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "daily",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "stock_daily",
+        "source_id": "akshare.eastmoney.stock_zh_a_hist",
+        "provider_family": "akshare",
+        "upstream": "eastmoney",
+        "endpoint": "stock_zh_a_hist",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "stock_valuation",
+        "source_id": "tushare.daily_basic",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "daily_basic",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "adj_factor",
+        "source_id": "tushare.adj_factor",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "adj_factor",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "financial_income",
+        "source_id": "tushare.income",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "income",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "financial_balance",
+        "source_id": "tushare.balancesheet",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "balancesheet",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "financial_cashflow",
+        "source_id": "tushare.cashflow",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "cashflow",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "trading_calendar",
+        "source_id": "tushare.trade_cal",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "trade_cal",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "trading_calendar",
+        "source_id": "akshare.sse.tool_trade_date_hist_sina",
+        "provider_family": "akshare",
+        "upstream": "sina",
+        "endpoint": "tool_trade_date_hist_sina",
+        "role": "verification",
+        "priority": 30,
+    },
+    {
+        "dataset": "stock_daily",
+        "source_id": "tencent.quote.stock_daily",
+        "provider_family": "tencent",
+        "upstream": "tencent",
+        "endpoint": "ifzq_kline",
+        "role": "supplement",
+        "priority": 25,
+    },
+    {
+        "dataset": "stock_valuation",
+        "source_id": "tencent.quote.stock_valuation",
+        "provider_family": "tencent",
+        "upstream": "tencent",
+        "endpoint": "qt_gtimg",
+        "role": "supplement",
+        "priority": 25,
+    },
+    {
+        "dataset": "stock_daily",
+        "source_id": "sina.quote.stock_daily",
+        "provider_family": "sina",
+        "upstream": "sina",
+        "endpoint": "CN_MarketData.getKLineData",
+        "role": "emergency",
+        "priority": 40,
+    },
+    {
+        "dataset": "financial_income",
+        "source_id": "eastmoney.f10.financial_income",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "RPT_F10_FINANCE_GINCOME",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "financial_balance",
+        "source_id": "eastmoney.f10.financial_balance",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "RPT_F10_FINANCE_GBALANCE",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "financial_cashflow",
+        "source_id": "eastmoney.f10.financial_cashflow",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "RPT_F10_FINANCE_GCASHFLOW",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "financial_income",
+        "source_id": "sina.f10.financial_income",
+        "provider_family": "sina",
+        "upstream": "sina",
+        "endpoint": "vDOWN_ProfitStatement",
+        "role": "supplement",
+        "priority": 30,
+    },
+    {
+        "dataset": "financial_balance",
+        "source_id": "sina.f10.financial_balance",
+        "provider_family": "sina",
+        "upstream": "sina",
+        "endpoint": "vDOWN_BalanceSheet",
+        "role": "supplement",
+        "priority": 30,
+    },
+    {
+        "dataset": "financial_cashflow",
+        "source_id": "sina.f10.financial_cashflow",
+        "provider_family": "sina",
+        "upstream": "sina",
+        "endpoint": "vDOWN_CashFlow",
+        "role": "supplement",
+        "priority": 30,
+    },
+    # ETF / Index / Macro / Orthogonal bindings
+    {
+        "dataset": "etf_hist",
+        "source_id": "tencent.quote.etf_hist",
+        "provider_family": "tencent",
+        "upstream": "tencent",
+        "endpoint": "ifzq_kline",
+        "role": "authoritative",
+        "priority": 15,
+    },
+    {
+        "dataset": "etf_hist",
+        "source_id": "tushare.fund_daily.etf_hist",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fund_daily",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "etf_hist",
+        "source_id": "eastmoney.kline.etf_hist",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "push2his_kline",
+        "role": "supplement",
+        "priority": 25,
+    },
+    {
+        "dataset": "index_daily",
+        "source_id": "tencent.quote.index_daily",
+        "provider_family": "tencent",
+        "upstream": "tencent",
+        "endpoint": "ifzq_kline",
+        "role": "supplement",
+        "priority": 25,
+    },
+    {
+        "dataset": "index_daily",
+        "source_id": "eastmoney.kline.index_daily",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "push2his_kline",
+        "role": "supplement",
+        "priority": 30,
+    },
+    {
+        "dataset": "fund_nav",
+        "source_id": "eastmoney.fund.fund_nav",
+        "provider_family": "eastmoney",
+        "upstream": "eastmoney",
+        "endpoint": "f10_lsjz",
+        "role": "authoritative",
+        "priority": 15,
+    },
+    {
+        "dataset": "bond_yield",
+        "source_id": "akshare.chinabond.bond_yield",
+        "provider_family": "akshare",
+        "upstream": "chinabond",
+        "endpoint": "bond_zh_us_rate",
+        "role": "authoritative",
+        "priority": 15,
+    },
+    {
+        "dataset": "bond_yield",
+        "source_id": "tushare.us_tycr.bond_yield",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "us_tycr",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "index_valuation",
+        "source_id": "akshare.legulegu.index_valuation",
+        "provider_family": "akshare",
+        "upstream": "legulegu",
+        "endpoint": "stock_index_pe_lg",
+        "role": "authoritative",
+        "priority": 15,
+    },
+    {
+        "dataset": "index_valuation",
+        "source_id": "tushare.index_dailybasic.index_valuation",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "index_dailybasic",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "currency_exchange_rate",
+        "source_id": "akshare.safe.currency_exchange_rate",
+        "provider_family": "akshare",
+        "upstream": "safe",
+        "endpoint": "currency_boc_safe",
+        "role": "authoritative",
+        "priority": 15,
+    },
+    {
+        "dataset": "currency_exchange_rate",
+        "source_id": "tushare.fx_daily.currency_exchange_rate",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fx_daily",
+        "role": "supplement",
+        "priority": 20,
+    },
+    {
+        "dataset": "currency_exchange_rate",
+        "source_id": "fred.csv.currency_exchange_rate",
+        "provider_family": "fred",
+        "upstream": "fred",
+        "endpoint": "DEXCHUS",
+        "role": "supplement",
+        "priority": 25,
+    },
+    {
+        "dataset": "etf_share_flow",
+        "source_id": "tushare.fund_share.etf_share_flow",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fund_share",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "etf_nav_premium",
+        "source_id": "tushare.fund_nav.etf_nav_premium",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fund_nav",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "etf_option_iv_surface",
+        "source_id": "tushare.opt_daily.etf_option_iv_surface",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "opt_daily",
+        "role": "authoritative",
+        "priority": 10,
+    },
 )
 
 
@@ -90,9 +358,13 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
         if contract is None:
             continue
         binding = ProviderBinding(
-            dataset=spec["dataset"], source_id=spec["source_id"],
-            provider_family=spec["provider_family"], upstream=spec["upstream"],
-            endpoint=spec["endpoint"], role=spec["role"], priority=spec["priority"],
+            dataset=spec["dataset"],
+            source_id=spec["source_id"],
+            provider_family=spec["provider_family"],
+            upstream=spec["upstream"],
+            endpoint=spec["endpoint"],
+            role=spec["role"],
+            priority=spec["priority"],
             supported_fields=contract.field_names,
         )
         by_key[(spec["dataset"], spec["source_id"])] = binding
@@ -102,9 +374,7 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
         legacy_key = (spec["dataset"], f"legacy.router.{legacy_endpoint}")
         if spec["role"] == "authoritative" and legacy_key in by_key:
             old = by_key[legacy_key]
-            by_key[legacy_key] = ProviderBinding(
-                **{**old.__dict__, "role": "emergency", "priority": 200}
-            )
+            by_key[legacy_key] = ProviderBinding(**{**old.__dict__, "role": "emergency", "priority": 200})
     return tuple(by_key[key] for key in sorted(by_key))
 
 
@@ -144,15 +414,18 @@ class ProviderRegistry:
 
 
 def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding, ...]:
-    """Register zero-SDK free providers (EastMoney F10, Tencent Quote, Sina F10/Quote)."""
-    from .eastmoney import EastMoneyF10Provider
+    """Register zero-SDK free providers (EastMoney F10/Market, Tencent Quote, Sina, Macro/FRED)."""
+    from .eastmoney import EastMoneyF10Provider, EastMoneyMarketProvider
+    from .macro import MacroFreeProvider
     from .sina import SinaF10Provider
     from .tencent import TencentQuoteProvider
 
     providers: tuple[Provider, ...] = (
         EastMoneyF10Provider(),
+        EastMoneyMarketProvider(),
         TencentQuoteProvider(),
         SinaF10Provider(),
+        MacroFreeProvider(),
     )
     registered: list[ProviderBinding] = []
     for prov in providers:
@@ -162,4 +435,18 @@ def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding
     return tuple(registered)
 
 
-__all__ = ["ProviderRegistry", "legacy_bindings", "register_free_providers"]
+def register_etf_macro_providers(
+    registry: ProviderRegistry, *, tushare_token: str | None = None
+) -> tuple[ProviderBinding, ...]:
+    """Register all free ETF/Macro providers plus optional pure-HTTP Tushare ETF provider."""
+    registered = list(register_free_providers(registry))
+    from .tushare_etf import TushareETFProvider
+
+    ts_prov = TushareETFProvider(token=tushare_token)
+    for b in ts_prov.capabilities():
+        registry.register(b.source_id, ts_prov)
+        registered.append(b)
+    return tuple(registered)
+
+
+__all__ = ["ProviderRegistry", "legacy_bindings", "register_etf_macro_providers", "register_free_providers"]

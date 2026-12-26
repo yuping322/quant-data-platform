@@ -481,8 +481,18 @@ def audit_tables(table_names: list[str], *, do_fix: bool = False,
                 audits.append(audit); continue
             resolved_files = [(pp.stem, pp) for pp in coarse_files]
         audit.partitions_scanned = len(resolved_files)
+        latest_idx = len(resolved_files) - 1
+        if len(resolved_files) > 1:
+            from qdata.data_quality._layout import extract_latest_date_from_file
+
+            best_date = None
+            for i_f, (_, pp_f) in enumerate(resolved_files):
+                d_f = extract_latest_date_from_file(pp_f)
+                if d_f is not None and (best_date is None or d_f >= best_date):
+                    best_date = d_f
+                    latest_idx = i_f
         for idx, (label, pp) in enumerate(resolved_files):
-            is_first = idx == 0; is_latest = idx == len(resolved_files) - 1
+            is_first = idx == 0; is_latest = idx == latest_idx
             pissues = audit_partition(tbl, meta, label, pp, today, is_first, is_latest)
             audit.issues.extend(pissues)
             if do_fix:

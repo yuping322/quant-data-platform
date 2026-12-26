@@ -10,7 +10,7 @@ from qdata.storage import CanonicalStore
 
 
 def test_all_legacy_tables_have_contracts():
-    assert len(DEFAULT_CONTRACTS) == 107
+    assert len(DEFAULT_CONTRACTS) == 110
     assert all(c.primary_key and c.fields for c in DEFAULT_CONTRACTS.list())
 
 

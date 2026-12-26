@@ -15,7 +15,13 @@ from typing import Any
 import pandas as pd
 import requests
 
-from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol, resolve_instruments
+from ._free_utils import (
+    DEFAULT_USER_AGENT,
+    is_valid_secucode,
+    normalize_cn_symbol,
+    normalize_iso_date,
+    resolve_instruments,
+)
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 TENCENT_QT_URL = "https://qt.gtimg.cn/q={code}"
@@ -38,6 +44,28 @@ TENCENT_VALUATION_BINDING = ProviderBinding(
     upstream="tencent",
     endpoint="qt_gtimg",
     dataset="stock_valuation",
+    role="supplement",
+    priority=25,
+    supported_markets=("CN",),
+)
+
+TENCENT_ETF_HIST_BINDING = ProviderBinding(
+    source_id="tencent.quote.etf_hist",
+    provider_family="tencent",
+    upstream="tencent",
+    endpoint="ifzq_kline",
+    dataset="etf_hist",
+    role="authoritative",
+    priority=15,
+    supported_markets=("CN",),
+)
+
+TENCENT_INDEX_DAILY_BINDING = ProviderBinding(
+    source_id="tencent.quote.index_daily",
+    provider_family="tencent",
+    upstream="tencent",
+    endpoint="ifzq_kline",
+    dataset="index_daily",
     role="supplement",
     priority=25,
     supported_markets=("CN",),
@@ -174,6 +202,78 @@ def parse_tencent_kline_payload(
     return rows
 
 
+
+def _iter_year_chunks(start_s: str, end_s: str, *, years_per_chunk: int = 2) -> list[tuple[str, str]]:
+    """Split a long YYYY-MM-DD date span into multi-year chunks for Tencent ifzq kline."""
+    if not start_s or not end_s:
+        return [(start_s, end_s)]
+    try:
+        s_d = date.fromisoformat(start_s[:10])
+        e_d = date.fromisoformat(end_s[:10])
+    except ValueError:
+        return [(start_s, end_s)]
+    if s_d > e_d:
+        return []
+    chunks: list[tuple[str, str]] = []
+    cur_y = s_d.year
+    while cur_y <= e_d.year:
+        c_start = s_d if cur_y == s_d.year else date(cur_y, 1, 1)
+        c_end_y = min(cur_y + years_per_chunk - 1, e_d.year)
+        c_end = e_d if c_end_y == e_d.year else date(c_end_y, 12, 31)
+        chunks.append((c_start.isoformat(), c_end.isoformat()))
+        cur_y = c_end_y + 1
+    return chunks
+
+
+def parse_tencent_kline_bars(
+    payload: dict[str, Any],
+    tc_code: str,
+    *,
+    adjust: str = "none",
+) -> list[dict[str, Any]]:
+    """Parse ``day``/``qfqday``/``hfqday`` bars from Tencent ifzq JSON."""
+    node = (payload.get("data") or {}).get(tc_code) if isinstance(payload, dict) else None
+    if not isinstance(node, dict):
+        return []
+    key = {"none": "day", "": "day", "qfq": "qfqday", "hfq": "hfqday"}.get(adjust, "day")
+    bars = node.get(key)
+    if not isinstance(bars, list):
+        if key != "day":
+            bars = node.get("day") or []
+        else:
+            return []
+    out: list[dict[str, Any]] = []
+    for bar in bars:
+        if not isinstance(bar, (list, tuple)) or len(bar) < 6:
+            continue
+        try:
+            d = date.fromisoformat(str(bar[0])[:10])
+        except ValueError:
+            continue
+        o = _safe_float(bar[1])
+        c = _safe_float(bar[2])
+        h = _safe_float(bar[3])
+        lo = _safe_float(bar[4])
+        vol_lots = _safe_float(bar[5])
+        if None in (o, c, h, lo):
+            continue
+        assert o is not None and c is not None and h is not None and lo is not None
+        vol_shares = round(vol_lots * 100.0, 2) if vol_lots is not None else None
+        amt = round(vol_shares * c, 2) if vol_shares is not None else None
+        out.append(
+            {
+                "date": d,
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": vol_shares,
+                "amount": amt,
+            }
+        )
+    return out
+
+
 class TencentQuoteProvider(Provider):
     """Free Tencent Finance provider for ``stock_daily`` and ``stock_valuation``."""
 
@@ -203,7 +303,12 @@ class TencentQuoteProvider(Provider):
         return resp.status_code, resp.content
 
     def capabilities(self) -> tuple[ProviderBinding, ...]:
-        return (TENCENT_DAILY_BINDING, TENCENT_VALUATION_BINDING)
+        return (
+            TENCENT_DAILY_BINDING,
+            TENCENT_VALUATION_BINDING,
+            TENCENT_ETF_HIST_BINDING,
+            TENCENT_INDEX_DAILY_BINDING,
+        )
 
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         instruments = resolve_instruments(
@@ -218,6 +323,10 @@ class TencentQuoteProvider(Provider):
             return self._fetch_valuation(request, instruments)
         if request.dataset == "stock_daily":
             return self._fetch_daily(request, instruments)
+        if request.dataset == "etf_hist":
+            return self._fetch_etf_or_index(request, instruments, is_index=False)
+        if request.dataset == "index_daily":
+            return self._fetch_etf_or_index(request, instruments, is_index=True)
         return ProviderResponse(
             error=f"Unsupported dataset for TencentQuoteProvider: {request.dataset}"
         )
@@ -228,10 +337,12 @@ class TencentQuoteProvider(Provider):
         rows: list[dict[str, Any]] = []
         raw_chunks: list[str] = []
         last_status: int | None = None
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         for sym in instruments:
-            _, tc_code = to_tencent_symbol(sym)
+            ts_code, tc_code = to_tencent_symbol(sym)
+            if not is_valid_secucode(ts_code):
+                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
             try:
                 status, content = self._get(TENCENT_QT_URL.format(code=tc_code), None)
                 last_status = status
@@ -260,11 +371,13 @@ class TencentQuoteProvider(Provider):
         rows: list[dict[str, Any]] = []
         raw_chunks: list[bytes] = []
         last_status: int | None = None
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
         limit = int(request.parameters.get("limit", 320))
         for sym in instruments:
-            _, tc_code = to_tencent_symbol(sym)
+            ts_code, tc_code = to_tencent_symbol(sym)
+            if not is_valid_secucode(ts_code):
+                return ProviderResponse(error=f"Invalid Tencent symbol: {sym!r}")
             # Empty 6th argument requests unadjusted bars (not "none").
             param = f"{tc_code},day,{start_s},{end_s},{limit},"
             try:
@@ -290,10 +403,80 @@ class TencentQuoteProvider(Provider):
         )
 
 
+    def _fetch_etf_or_index(
+        self,
+        request: ProviderRequest,
+        instruments: tuple[str, ...],
+        *,
+        is_index: bool,
+    ) -> ProviderResponse:
+        rows: list[dict[str, Any]] = []
+        last_status: int | None = None
+        start_s = str(request.start)[:10] if request.start is not None else ""
+        end_s = str(request.end)[:10] if request.end is not None else ""
+        limit = int(request.parameters.get("limit", 640))
+        adjust = str(request.parameters.get("adjust", "none" if is_index else "raw_with_adj_factor")).lower()
+        chunks = _iter_year_chunks(start_s, end_s, years_per_chunk=2)
+        id_col = "index_code" if is_index else "etf_code"
+        source_id = (
+            TENCENT_INDEX_DAILY_BINDING.source_id if is_index else TENCENT_ETF_HIST_BINDING.source_id
+        )
+
+        for sym in instruments:
+            canonical, tc_code = to_tencent_symbol(sym)
+            by_date: dict[date, dict[str, Any]] = {}
+            hfq_close_by_date: dict[date, float] = {}
+            for c_start, c_end in chunks:
+                try:
+                    raw_adj = "" if adjust in ("none", "raw_with_adj_factor") else adjust
+                    param = f"{tc_code},day,{c_start},{c_end},{limit},{raw_adj}"
+                    status, content = self._get(TENCENT_KLINE_URL, {"param": param})
+                    last_status = status
+                    payload = json.loads(content.decode("utf-8", errors="ignore"))
+                    parse_mode = "none" if raw_adj == "" else raw_adj
+                    for r in parse_tencent_kline_bars(payload, tc_code, adjust=parse_mode):
+                        by_date[r["date"]] = r
+                    if not is_index and adjust == "raw_with_adj_factor":
+                        param_hfq = f"{tc_code},day,{c_start},{c_end},{limit},hfq"
+                        _, hfq_content = self._get(TENCENT_KLINE_URL, {"param": param_hfq})
+                        hfq_payload = json.loads(hfq_content.decode("utf-8", errors="ignore"))
+                        for hr in parse_tencent_kline_bars(hfq_payload, tc_code, adjust="hfq"):
+                            hfq_close_by_date[hr["date"]] = hr["close"]
+                except Exception as exc:
+                    return ProviderResponse(error=f"tencent kline failed for {sym}: {exc}")
+
+            for d in sorted(by_date):
+                d_str = d.isoformat()
+                if start_s and d_str < start_s:
+                    continue
+                if end_s and d_str > end_s:
+                    continue
+                rec = dict(by_date[d])
+                rec[id_col] = canonical
+                rec["_source"] = source_id
+                if not is_index:
+                    raw_c = rec["close"]
+                    hfq_c = hfq_close_by_date.get(d)
+                    if adjust == "raw_with_adj_factor" and hfq_c is not None and raw_c and raw_c > 0:
+                        rec["adj_factor"] = round(hfq_c / raw_c, 8)
+                    else:
+                        rec["adj_factor"] = 1.0
+                rows.append(rec)
+
+        return ProviderResponse(
+            data=pd.DataFrame(rows),
+            status_code=last_status or 200,
+            metadata={"endpoint": "ifzq_kline", "count": len(rows), "adjust": adjust},
+        )
+
+
 __all__ = [
     "TENCENT_DAILY_BINDING",
+    "TENCENT_ETF_HIST_BINDING",
+    "TENCENT_INDEX_DAILY_BINDING",
     "TENCENT_VALUATION_BINDING",
     "TencentQuoteProvider",
+    "parse_tencent_kline_bars",
     "parse_tencent_kline_payload",
     "parse_tencent_qt_payload",
     "to_tencent_symbol",

@@ -374,6 +374,7 @@ class PartitionManager:
 
     LAKE_FALLBACK_LAYERS: tuple[str, ...] = ("macro", "event", "meta", "quarterly", "daily")
     _YEAR_RANGE_RE = re.compile(r"^(\d{4})_(\d{4})$")
+    _DAY_SHARD_RE = re.compile(r"^(\d{4})_(\d{2})_(\d{2})(?:_.*)?$")
 
     def resolve_table_location(
         self, table: str, storage_layer: str
@@ -418,6 +419,15 @@ class PartitionManager:
         if m_range:
             y_int = int(year)
             return int(m_range.group(1)) <= y_int <= int(m_range.group(2))
+        m_day = cls._DAY_SHARD_RE.match(stem)
+        if m_day:
+            sy, sm, sd = m_day.group(1), m_day.group(2), m_day.group(3)
+            if 1 <= int(sm) <= 12 and 1 <= int(sd) <= 31:
+                if len(norm_pv) >= 10:
+                    return norm_pv[:10] == f"{sy}-{sm}-{sd}"
+                if len(norm_pv) == 7:
+                    return norm_pv[:7] == f"{sy}-{sm}"
+                return False
         if len(norm_pv) < 7:
             return False
         try:
@@ -439,11 +449,18 @@ class PartitionManager:
             or stem.startswith(f"{year}_p")
         )
 
-    @staticmethod
-    def is_sub_bucket_match(stem: str, norm_pv: str) -> bool:
-        """Return True if a quarterly (YYYY_Qn) or monthly (YYYY_MM) coarse file covers norm_pv."""
+    @classmethod
+    def is_sub_bucket_match(cls, stem: str, norm_pv: str) -> bool:
+        """Return True if a quarterly (YYYY_Qn), monthly (YYYY_MM), or daily (YYYY_MM_DD) shard covers norm_pv."""
         if not norm_pv or len(norm_pv) < 7 or not norm_pv[:4].isdigit():
             return False
+        m_day = cls._DAY_SHARD_RE.match(stem)
+        if m_day:
+            sy, sm, sd = m_day.group(1), m_day.group(2), m_day.group(3)
+            if 1 <= int(sm) <= 12 and 1 <= int(sd) <= 31:
+                if len(norm_pv) >= 10:
+                    return norm_pv[:10] == f"{sy}-{sm}-{sd}"
+                return norm_pv[:7] == f"{sy}-{sm}"
         year = norm_pv[:4]
         try:
             month = int(norm_pv[5:7])

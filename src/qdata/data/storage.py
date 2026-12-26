@@ -991,7 +991,7 @@ class StorageDataSource(AbstractDataSource):
             df = df[df["date"] <= pd.Timestamp(end_date)]
         result = pd.DatetimeIndex(df["date"])
         if count is not None:
-            result = result[-count:]
+            result = result[-count:] if count > 0 else pd.DatetimeIndex([])
         return result
 
     def get_stock_list(self) -> list[str]:

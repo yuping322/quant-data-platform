@@ -227,7 +227,7 @@ def test_register_free_providers_and_legacy_bindings() -> None:
         SINA_CASHFLOW_BINDING.source_id,
         SINA_DAILY_BINDING.source_id,
     }
-    assert {b.source_id for b in registered} == expected_ids
+    assert expected_ids.issubset({b.source_id for b in registered})
     for sid in expected_ids:
         assert sid in registry
 

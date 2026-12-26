@@ -7,6 +7,7 @@ Zero-SDK, no-token provider serving:
 
 Carries exact ``NOTICE_DATE -> pub_date`` for strict point-in-time queries.
 """
+
 from __future__ import annotations
 
 import json
@@ -22,6 +23,7 @@ from ._free_utils import (
     DEFAULT_USER_AGENT,
     is_valid_secucode,
     normalize_cn_symbol,
+    normalize_iso_date,
     resolve_instruments,
     statutory_pub_date,
 )
@@ -263,12 +265,8 @@ class EastMoneyF10Provider(Provider):
 
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         if request.dataset not in _DATASET_TO_REPORT:
-            return ProviderResponse(
-                error=f"Unsupported dataset for EastMoneyF10Provider: {request.dataset}"
-            )
-        instruments = resolve_instruments(
-            request.instruments, request.parameters, self.default_instruments
-        )
+            return ProviderResponse(error=f"Unsupported dataset for EastMoneyF10Provider: {request.dataset}")
+        instruments = resolve_instruments(request.instruments, request.parameters, self.default_instruments)
         if not instruments:
             return ProviderResponse(
                 data=pd.DataFrame(),
@@ -277,8 +275,8 @@ class EastMoneyF10Provider(Provider):
         report_name, source_id = _DATASET_TO_REPORT[request.dataset]
         mapper = _MAPPERS[request.dataset]
         page_size = int(request.parameters.get("page_size", 32))
-        start_s = str(request.start)[:10] if request.start is not None else ""
-        end_s = str(request.end)[:10] if request.end is not None else ""
+        start_s = normalize_iso_date(request.start)
+        end_s = normalize_iso_date(request.end)
 
         deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
         raw_payloads: list[dict[str, Any]] = []
@@ -301,9 +299,7 @@ class EastMoneyF10Provider(Provider):
                 last_status = status
                 raw_payloads.append(payload)
             except Exception as exc:
-                return ProviderResponse(
-                    error=f"eastmoney F10 {report_name} failed for {secucode}: {exc}"
-                )
+                return ProviderResponse(error=f"eastmoney F10 {report_name} failed for {secucode}: {exc}")
             data_list = (payload.get("result") or {}).get("data") if isinstance(payload, dict) else None
             if not isinstance(data_list, list):
                 continue
@@ -332,9 +328,281 @@ class EastMoneyF10Provider(Provider):
         )
 
 
+EM_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+EM_FUND_NAV_URL = "https://api.fund.eastmoney.com/f10/lsjz"
+
+EM_ETF_HIST_BINDING = ProviderBinding(
+    source_id="eastmoney.kline.etf_hist",
+    provider_family="eastmoney",
+    upstream="eastmoney",
+    endpoint="push2his_kline",
+    dataset="etf_hist",
+    role="supplement",
+    priority=25,
+    supported_markets=("CN",),
+)
+
+EM_INDEX_DAILY_BINDING = ProviderBinding(
+    source_id="eastmoney.kline.index_daily",
+    provider_family="eastmoney",
+    upstream="eastmoney",
+    endpoint="push2his_kline",
+    dataset="index_daily",
+    role="supplement",
+    priority=30,
+    supported_markets=("CN",),
+)
+
+EM_FUND_NAV_BINDING = ProviderBinding(
+    source_id="eastmoney.fund.fund_nav",
+    provider_family="eastmoney",
+    upstream="eastmoney",
+    endpoint="f10_lsjz",
+    dataset="fund_nav",
+    role="authoritative",
+    priority=15,
+    supported_markets=("CN",),
+)
+
+
+def _to_eastmoney_secid(symbol: str) -> tuple[str, str]:
+    """Return ``(canonical_ts_code, eastmoney_secid)`` (1.xxxxxx for SH, 0.xxxxxx for SZ/BJ)."""
+    code6, ts_code, _ = normalize_cn_symbol(symbol)
+    mkt = "1" if ts_code.endswith(".SH") else "0"
+    return ts_code, f"{mkt}.{code6}"
+
+
+def parse_eastmoney_kline_payload(
+    payload: dict[str, Any],
+    canonical_code: str,
+    *,
+    id_col: str = "etf_code",
+    source_id: str = EM_ETF_HIST_BINDING.source_id,
+) -> list[dict[str, Any]]:
+    """Parse EastMoney ``push2his`` kline JSON into canonical OHLCV rows."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    klines = data.get("klines") if isinstance(data, dict) else None
+    if not isinstance(klines, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) < 7:
+            continue
+        try:
+            d = date.fromisoformat(parts[0][:10])
+            o, c, h, lo = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            vol = float(parts[5]) * 100.0  # lots -> shares
+            amt = float(parts[6])
+        except (ValueError, TypeError):
+            continue
+        rec: dict[str, Any] = {
+            id_col: canonical_code,
+            "date": d,
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": vol,
+            "amount": amt,
+            "_source": source_id,
+        }
+        if id_col == "etf_code":
+            rec["adj_factor"] = 1.0
+        rows.append(rec)
+    return rows
+
+
+def parse_eastmoney_nav_payload(
+    payload: dict[str, Any],
+    canonical_code: str,
+) -> list[dict[str, Any]]:
+    """Parse EastMoney ``api.fund.eastmoney.com/f10/lsjz`` JSON into ``fund_nav`` rows."""
+    data = payload.get("Data") if isinstance(payload, dict) else None
+    lsjz = data.get("LSJZList") if isinstance(data, dict) else None
+    if not isinstance(lsjz, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in lsjz:
+        if not isinstance(item, dict):
+            continue
+        raw_d = str(item.get("FSRQ") or "")[:10]
+        try:
+            d = date.fromisoformat(raw_d)
+        except ValueError:
+            continue
+        try:
+            nav = float(item["DWJZ"]) if item.get("DWJZ") not in (None, "", "--") else None
+        except (ValueError, TypeError):
+            nav = None
+        if nav is None:
+            continue
+        try:
+            acc_nav = float(item["LJJZ"]) if item.get("LJJZ") not in (None, "", "--") else None
+        except (ValueError, TypeError):
+            acc_nav = None
+        try:
+            daily_ret = float(item["JZZZL"]) if item.get("JZZZL") not in (None, "", "--") else None
+        except (ValueError, TypeError):
+            daily_ret = None
+        rows.append(
+            {
+                "fund_code": canonical_code,
+                "date": d,
+                "nav": nav,
+                "acc_nav": acc_nav,
+                "daily_return": daily_ret,
+                "iopv": None,
+                "ann_date": d,
+                "_source": EM_FUND_NAV_BINDING.source_id,
+            }
+        )
+    return rows
+
+
+class EastMoneyMarketProvider(Provider):
+    """Zero-SDK EastMoney provider for ETF/Index daily klines and Fund NAV."""
+
+    def __init__(
+        self,
+        *,
+        timeout: float = 15.0,
+        user_agent: str = DEFAULT_USER_AGENT,
+        http_get: Callable[[str, dict[str, Any] | None], tuple[int, bytes]] | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.user_agent = user_agent
+        self._http_get = http_get
+
+    def _get(
+        self, url: str, params: dict[str, Any] | None = None, *, referer: str | None = None
+    ) -> tuple[int, bytes]:
+        if self._http_get is not None:
+            return self._http_get(url, params)
+        headers = {"User-Agent": self.user_agent}
+        if referer:
+            headers["Referer"] = referer
+        resp = requests.get(url, params=params, headers=headers, timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.status_code, resp.content
+
+    def capabilities(self) -> tuple[ProviderBinding, ...]:
+        return (EM_ETF_HIST_BINDING, EM_INDEX_DAILY_BINDING, EM_FUND_NAV_BINDING)
+
+    def fetch(self, request: ProviderRequest) -> ProviderResponse:
+        if request.dataset == "etf_hist":
+            return self._fetch_kline(request, is_index=False)
+        if request.dataset == "index_daily":
+            return self._fetch_kline(request, is_index=True)
+        if request.dataset == "fund_nav":
+            return self._fetch_fund_nav(request)
+        return ProviderResponse(error=f"Unsupported dataset for EastMoneyMarketProvider: {request.dataset}")
+
+    def _fetch_kline(self, request: ProviderRequest, *, is_index: bool) -> ProviderResponse:
+        start_s = str(request.start).replace("-", "")[:8] if request.start is not None else "20100101"
+        end_s = str(request.end).replace("-", "")[:8] if request.end is not None else "20991231"
+        adjust = str(request.parameters.get("adjust", "none" if is_index else "raw_with_adj_factor")).lower()
+        fqt = {"none": "0", "raw_with_adj_factor": "0", "qfq": "1", "hfq": "2"}.get(adjust, "0")
+        id_col = "index_code" if is_index else "etf_code"
+        source_id = EM_INDEX_DAILY_BINDING.source_id if is_index else EM_ETF_HIST_BINDING.source_id
+        rows: list[dict[str, Any]] = []
+        last_status: int | None = None
+
+        for sym in request.instruments:
+            canonical, secid = _to_eastmoney_secid(sym)
+            params = {
+                "secid": secid,
+                "klt": "101",
+                "fqt": fqt,
+                "beg": start_s,
+                "end": end_s,
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+            }
+            try:
+                status, content = self._get(EM_KLINE_URL, params)
+                last_status = status
+                payload = json.loads(content.decode("utf-8", errors="ignore"))
+                parsed = parse_eastmoney_kline_payload(payload, canonical, id_col=id_col, source_id=source_id)
+                if not is_index and adjust == "raw_with_adj_factor" and parsed:
+                    hfq_params = {**params, "fqt": "2"}
+                    _, hfq_content = self._get(EM_KLINE_URL, hfq_params)
+                    hfq_payload = json.loads(hfq_content.decode("utf-8", errors="ignore"))
+                    hfq_map = {
+                        r["date"]: r["close"]
+                        for r in parse_eastmoney_kline_payload(
+                            hfq_payload, canonical, id_col=id_col, source_id=source_id
+                        )
+                    }
+                    for r in parsed:
+                        hc = hfq_map.get(r["date"])
+                        if hc is not None and r["close"] and r["close"] > 0:
+                            r["adj_factor"] = round(hc / r["close"], 8)
+                rows.extend(parsed)
+            except Exception as exc:
+                return ProviderResponse(error=f"eastmoney kline failed for {sym}: {exc}")
+
+        return ProviderResponse(
+            data=pd.DataFrame(rows),
+            status_code=last_status or 200,
+            metadata={"endpoint": "push2his_kline", "count": len(rows)},
+        )
+
+    def _fetch_fund_nav(self, request: ProviderRequest) -> ProviderResponse:
+        start_s = str(request.start)[:10] if request.start is not None else ""
+        end_s = str(request.end)[:10] if request.end is not None else ""
+        page_size = int(request.parameters.get("page_size", 40))
+        max_pages = int(request.parameters.get("max_pages", 100))
+        rows: list[dict[str, Any]] = []
+        last_status: int | None = None
+
+        for sym in request.instruments:
+            code6, canonical, _ = normalize_cn_symbol(sym)
+            referer = f"https://fundf10.eastmoney.com/jjjz_{code6}.html"
+            for page in range(1, max_pages + 1):
+                params = {
+                    "fundCode": code6,
+                    "pageIndex": str(page),
+                    "pageSize": str(page_size),
+                    "startDate": start_s,
+                    "endDate": end_s,
+                }
+                try:
+                    status, content = self._get(EM_FUND_NAV_URL, params, referer=referer)
+                    last_status = status
+                    payload = json.loads(content.decode("utf-8", errors="ignore"))
+                    parsed = parse_eastmoney_nav_payload(payload, canonical)
+                    if not parsed:
+                        break
+                    rows.extend(parsed)
+                    if len(parsed) < page_size:
+                        break
+                except Exception as exc:
+                    return ProviderResponse(error=f"eastmoney fund_nav failed for {sym}: {exc}")
+
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df = (
+                df.drop_duplicates(subset=["fund_code", "date"], keep="last")
+                .sort_values(["date", "fund_code"])
+                .reset_index(drop=True)
+            )
+        return ProviderResponse(
+            data=df,
+            status_code=last_status or 200,
+            metadata={"endpoint": "f10_lsjz", "count": len(df)},
+        )
+
+
 __all__ = [
     "EM_BALANCE_BINDING",
     "EM_CASHFLOW_BINDING",
+    "EM_ETF_HIST_BINDING",
+    "EM_FUND_NAV_BINDING",
     "EM_INCOME_BINDING",
+    "EM_INDEX_DAILY_BINDING",
     "EastMoneyF10Provider",
+    "EastMoneyMarketProvider",
+    "parse_eastmoney_kline_payload",
+    "parse_eastmoney_nav_payload",
 ]

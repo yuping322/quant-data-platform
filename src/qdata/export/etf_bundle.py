@@ -1,0 +1,943 @@
+"""Standardized ETF / Macro / Orthogonal PIT Bundle exporter.
+
+Consolidates transitional data scripts into ``quant-data-platform`` while producing
+100% contract-compatible ``etf_data_bundle_manifest/1.0`` immutable directories for
+``etf-strategy-admission`` and ``etf-strategy-lab`` with zero reverse imports.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from qdata.providers.eastmoney import EastMoneyMarketProvider
+from qdata.providers.macro import (
+    MacroFreeProvider,
+    expand_monthly_valuation_to_daily,
+)
+from qdata.providers.spi import ProviderRequest
+from qdata.providers.tencent import TencentQuoteProvider
+from qdata.providers.tushare_etf import TushareETFProvider
+
+BUNDLE_SCHEMA_VERSION = "etf_data_bundle_manifest/1.0"
+EXPORTER_RELEASE = "qdata.export.etf_bundle@1.0.0"
+
+CORE_TABLES: tuple[str, ...] = ("instrument_master", "etf_market_daily")
+OPTIONAL_TABLES: tuple[str, ...] = (
+    "nav_iopv",
+    "benchmark_returns",
+    "tracking_benchmark_returns",
+    "underlying_calendar",
+    "index_market_daily",
+    "etf_market_intraday",
+    "regime_daily",
+    "industry_membership",
+    "cross_border_calendar",
+    "corporate_actions",
+    "macro_bond_yield",
+    "index_valuation",
+    "macro_fx_usdcny",
+    "etf_share_flow",
+    "etf_nav_premium",
+    "etf_option_iv_surface",
+)
+CARRY_FORWARD_OPTIONAL_TABLES: tuple[str, ...] = (
+    "corporate_actions",
+    "macro_bond_yield",
+    "index_valuation",
+    "macro_fx_usdcny",
+    "etf_share_flow",
+    "etf_nav_premium",
+    "etf_option_iv_surface",
+    "industry_membership",
+    "cross_border_calendar",
+    "underlying_calendar",
+)
+
+DEFAULT_BENCHMARK_INDEX = "000300.SH"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _frame_sha256(frame: pd.DataFrame) -> str:
+    h = hashlib.sha256()
+    h.update("|".join(str(c) for c in frame.columns).encode("utf-8"))
+    if not frame.empty:
+        hashed = pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype=np.uint64)
+        h.update(hashed.tobytes())
+    return h.hexdigest()
+
+
+def _date_bound(frame: pd.DataFrame, *, minimum: bool) -> str | None:
+    if frame.empty:
+        return None
+    for col in ("trade_date", "ex_date", "date", "effective_from"):
+        if col not in frame.columns:
+            continue
+        series = pd.to_datetime(frame[col], errors="coerce").dropna()
+        if series.empty:
+            continue
+        val = series.min() if minimum else series.max()
+        return pd.Timestamp(val).strftime("%Y-%m-%d")
+    return None
+
+
+def _write_parquet_atomic(df: pd.DataFrame, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, target)
+
+
+def _write_text_atomic(text: str, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _conservative_t1_open_known_at(dates: pd.Series) -> pd.Series:
+    """Stamp conservative T+1 08:00:00+08:00 PIT availability on daily macro/orthogonal series."""
+    ts = pd.to_datetime(dates, errors="coerce")
+    return (ts + pd.Timedelta(days=1) + pd.Timedelta(hours=8)).dt.tz_localize(
+        "Asia/Shanghai", nonexistent="shift_forward", ambiguous="NaT"
+    )
+
+
+def _t_close_known_at(dates: pd.Series) -> pd.Series:
+    """Stamp T 15:00:00+08:00 close availability on daily market bars."""
+    ts = pd.to_datetime(dates, errors="coerce")
+    return (ts + pd.Timedelta(hours=15)).dt.tz_localize(
+        "Asia/Shanghai", nonexistent="shift_forward", ambiguous="NaT"
+    )
+
+
+def _table_entry(root: Path, logical_name: str, path: Path, frame: pd.DataFrame) -> dict[str, Any]:
+    return {
+        "logical_name": logical_name,
+        "relative_path": str(path.relative_to(root)),
+        "row_count": len(frame),
+        "columns": [str(c) for c in frame.columns],
+        "file_sha256": _file_sha256(path),
+        "frame_sha256": _frame_sha256(frame),
+        "date_min": _date_bound(frame, minimum=True),
+        "date_max": _date_bound(frame, minimum=False),
+    }
+
+
+def build_etf_bundle_manifest(
+    root: str | Path,
+    *,
+    source_provider: str = "qdata",
+    source_version: str = "1.0.0",
+    bundle_id: str | None = None,
+    exporter_release: str = EXPORTER_RELEASE,
+    price_basis: str = "raw_with_adj_factor",
+    extra_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an ``etf_data_bundle_manifest/1.0`` payload matching admission contract."""
+    bundle_root = Path(root)
+    tables: list[dict[str, Any]] = []
+    for stem in (*CORE_TABLES, *OPTIONAL_TABLES):
+        pq = bundle_root / f"{stem}.parquet"
+        if not pq.exists():
+            continue
+        df = pd.read_parquet(pq)
+        tables.append(_table_entry(bundle_root, stem, pq, df))
+
+    payload: dict[str, Any] = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "bundle_id": bundle_id or bundle_root.name,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_provider": source_provider,
+        "source_version": source_version,
+        "exporter_release": exporter_release,
+        "price_basis": price_basis,
+        "tables": tables,
+    }
+    if extra_metadata:
+        payload.update(extra_metadata)
+    return payload
+
+
+def write_etf_bundle_manifest(
+    root: str | Path,
+    *,
+    output: str | Path | None = None,
+    source_provider: str = "qdata",
+    source_version: str = "1.0.0",
+    bundle_id: str | None = None,
+    exporter_release: str = EXPORTER_RELEASE,
+    price_basis: str = "raw_with_adj_factor",
+    extra_metadata: dict[str, Any] | None = None,
+) -> Path:
+    """Write ``bundle_manifest.yaml`` atomically."""
+    bundle_root = Path(root)
+    payload = build_etf_bundle_manifest(
+        bundle_root,
+        source_provider=source_provider,
+        source_version=source_version,
+        bundle_id=bundle_id,
+        exporter_release=exporter_release,
+        price_basis=price_basis,
+        extra_metadata=extra_metadata,
+    )
+    destination = Path(output) if output is not None else bundle_root / "bundle_manifest.yaml"
+    _write_text_atomic(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), destination)
+    return destination
+
+
+def verify_etf_bundle_manifest(
+    root: str | Path,
+    manifest: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify required tables and SHA-256 digests in ``bundle_manifest.yaml``."""
+    bundle_root = Path(root)
+    manifest_path = Path(manifest) if manifest is not None else bundle_root / "bundle_manifest.yaml"
+    issues: list[str] = []
+    if not manifest_path.exists():
+        return {"ok": False, "status": "BLOCK", "issues": ["missing_bundle_manifest"]}
+
+    data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict) or data.get("schema_version") != BUNDLE_SCHEMA_VERSION:
+        issues.append("unsupported_bundle_manifest_schema")
+        data = data if isinstance(data, dict) else {}
+
+    raw_tables = data.get("tables")
+    entries: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_tables, list):
+        issues.append("manifest_tables_invalid")
+    else:
+        for item in raw_tables:
+            if isinstance(item, dict) and isinstance(item.get("logical_name"), str):
+                entries[item["logical_name"]] = item
+
+    for core in CORE_TABLES:
+        if core not in entries:
+            issues.append(f"missing_core_table:{core}")
+
+    for stem, meta in entries.items():
+        rel = meta.get("relative_path") or f"{stem}.parquet"
+        pq = bundle_root / rel
+        if not pq.exists():
+            issues.append(f"missing_table_file:{stem}")
+            continue
+        expected_sha = meta.get("file_sha256")
+        if expected_sha and _file_sha256(pq) != expected_sha:
+            issues.append(f"sha256_mismatch:{stem}")
+
+    ok = len(issues) == 0
+    return {
+        "ok": ok,
+        "status": "PASS" if ok else "BLOCK",
+        "issues": issues,
+        "table_count": len(entries),
+    }
+
+
+def _parse_date(val: str | date) -> date:
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()
+    if len(s) == 8 and s.isdigit():
+        return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    return date.fromisoformat(s[:10])
+
+
+def _load_symbols_from_catalog(catalog_path: Path) -> list[dict[str, Any]]:
+    raw = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
+    entries: list[dict[str, Any]] = []
+    items = raw.get("instruments") or raw.get("symbols") or raw.get("etfs") or []
+    if isinstance(items, dict):
+        for code, meta in items.items():
+            rec = dict(meta) if isinstance(meta, dict) else {}
+            rec.setdefault("security_code", str(code))
+            entries.append(rec)
+    elif isinstance(items, list):
+        for item in items:
+            if isinstance(item, str):
+                entries.append({"security_code": item})
+            elif isinstance(item, dict) and item.get("security_code"):
+                entries.append(dict(item))
+    return entries
+
+
+def _sanitize_ohlcv(out: pd.DataFrame) -> pd.DataFrame:
+    """Drop non-positive prices or negative volume/amount to satisfy strict admission contracts."""
+    if out.empty:
+        return out
+    mask = (
+        out["open"].notna()
+        & (out["open"] > 0)
+        & out["close"].notna()
+        & (out["close"] > 0)
+        & out["high"].notna()
+        & (out["high"] > 0)
+        & out["low"].notna()
+        & (out["low"] > 0)
+        & (out["high"] >= out["low"])
+    )
+    out = out[mask].copy()
+    out["volume"] = out["volume"].fillna(0.0).clip(lower=0.0)
+    out["amount"] = out["amount"].fillna(0.0).clip(lower=0.0)
+    if "adj_factor" in out.columns:
+        out["adj_factor"] = out["adj_factor"].where(out["adj_factor"] > 0, 1.0).fillna(1.0)
+    return out
+
+
+def _fetch_etf_with_failover(
+    symbols: list[str],
+    start: date,
+    end: date,
+    *,
+    price_basis: str,
+    tencent: TencentQuoteProvider,
+    eastmoney: EastMoneyMarketProvider,
+) -> pd.DataFrame:
+    adjust = "raw_with_adj_factor" if price_basis == "raw_with_adj_factor" else "qfq"
+    frames: list[pd.DataFrame] = []
+    for sym in symbols:
+        req = ProviderRequest(
+            dataset="etf_hist",
+            instruments=(sym,),
+            start=start,
+            end=end,
+            parameters={"adjust": adjust},
+        )
+        resp = tencent.fetch(req)
+        if resp.error or resp.data is None or resp.data.empty:
+            resp = eastmoney.fetch(req)
+        if resp.error or resp.data is None or resp.data.empty:
+            continue
+        frames.append(resp.data)
+    if not frames:
+        return pd.DataFrame(
+            columns=[
+                "trade_date",
+                "security_code",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "amount",
+                "adj_factor",
+                "known_at",
+            ]
+        )
+    df = pd.concat(frames, ignore_index=True)
+    out = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"),
+            "security_code": df["etf_code"].astype(str),
+            "open": pd.to_numeric(df["open"], errors="coerce"),
+            "high": pd.to_numeric(df["high"], errors="coerce"),
+            "low": pd.to_numeric(df["low"], errors="coerce"),
+            "close": pd.to_numeric(df["close"], errors="coerce"),
+            "volume": pd.to_numeric(df["volume"], errors="coerce"),
+            "amount": pd.to_numeric(df["amount"], errors="coerce"),
+            "adj_factor": pd.to_numeric(df.get("adj_factor", 1.0), errors="coerce").fillna(1.0),
+        }
+    )
+    out = _sanitize_ohlcv(out)
+    out["known_at"] = _t_close_known_at(out["trade_date"])
+    return (
+        out.drop_duplicates(subset=["trade_date", "security_code"], keep="last")
+        .sort_values(["trade_date", "security_code"])
+        .reset_index(drop=True)
+    )
+
+
+def _fetch_index_with_failover(
+    index_codes: list[str],
+    start: date,
+    end: date,
+    *,
+    tencent: TencentQuoteProvider,
+    eastmoney: EastMoneyMarketProvider,
+) -> pd.DataFrame:
+    frames: list[pd.DataFrame] = []
+    for code in index_codes:
+        req = ProviderRequest(dataset="index_daily", instruments=(code,), start=start, end=end)
+        resp = tencent.fetch(req)
+        if resp.error or resp.data is None or resp.data.empty:
+            resp = eastmoney.fetch(req)
+        if resp.error or resp.data is None or resp.data.empty:
+            continue
+        frames.append(resp.data)
+    if not frames:
+        return pd.DataFrame(
+            columns=[
+                "trade_date",
+                "security_code",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "amount",
+                "known_at",
+            ]
+        )
+    df = pd.concat(frames, ignore_index=True)
+    out = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"),
+            "security_code": df["index_code"].astype(str),
+            "open": pd.to_numeric(df["open"], errors="coerce"),
+            "high": pd.to_numeric(df["high"], errors="coerce"),
+            "low": pd.to_numeric(df["low"], errors="coerce"),
+            "close": pd.to_numeric(df["close"], errors="coerce"),
+            "volume": pd.to_numeric(df["volume"], errors="coerce"),
+            "amount": pd.to_numeric(df["amount"], errors="coerce"),
+        }
+    )
+    out = _sanitize_ohlcv(out)
+    out["known_at"] = _t_close_known_at(out["trade_date"])
+    return (
+        out.drop_duplicates(subset=["trade_date", "security_code"], keep="last")
+        .sort_values(["trade_date", "security_code"])
+        .reset_index(drop=True)
+    )
+
+
+def _build_benchmark_returns(idx_df: pd.DataFrame) -> pd.DataFrame:
+    if idx_df.empty:
+        return pd.DataFrame(columns=["trade_date", "benchmark_id", "benchmark_return", "known_at"])
+    bench_frames: list[pd.DataFrame] = []
+    for code, grp in idx_df.groupby("security_code"):
+        g = grp.sort_values("trade_date").copy()
+        g["benchmark_id"] = str(code)
+        g["benchmark_return"] = g["close"].pct_change(fill_method=None).fillna(0.0)
+        bench_frames.append(g[["trade_date", "benchmark_id", "benchmark_return", "known_at"]])
+    return (
+        pd.concat(bench_frames, ignore_index=True)
+        .sort_values(["trade_date", "benchmark_id"])
+        .reset_index(drop=True)
+    )
+
+
+def export_etf_pit_bundle(
+    output_dir: str | Path,
+    *,
+    symbols: list[str] | None = None,
+    start: str | date = "2015-01-01",
+    end: str | date | None = None,
+    catalog_config: str | Path | None = None,
+    benchmark_indexes: list[str] | None = None,
+    price_basis: str = "raw_with_adj_factor",
+    skip_nav: bool = False,
+    tencent_provider: TencentQuoteProvider | None = None,
+    eastmoney_provider: EastMoneyMarketProvider | None = None,
+) -> Path:
+    """Export a full immutable ETF PIT bundle directory from ``qdata`` providers."""
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    start_d = _parse_date(start)
+    end_d = _parse_date(end) if end is not None else date.today()
+
+    catalog_entries: list[dict[str, Any]] = []
+    if catalog_config is not None and Path(catalog_config).exists():
+        catalog_entries = _load_symbols_from_catalog(Path(catalog_config))
+
+    sym_list = list(symbols or [e["security_code"] for e in catalog_entries])
+    if not sym_list:
+        raise ValueError("export_etf_pit_bundle requires non-empty symbols or catalog_config")
+
+    tc = tencent_provider or TencentQuoteProvider()
+    em = eastmoney_provider or EastMoneyMarketProvider()
+
+    market_df = _fetch_etf_with_failover(
+        sym_list, start_d, end_d, price_basis=price_basis, tencent=tc, eastmoney=em
+    )
+    _write_parquet_atomic(market_df, out_root / "etf_market_daily.parquet")
+
+    first_dates = (
+        market_df.groupby("security_code")["trade_date"].min().to_dict()
+        if not market_df.empty
+        else {}
+    )
+    cat_by_code = {str(e["security_code"]): e for e in catalog_entries}
+    master_rows: list[dict[str, Any]] = []
+    for sym in sorted(set(sym_list)):
+        meta = cat_by_code.get(sym, {})
+        master_rows.append(
+            {
+                "security_code": sym,
+                "listing_date": str(
+                    meta.get("listing_date") or first_dates.get(sym) or start_d.isoformat()
+                ),
+                "asset_type": str(meta.get("asset_type") or "etf"),
+                "sleeve": str(meta.get("sleeve") or "equity"),
+                "tracking_index_id": str(meta.get("tracking_index_id") or DEFAULT_BENCHMARK_INDEX),
+                "clone_group_id": str(meta.get("clone_group_id") or sym),
+            }
+        )
+    _write_parquet_atomic(pd.DataFrame(master_rows), out_root / "instrument_master.parquet")
+
+    idx_codes = list(benchmark_indexes or [DEFAULT_BENCHMARK_INDEX])
+    idx_df = _fetch_index_with_failover(idx_codes, start_d, end_d, tencent=tc, eastmoney=em)
+    if not idx_df.empty:
+        _write_parquet_atomic(idx_df, out_root / "index_market_daily.parquet")
+        _write_parquet_atomic(_build_benchmark_returns(idx_df), out_root / "benchmark_returns.parquet")
+
+    if not skip_nav:
+        nav_resp = em.fetch(
+            ProviderRequest(
+                dataset="fund_nav",
+                instruments=tuple(sym_list),
+                start=start_d,
+                end=end_d,
+            )
+        )
+        if not nav_resp.error and nav_resp.data is not None and not nav_resp.data.empty:
+            ndf = nav_resp.data
+            nav_out = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(ndf["date"]).dt.strftime("%Y-%m-%d"),
+                    "security_code": ndf["fund_code"].astype(str),
+                    "nav": pd.to_numeric(ndf["nav"], errors="coerce"),
+                    "iopv": pd.to_numeric(ndf.get("iopv"), errors="coerce"),
+                }
+            )
+            nav_out["known_at"] = _t_close_known_at(nav_out["trade_date"])
+            _write_parquet_atomic(nav_out, out_root / "nav_iopv.parquet")
+
+    write_etf_bundle_manifest(
+        out_root,
+        source_provider="qdata",
+        source_version="1.0.0",
+        price_basis=price_basis,
+    )
+    return out_root
+
+
+def _bundle_sort_key(bundle_dir: Path) -> str:
+    m = re.search(r"(\d{4}-\d{2}-\d{2}|\d{8})", bundle_dir.name)
+    if not m:
+        return bundle_dir.name
+    raw = m.group(1).replace("-", "")
+    return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+
+
+def _write_pointer_no_regress(pointer: Path, candidate: Path) -> None:
+    if pointer.exists():
+        current_text = pointer.read_text(encoding="utf-8").strip().splitlines()
+        if current_text:
+            current_path = Path(current_text[0].strip())
+            if _bundle_sort_key(current_path) > _bundle_sort_key(candidate):
+                return
+    _write_text_atomic(str(candidate) + "\n", pointer)
+
+
+def _merge_preserving_known_at(
+    old_df: pd.DataFrame,
+    new_df: pd.DataFrame,
+    *,
+    keys: list[str],
+) -> pd.DataFrame:
+    if old_df.empty:
+        return new_df.copy()
+    if new_df.empty:
+        return old_df.copy()
+    old_c = old_df.copy()
+    new_c = new_df.copy()
+    if "trade_date" in old_c.columns:
+        old_c["trade_date"] = pd.to_datetime(old_c["trade_date"]).dt.strftime("%Y-%m-%d")
+    if "trade_date" in new_c.columns:
+        new_c["trade_date"] = pd.to_datetime(new_c["trade_date"]).dt.strftime("%Y-%m-%d")
+    if "known_at" in old_c.columns and "known_at" in new_c.columns:
+        prior = old_c[[*keys, "known_at"]].drop_duplicates(subset=keys, keep="last")
+        new_c = new_c.merge(
+            prior.rename(columns={"known_at": "_prior_known_at"}), on=keys, how="left"
+        )
+        new_c["known_at"] = new_c["_prior_known_at"].combine_first(new_c["known_at"])
+        new_c = new_c.drop(columns=["_prior_known_at"])
+    merged = pd.concat([old_c, new_c], ignore_index=True)
+    return merged.drop_duplicates(subset=keys, keep="last").sort_values(keys).reset_index(drop=True)
+
+
+def update_etf_pit_bundle(
+    previous: str | Path,
+    output_root: str | Path,
+    target_date: str | date,
+    *,
+    pointer: str | Path | None = None,
+    lookback_days: int = 10,
+    backfill_start: str | date | None = None,
+    price_basis: str = "raw_with_adj_factor",
+    skip_nav: bool = True,
+    tencent_provider: TencentQuoteProvider | None = None,
+    eastmoney_provider: EastMoneyMarketProvider | None = None,
+) -> Path:
+    """Incrementally update an ETF PIT bundle, refreshing ETF + index/benchmark bars."""
+    prev_dir = Path(previous)
+    target_d = _parse_date(target_date)
+    dest_dir = Path(output_root) / f"bundle_{target_d.isoformat()}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    old_master = pd.read_parquet(prev_dir / "instrument_master.parquet")
+    old_market = pd.read_parquet(prev_dir / "etf_market_daily.parquet")
+    symbols = sorted(old_master["security_code"].astype(str).unique().tolist())
+
+    if backfill_start is not None:
+        fetch_start_d = _parse_date(backfill_start)
+    else:
+        fetch_start_d = (pd.Timestamp(target_d) - pd.Timedelta(days=lookback_days)).date()
+
+    tc = tencent_provider or TencentQuoteProvider()
+    em = eastmoney_provider or EastMoneyMarketProvider()
+
+    new_market = _fetch_etf_with_failover(
+        symbols,
+        fetch_start_d,
+        target_d,
+        price_basis=price_basis,
+        tencent=tc,
+        eastmoney=em,
+    )
+    merged_market = _merge_preserving_known_at(
+        old_market, new_market, keys=["trade_date", "security_code"]
+    )
+
+    _write_parquet_atomic(old_master, dest_dir / "instrument_master.parquet")
+    _write_parquet_atomic(merged_market, dest_dir / "etf_market_daily.parquet")
+
+    # Refresh index_market_daily & benchmark_returns if present in previous bundle
+    prev_idx_pq = prev_dir / "index_market_daily.parquet"
+    if prev_idx_pq.exists():
+        old_idx = pd.read_parquet(prev_idx_pq)
+        idx_codes = (
+            sorted(old_idx["security_code"].astype(str).unique().tolist())
+            if not old_idx.empty and "security_code" in old_idx.columns
+            else [DEFAULT_BENCHMARK_INDEX]
+        )
+        new_idx = _fetch_index_with_failover(
+            idx_codes, fetch_start_d, target_d, tencent=tc, eastmoney=em
+        )
+        merged_idx = _merge_preserving_known_at(
+            old_idx, new_idx, keys=["trade_date", "security_code"]
+        )
+        _write_parquet_atomic(merged_idx, dest_dir / "index_market_daily.parquet")
+        _write_parquet_atomic(
+            _build_benchmark_returns(merged_idx), dest_dir / "benchmark_returns.parquet"
+        )
+
+    # Carry forward all remaining optional tables from previous bundle
+    for stem in OPTIONAL_TABLES:
+        prev_pq = prev_dir / f"{stem}.parquet"
+        dest_pq = dest_dir / f"{stem}.parquet"
+        if prev_pq.exists() and not dest_pq.exists():
+            shutil.copy2(prev_pq, dest_pq)
+
+    if not skip_nav:
+        nav_resp = em.fetch(
+            ProviderRequest(
+                dataset="fund_nav",
+                instruments=tuple(symbols),
+                start=fetch_start_d,
+                end=target_d,
+            )
+        )
+        if not nav_resp.error and nav_resp.data is not None and not nav_resp.data.empty:
+            ndf = nav_resp.data
+            new_nav = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(ndf["date"]).dt.strftime("%Y-%m-%d"),
+                    "security_code": ndf["fund_code"].astype(str),
+                    "nav": pd.to_numeric(ndf["nav"], errors="coerce"),
+                    "iopv": pd.to_numeric(ndf.get("iopv"), errors="coerce"),
+                }
+            )
+            new_nav["known_at"] = _t_close_known_at(new_nav["trade_date"])
+            nav_path = dest_dir / "nav_iopv.parquet"
+            if nav_path.exists():
+                old_nav = pd.read_parquet(nav_path)
+                new_nav = _merge_preserving_known_at(
+                    old_nav, new_nav, keys=["trade_date", "security_code"]
+                )
+            _write_parquet_atomic(new_nav, nav_path)
+
+    write_etf_bundle_manifest(
+        dest_dir,
+        source_provider="qdata",
+        source_version="1.0.0",
+        price_basis=price_basis,
+    )
+    if pointer is not None:
+        _write_pointer_no_regress(Path(pointer), dest_dir)
+    return dest_dir
+
+
+def sync_macro_datasets_to_bundle(
+    bundle_dir: str | Path,
+    *,
+    start_date: str | date = "2015-01-01",
+    fx_only: bool = False,
+    skip_fx: bool = False,
+    fx_source: str = "auto",
+    expand_daily: bool = True,
+    proxy_code: str = "510300.SH",
+    index_code: str = "000300.SH",
+    refresh_manifest: bool = True,
+    refresh_manifest_only: bool = False,
+    macro_provider: MacroFreeProvider | None = None,
+) -> dict[str, int]:
+    """Sync Tier-2 macro/valuation/FX tables into an ETF PIT bundle directory."""
+    root = Path(bundle_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    written: dict[str, int] = {}
+
+    if refresh_manifest_only:
+        write_etf_bundle_manifest(root)
+        return written
+
+    start_d = _parse_date(start_date)
+    prov = macro_provider or MacroFreeProvider()
+
+    if not fx_only:
+        by_resp = prov.fetch(ProviderRequest(dataset="bond_yield", start=start_d))
+        if not by_resp.error and by_resp.data is not None and not by_resp.data.empty:
+            bdf = by_resp.data
+            out_by = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(bdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "cn_10y": pd.to_numeric(bdf.get("yield_cn_10y"), errors="coerce"),
+                    "us_10y": pd.to_numeric(bdf.get("yield_us_10y"), errors="coerce"),
+                    "cn_2y": pd.to_numeric(bdf.get("yield_cn_2y"), errors="coerce"),
+                    "us_2y": pd.to_numeric(bdf.get("yield_us_2y"), errors="coerce"),
+                }
+            ).dropna(subset=["trade_date"])
+            out_by["known_at"] = _conservative_t1_open_known_at(out_by["trade_date"])
+            _write_parquet_atomic(out_by, root / "macro_bond_yield.parquet")
+            written["macro_bond_yield"] = len(out_by)
+
+        iv_resp = prov.fetch(
+            ProviderRequest(dataset="index_valuation", instruments=(index_code,), start=start_d)
+        )
+        if not iv_resp.error and iv_resp.data is not None and not iv_resp.data.empty:
+            vdf = iv_resp.data
+            out_iv = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(vdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "index_code": vdf["index_code"].astype(str),
+                    "pe_ttm": pd.to_numeric(vdf.get("pe_ttm", vdf.get("pe")), errors="coerce"),
+                }
+            ).dropna(subset=["trade_date", "pe_ttm"])
+            etf_pq = root / "etf_market_daily.parquet"
+            if expand_daily and etf_pq.exists():
+                px_df = pd.read_parquet(etf_pq)
+                expanded = expand_monthly_valuation_to_daily(
+                    out_iv, px_df, proxy_code=proxy_code, index_code=index_code
+                )
+                expanded["trade_date"] = pd.to_datetime(expanded["trade_date"]).dt.strftime(
+                    "%Y-%m-%d"
+                )
+                out_iv = expanded
+            out_iv["known_at"] = _conservative_t1_open_known_at(out_iv["trade_date"])
+            _write_parquet_atomic(out_iv, root / "index_valuation.parquet")
+            written["index_valuation"] = len(out_iv)
+
+    if not skip_fx:
+        fx_resp = prov.fetch(
+            ProviderRequest(
+                dataset="currency_exchange_rate",
+                start=start_d,
+                parameters={"fx_source": fx_source},
+            )
+        )
+        if not fx_resp.error and fx_resp.data is not None and not fx_resp.data.empty:
+            fdf = fx_resp.data
+            out_fx = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(fdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "usdcny": pd.to_numeric(fdf["usd_cny"], errors="coerce"),
+                }
+            ).dropna(subset=["trade_date", "usdcny"])
+            out_fx["known_at"] = _conservative_t1_open_known_at(out_fx["trade_date"])
+            _write_parquet_atomic(out_fx, root / "macro_fx_usdcny.parquet")
+            written["macro_fx_usdcny"] = len(out_fx)
+
+    if refresh_manifest and (root / "etf_market_daily.parquet").exists():
+        write_etf_bundle_manifest(root)
+    return written
+
+
+def sync_orthogonal_datasets_to_bundle(
+    bundle_dir: str | Path,
+    *,
+    codes: list[str] | None = None,
+    start_date: str | date = "2018-01-01",
+    end_date: str | date | None = None,
+    token: str | None = None,
+    skip_options: bool = False,
+    include_macro: bool = False,
+    max_option_days: int = 40,
+    refresh_manifest: bool = True,
+    tushare_provider: TushareETFProvider | None = None,
+) -> dict[str, int]:
+    """Sync Tushare orthogonal ETF datasets (share flow, nav premium, option IV) into a bundle."""
+    root = Path(bundle_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    start_d = _parse_date(start_date)
+    end_d = _parse_date(end_date) if end_date is not None else date.today()
+    prov = tushare_provider or TushareETFProvider(token=token)
+
+    target_codes = list(codes or [])
+    if not target_codes and (root / "instrument_master.parquet").exists():
+        master = pd.read_parquet(root / "instrument_master.parquet")
+        target_codes = sorted(master["security_code"].astype(str).unique().tolist())
+
+    written: dict[str, int] = {}
+    existing_prices = (
+        pd.read_parquet(root / "etf_market_daily.parquet")
+        if (root / "etf_market_daily.parquet").exists()
+        else None
+    )
+
+    if target_codes:
+        sf_resp = prov.fetch(
+            ProviderRequest(
+                dataset="etf_share_flow",
+                instruments=tuple(target_codes),
+                start=start_d,
+                end=end_d,
+            )
+        )
+        if not sf_resp.error and sf_resp.data is not None and not sf_resp.data.empty:
+            sdf = sf_resp.data
+            out_sf = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(sdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "security_code": sdf["etf_code"].astype(str),
+                    "fd_share": pd.to_numeric(sdf["fd_share"], errors="coerce"),
+                }
+            )
+            out_sf["known_at"] = _conservative_t1_open_known_at(out_sf["trade_date"])
+            _write_parquet_atomic(out_sf, root / "etf_share_flow.parquet")
+            written["etf_share_flow"] = len(out_sf)
+
+        np_resp = prov.fetch(
+            ProviderRequest(
+                dataset="etf_nav_premium",
+                instruments=tuple(target_codes),
+                start=start_d,
+                end=end_d,
+                parameters={"existing_prices": existing_prices},
+            )
+        )
+        if not np_resp.error and np_resp.data is not None and not np_resp.data.empty:
+            ndf = np_resp.data
+            out_np = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(ndf["date"]).dt.strftime("%Y-%m-%d"),
+                    "security_code": ndf["etf_code"].astype(str),
+                    "unit_nav": pd.to_numeric(ndf["unit_nav"], errors="coerce"),
+                    "accum_nav": pd.to_numeric(ndf.get("accum_nav"), errors="coerce"),
+                    "close": pd.to_numeric(ndf.get("close"), errors="coerce"),
+                    "premium_rate": pd.to_numeric(ndf.get("premium_rate"), errors="coerce"),
+                    "ann_date": pd.to_datetime(ndf["ann_date"]).dt.strftime("%Y-%m-%d"),
+                }
+            )
+            out_np["known_at"] = _conservative_t1_open_known_at(out_np["ann_date"])
+            _write_parquet_atomic(out_np, root / "etf_nav_premium.parquet")
+            written["etf_nav_premium"] = len(out_np)
+
+    if not skip_options:
+        opt_resp = prov.fetch(
+            ProviderRequest(
+                dataset="etf_option_iv_surface",
+                start=start_d,
+                end=end_d,
+                parameters={"max_trade_dates": max_option_days},
+            )
+        )
+        if not opt_resp.error and opt_resp.data is not None and not opt_resp.data.empty:
+            odf = opt_resp.data
+            out_opt = odf.rename(columns={"date": "trade_date"}).copy()
+            out_opt["trade_date"] = pd.to_datetime(out_opt["trade_date"]).dt.strftime("%Y-%m-%d")
+            if "_source" in out_opt.columns:
+                out_opt = out_opt.drop(columns=["_source"])
+            out_opt["known_at"] = _conservative_t1_open_known_at(out_opt["trade_date"])
+            _write_parquet_atomic(out_opt, root / "etf_option_iv_surface.parquet")
+            written["etf_option_iv_surface"] = len(out_opt)
+
+    if include_macro:
+        by_resp = prov.fetch(ProviderRequest(dataset="bond_yield", start=start_d, end=end_d))
+        if not by_resp.error and by_resp.data is not None and not by_resp.data.empty:
+            bdf = by_resp.data
+            out_by = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(bdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "cn_10y": pd.to_numeric(bdf.get("yield_cn_10y"), errors="coerce"),
+                    "us_10y": pd.to_numeric(bdf.get("yield_us_10y"), errors="coerce"),
+                }
+            ).dropna(subset=["trade_date"])
+            out_by["known_at"] = _conservative_t1_open_known_at(out_by["trade_date"])
+            _write_parquet_atomic(out_by, root / "macro_bond_yield.parquet")
+            written["macro_bond_yield"] = len(out_by)
+
+        iv_resp = prov.fetch(
+            ProviderRequest(
+                dataset="index_valuation",
+                instruments=(DEFAULT_BENCHMARK_INDEX,),
+                start=start_d,
+                end=end_d,
+            )
+        )
+        if not iv_resp.error and iv_resp.data is not None and not iv_resp.data.empty:
+            vdf = iv_resp.data
+            out_iv = pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(vdf["date"]).dt.strftime("%Y-%m-%d"),
+                    "index_code": vdf["index_code"].astype(str),
+                    "pe_ttm": pd.to_numeric(vdf.get("pe_ttm", vdf.get("pe")), errors="coerce"),
+                }
+            ).dropna(subset=["trade_date", "pe_ttm"])
+            out_iv["known_at"] = _conservative_t1_open_known_at(out_iv["trade_date"])
+            _write_parquet_atomic(out_iv, root / "index_valuation.parquet")
+            written["index_valuation"] = len(out_iv)
+
+    if refresh_manifest and (root / "etf_market_daily.parquet").exists():
+        write_etf_bundle_manifest(root)
+    return written
+
+
+def build_historical_pit_bundle(source: str | Path, destination: str | Path) -> Path:
+    """Build an immutable engineering-only historical publication-time PIT bundle."""
+    src_dir = Path(source)
+    dst_dir = Path(destination)
+    if dst_dir.exists() and any(dst_dir.iterdir()):
+        raise FileExistsError(
+            f"Destination bundle directory already exists and is non-empty: {dst_dir}"
+        )
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    for pq in sorted(src_dir.glob("*.parquet")):
+        df = pd.read_parquet(pq)
+        if pq.stem == "etf_market_daily" and "trade_date" in df.columns:
+            df = df.copy()
+            df["known_at"] = _t_close_known_at(df["trade_date"])
+        _write_parquet_atomic(df, dst_dir / pq.name)
+
+    write_etf_bundle_manifest(
+        dst_dir,
+        source_provider="qdata_historical_pit",
+        source_version="1.0.0",
+        extra_metadata={"engineering_historical_pit": True},
+    )
+    return dst_dir
