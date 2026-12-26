@@ -83,3 +83,39 @@ def test_adjustment_is_a_pure_function_of_prices_and_factors():
     second, anchor2 = apply_adjustment(prices, factors, "qfq")
     pd.testing.assert_frame_equal(first, second)
     assert anchor == anchor2 == "2025-01-03"
+
+
+def test_hfq_is_strictly_causal_and_unaffected_by_future_splits(tmp_path):
+    _publish(tmp_path)
+    result = open_client(tmp_path).query(
+        DataQuery(
+            "stock_daily",
+            instruments=("000001",),
+            start="2025-01-02",
+            end="2025-01-02",
+            columns=("symbol", "date", "close"),
+            adjustment="hfq",
+        )
+    )
+    assert result.status is ResultStatus.COMPLETE
+    assert result.data["close"].tolist() == [10.0]
+    assert result.provenance.algorithm_version.endswith("anchor=2025-01-02")
+    assert "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END" not in {w.code for w in result.warnings}
+
+
+def test_qfq_without_knowledge_time_warns_when_snapshot_anchor_ahead_of_end(tmp_path):
+    _publish(tmp_path)
+    result = open_client(tmp_path).query(
+        DataQuery(
+            "stock_daily",
+            instruments=("000001",),
+            start="2025-01-02",
+            end="2025-01-02",
+            columns=("symbol", "date", "close"),
+            adjustment="qfq",
+        )
+    )
+    assert result.status is ResultStatus.COMPLETE
+    assert result.data["close"].tolist() == [5.0]
+    assert result.provenance.algorithm_version.endswith("anchor=2025-01-03")
+    assert "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END" in {w.code for w in result.warnings}

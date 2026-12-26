@@ -305,7 +305,18 @@ class DataClient:
                 "ADJ_FACTOR_UNUSABLE",
                 f"{policy.factor_dataset} has no usable factor column for this result",
             )
-        return adjusted, f"qdata.adjustment.v1:{query.adjustment}:anchor={anchor}", None
+        warning: DataWarning | None = None
+        if (
+            query.adjustment == "qfq"
+            and query.end is not None
+            and pd.Timestamp(anchor) > pd.Timestamp(query.end)
+        ):
+            warning = DataWarning(
+                "QFQ_SNAPSHOT_ANCHOR_AHEAD_OF_END",
+                f"qfq anchored on snapshot max date {anchor} (> query.end={_day(query.end)}); "
+                "use adjustment='hfq' for strictly causal PIT research",
+            )
+        return adjusted, f"qdata.adjustment.v1:{query.adjustment}:anchor={anchor}", warning
 
     @staticmethod
     def _project(frame: pd.DataFrame, requested: list[str]) -> pd.DataFrame:
