@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-
-from kernel_fixtures import binding, service_with
+from kernel_fixtures import service_with
 
 from qdata.api import DataQuery, InvalidQueryError, ResultStatus, open_client
 from qdata.contracts import DEFAULT_CONTRACTS

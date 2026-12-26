@@ -1,3 +1,5 @@
+> **v2.0.0 已完成全量收敛（2026-12-25）**：旧版迁移代码（`core/`、`data/`、`data_download/`、`data_quality/`、`schemas/` 等 ~49.3k 行）已归档至 tag `archive/v1-legacy-monolith` 并从 `main` 移除；`src/qdata/` 已收敛为 55 个文件 / ~9.1k 行统一内核。已落地相对路径化（B1）、粗粒度年/月/日分区与日历级覆盖校验（B2）、Manifest-First 零 DuckDB 只读降级与原子 `snapshots/CURRENT`（B3）、原生 `TushareProvider`（B4）、纯 v2 `scripts/routine_update.py` + 向后兼容 `export-legacy`，以及全仓无豁免 `ruff` + `mypy` CI。以下保留 2026-09-14 v1 通电历史记录。
+
 # v1 内核状态（2026-09-14）
 
 本文记录 v1 内核通电这一轮做了什么、验证证据是什么、以及还差什么。

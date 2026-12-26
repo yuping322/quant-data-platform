@@ -11,8 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-
-from kernel_fixtures import TRADING_DAYS, daily_frame, publish_daily
+from kernel_fixtures import TRADING_DAYS, publish_daily
 
 from qdata.api import DataQuery, ResultStatus, open_client
 from qdata.catalog import Catalog

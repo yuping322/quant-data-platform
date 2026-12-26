@@ -11,7 +11,6 @@ import socket
 import sys
 
 import pytest
-
 from kernel_fixtures import TRADING_DAYS, publish_daily
 
 from qdata.api import DataQuery, open_client

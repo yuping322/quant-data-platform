@@ -211,7 +211,7 @@ class TushareHTTPClient:
     ) -> pd.DataFrame:
         if not self.token and self._http_post is None:
             raise ValueError("TUSHARE_TOKEN is required for TushareHTTPClient")
-        payload = {
+        payload: dict[str, Any] = {
             "api_name": api_name,
             "token": self.token,
             "params": params or {},

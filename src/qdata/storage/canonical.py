@@ -20,7 +20,7 @@ from typing import Any
 
 import pandas as pd
 
-from qdata.core.store.parquet import write_atomic_parquet
+from ._parquet import write_atomic_parquet
 
 # A version directory is only trustworthy when this file is present; it is
 # written last inside the staging directory, before the directory is renamed
@@ -59,6 +59,31 @@ class CanonicalStore:
         if not read_only:
             self.canonical.mkdir(parents=True, exist_ok=True)
             self.staging.mkdir(parents=True, exist_ok=True)
+
+    def to_relative_path(self, path: str | Path) -> str:
+        """Convert a path under ``self.root`` to a portable POSIX relative path."""
+        candidate = Path(path)
+        try:
+            return candidate.resolve().relative_to(self.root.resolve()).as_posix()
+        except ValueError:
+            normalized = str(path).replace("\\", "/")
+            marker = "/canonical/"
+            if marker in normalized:
+                return f"canonical/{normalized.split(marker, 1)[1]}"
+            return str(path)
+
+    def resolve_path(self, path: str | Path) -> Path:
+        """Resolve a stored relative (or moved absolute) path against ``self.root``."""
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            return self.root / candidate
+        if candidate.exists():
+            return candidate
+        normalized = str(path).replace("\\", "/")
+        marker = "/canonical/"
+        if marker in normalized:
+            return self.root / "canonical" / normalized.split(marker, 1)[1]
+        return candidate
 
     @staticmethod
     def _checksum(path: Path) -> str:
@@ -128,6 +153,7 @@ class CanonicalStore:
                 return {
                     "version_id": version_id,
                     "path": str(final),
+                    "rel_path": self.to_relative_path(final),
                     "data_path": str(final / "data.parquet"),
                     "checksum": checksum,
                     "materialization_id": materialization_id,
@@ -167,6 +193,7 @@ class CanonicalStore:
                 return {
                     "version_id": version_id,
                     "path": str(final),
+                    "rel_path": self.to_relative_path(final),
                     "data_path": str(final / "data.parquet"),
                     "checksum": checksum,
                     "materialization_id": materialization_id,
@@ -181,6 +208,7 @@ class CanonicalStore:
                     return {
                         "version_id": version_id,
                         "path": str(final),
+                        "rel_path": self.to_relative_path(final),
                         "data_path": str(final / "data.parquet"),
                         "checksum": checksum,
                         "materialization_id": materialization_id,
@@ -194,6 +222,7 @@ class CanonicalStore:
         return {
             "version_id": version_id,
             "path": str(final),
+            "rel_path": self.to_relative_path(final),
             "data_path": str(final / "data.parquet"),
             "checksum": checksum,
             "materialization_id": materialization_id,
@@ -211,7 +240,7 @@ class CanonicalStore:
         frames: list[pd.DataFrame] = []
         missing: list[str] = []
         for path in paths:
-            version_dir = Path(path)
+            version_dir = self.resolve_path(path)
             data_file = version_dir / "data.parquet" if version_dir.is_dir() else version_dir
             if not data_file.exists() or (version_dir.is_dir() and not self.is_complete(version_dir)):
                 missing.append(str(version_dir))
@@ -236,8 +265,9 @@ class CanonicalStore:
 
     def verify(self, version_dir: str | Path) -> None:
         """Raise when a directory the catalog points at is not a published version."""
-        if not self.is_complete(version_dir):
-            raise IncompleteVersionError(f"{version_dir} is not a committed version directory")
+        resolved = self.resolve_path(version_dir)
+        if not self.is_complete(resolved):
+            raise IncompleteVersionError(f"{resolved} is not a committed version directory")
 
     def gc_staging(self) -> list[str]:
         """Remove staging directories left behind by crashed writers."""

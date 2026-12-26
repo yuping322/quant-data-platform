@@ -46,7 +46,7 @@ class RawArtifactStore:
         base = self.root / f"source={source_id}" / f"dataset={dataset}" / f"request_id={request_id}"
         base.mkdir(parents=True, exist_ok=True)
         if isinstance(response, pd.DataFrame):
-            from qdata.core.store.parquet import write_atomic_parquet
+            from qdata.storage._parquet import write_atomic_parquet
 
             payload = base / f"attempt={attempt_id}.parquet"
             write_atomic_parquet(response, payload)
@@ -65,6 +65,10 @@ class RawArtifactStore:
             schema = "bytes"
         digest = hashlib.sha256(payload.read_bytes()).hexdigest()
         observed_at = datetime.now(timezone.utc).isoformat()
+        try:
+            stored_path = payload.resolve().relative_to(self.root.parent.resolve()).as_posix()
+        except ValueError:
+            stored_path = str(payload)
         manifest = {
             "artifact_id": uuid.uuid4().hex,
             "request_id": request_id,
@@ -73,7 +77,7 @@ class RawArtifactStore:
             "dataset": dataset,
             "endpoint": endpoint,
             "request_params": redact(request_params or {}),
-            "path": str(payload),
+            "path": stored_path,
             "row_count": row_count,
             "byte_size": payload.stat().st_size,
             "sha256": digest,
@@ -88,7 +92,7 @@ class RawArtifactStore:
         )
         return manifest
 
-    def gc(self, *, catalog=None, now: datetime | None = None, retention_days: int = 90) -> list[str]:
+    def gc(self, *, catalog: Any = None, now: datetime | None = None, retention_days: int = 90) -> list[str]:
         """Remove unreferenced ordinary artifacts older than the retention window."""
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
         removed: list[str] = []
@@ -105,7 +109,8 @@ class RawArtifactStore:
                 # not garbage: without it that snapshot stops being rebuildable.
                 if catalog is not None and catalog.is_raw_pinned(artifact_id):
                     continue
-                data_path = Path(payload["path"])
+                raw_path = Path(payload["path"])
+                data_path = raw_path if raw_path.is_absolute() else (self.root.parent / raw_path)
                 for path in (manifest_path, data_path):
                     if path.exists():
                         path.unlink()

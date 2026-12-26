@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quant-data-platform"
-version = "1.0.1"
-description = "Standalone data acquisition, normalization, storage, and quality layer for quantitative research"
+version = "2.0.0"
+description = "Unified, portable, PIT-safe data platform for quantitative research"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -13,17 +13,8 @@ dependencies = [
     "numpy>=1.23.0",
     "pyarrow>=14.0.0",
     "duckdb>=1.5.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.0.0",
-    "python-dotenv>=1.0.0",
     "pyyaml>=6.0.0",
-    "pytz>=2024.0",
-    "httpx>=0.27.0",
-    # Imported at module scope by the migrated downloader and adapters, so the
-    # package does not import without them.  They are not used by the v1 read
-    # path -- tests/api/test_read_path_isolation.py keeps that true.
     "requests>=2.31.0",
-    "urllib3>=2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -48,11 +39,7 @@ where = ["src"]
 include = ["qdata*"]
 
 [tool.setuptools.package-data]
-"qdata.core" = ["*.txt"]
-"qdata.data" = ["*.yaml", "*.yml", "*.json", "*.md"]
-"qdata.data.news" = ["*.yaml", "*.yml", "*.json"]
-"qdata.data.news.scorers" = ["*.yaml", "*.yml", "*.json"]
-"qdata.schemas" = ["*.yaml", "*.yml", "*.json"]
+"qdata.contracts" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -63,16 +50,10 @@ markers = [
 ]
 
 [tool.ruff]
-# The repo declared 88 but nothing enforced it, and neither the migrated code nor
-# the v1 kernel was ever written to it.  110 is the width the codebase actually
-# uses; it is enforced from here on rather than left aspirational.
 line-length = 110
 target-version = "py310"
 
 [tool.ruff.lint]
-# Pinned explicitly.  Relying on ruff's implicit defaults meant a different ruff
-# build could select a different rule set, which is exactly how CI went red on
-# code that linted clean locally.
 select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]

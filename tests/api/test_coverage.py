@@ -7,7 +7,6 @@ no way to tell a full answer from a gap-ridden one.
 from __future__ import annotations
 
 import pytest
-
 from kernel_fixtures import TRADING_DAYS, calendar_frame, daily_frame, publish_daily, service_with
 
 from qdata.api import DataQuery, ResultStatus, open_client

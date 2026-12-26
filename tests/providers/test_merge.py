@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pandas as pd
-
 from kernel_fixtures import binding
 
 from qdata.providers import FieldState, merge_sources
@@ -36,7 +35,7 @@ def test_supplement_fills_holes_but_never_overwrites():
     result = merge_sources(
         [(auth, _frame(close=[10.0, None])), (supp, _frame(close=[99.0, 20.0]))], PK
     )
-    values = dict(zip(result.data["symbol"], result.data["close"]))
+    values = dict(zip(result.data["symbol"], result.data["close"], strict=False))
     assert values["A"] == 10.0, "the authoritative value must survive"
     assert values["B"] == 20.0, "the hole must be filled"
 

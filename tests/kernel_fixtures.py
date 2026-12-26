@@ -5,7 +5,7 @@ exercise a shortcut that production does not have.
 """
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import pandas as pd
 
@@ -16,7 +16,9 @@ from qdata.providers import FrameProvider, ProviderBinding, ProviderRegistry
 TRADING_DAYS = ("2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07")
 
 
-def binding(dataset: str, source_id: str, *, role: str = "authoritative", priority: int = 10) -> ProviderBinding:
+def binding(
+    dataset: str, source_id: str, *, role: str = "authoritative", priority: int = 10
+) -> ProviderBinding:
     contract = DEFAULT_CONTRACTS.get(dataset)
     return ProviderBinding(
         source_id=source_id,
@@ -55,13 +57,20 @@ def calendar_frame(days: Sequence[str] = TRADING_DAYS, fetch_date: str = "2025-0
     )
 
 
-def adj_factor_frame(day: str, symbols: Sequence[str] = ("000001", "600000"), factor: float = 1.0) -> pd.DataFrame:
+def adj_factor_frame(
+    day: str, symbols: Sequence[str] = ("000001", "600000"), factor: float = 1.0
+) -> pd.DataFrame:
     return pd.DataFrame(
         {"symbol": list(symbols), "date": [day] * len(symbols), "adj_factor": [factor] * len(symbols)}
     )
 
 
-def service_with(root, frames: dict[str, dict[str, pd.DataFrame]], *, roles: dict[str, str] | None = None) -> IngestionService:
+def service_with(
+    root,
+    frames: dict[str, dict[str, pd.DataFrame]],
+    *,
+    roles: dict[str, str] | None = None,
+) -> IngestionService:
     """Build an ingestion service whose sources are in-memory fixtures."""
     registry = ProviderRegistry()
     bindings = []
@@ -78,7 +87,13 @@ def service_with(root, frames: dict[str, dict[str, pd.DataFrame]], *, roles: dic
     return service
 
 
-def publish_daily(root, days: Sequence[str] = TRADING_DAYS, *, with_calendar: bool = True, source_id: str = "fixture.daily"):
+def publish_daily(
+    root,
+    days: Sequence[str] = TRADING_DAYS,
+    *,
+    with_calendar: bool = True,
+    source_id: str = "fixture.daily",
+):
     """Publish stock_daily (and optionally the calendar) for the given days."""
     # Reference data first: the daily planner uses the calendar to decide which
     # days it is even supposed to fetch.

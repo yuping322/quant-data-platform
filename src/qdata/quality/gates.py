@@ -95,12 +95,18 @@ def publish_gate(
     previous: pd.DataFrame | None = None,
     *,
     max_row_change: float = 1.0,
+    allow_growth: bool = False,
 ) -> GateResult:
     old = len(previous) if previous is not None else 0
     change = abs(len(current) - old) / old if old else 0.0
     reasons_list: list[str] = []
     if previous is not None and old > 0 and len(current) == 0:
         reasons_list.append("complete row wipeout (previous had rows, current is empty)")
+    elif allow_growth:
+        if previous is not None and old > 0 and len(current) < old:
+            shrink = (old - len(current)) / old
+            if shrink > max_row_change:
+                reasons_list.append("row count shrinkage exceeds threshold")
     elif previous is not None and change > max_row_change:
         reasons_list.append("row count change exceeds threshold")
     reasons = tuple(reasons_list)

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
-from qdata.core.market_rules import market_prefix
+from qdata.contracts.market_rules import market_prefix
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "

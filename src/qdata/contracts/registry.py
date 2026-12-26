@@ -1,9 +1,15 @@
+"""Declarative contract registry backed by ``builtin_tables.json`` (zero legacy dependency)."""
+
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
+from pathlib import Path
 
-from .models import DatasetContract, contract_from_cache_table
+from .models import DatasetContract, contract_from_spec
 from .overlay import apply_overlay
+
+_BUILTIN_TABLES_PATH = Path(__file__).with_name("builtin_tables.json")
 
 
 class ContractRegistry:
@@ -11,15 +17,15 @@ class ContractRegistry:
         self._contracts = {c.name: c for c in contracts}
 
     @classmethod
-    def from_legacy_tables(cls) -> ContractRegistry:
-        # Importing schemas is intentionally allowed; it has no provider/network side effects.
-        from qdata.schemas import TABLES
+    def from_builtin(cls, path: Path | None = None) -> ContractRegistry:
+        """Load the canonical built-in table contracts and apply curated semantics."""
+        specs = json.loads((path or _BUILTIN_TABLES_PATH).read_text(encoding="utf-8"))
+        return cls(apply_overlay(contract_from_spec(spec)) for spec in specs)
 
-        # Mechanical projection first, curated semantics on top; the overlay
-        # never adds a field the legacy table does not have.
-        return cls(
-            apply_overlay(contract_from_cache_table(t)) for t in TABLES.list_all().values()
-        )
+    @classmethod
+    def from_legacy_tables(cls) -> ContractRegistry:
+        """Compatibility alias for :meth:`from_builtin`."""
+        return cls.from_builtin()
 
     def register(self, contract: DatasetContract) -> None:
         self._contracts[contract.name] = contract
@@ -37,5 +43,5 @@ class ContractRegistry:
         return len(self._contracts)
 
 
-DEFAULT_CONTRACTS = ContractRegistry.from_legacy_tables()
+DEFAULT_CONTRACTS = ContractRegistry.from_builtin()
 __all__ = ["DEFAULT_CONTRACTS", "ContractRegistry"]

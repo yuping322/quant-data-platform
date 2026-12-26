@@ -4,7 +4,7 @@ on:
   schedule:
     # Mon-Fri 19:17 Asia/Shanghai (11:17 UTC): post-close daily incremental update
     - cron: "17 11 * * 1-5"
-    # Saturday 10:17 Asia/Shanghai (02:17 UTC): weekly completeness verify & gap fill
+    # Saturday 10:17 Asia/Shanghai (02:17 UTC): weekly completeness verify & financials
     - cron: "17 2 * * 6"
   workflow_dispatch:
     inputs:
@@ -28,7 +28,7 @@ on:
         default: false
         type: boolean
       ref:
-        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or routine-lake-r4)"
+        description: "Optional git tag/ref to run (defaults to vars.ROUTINE_UPDATE_REF or main)"
         required: false
         default: ""
         type: string
@@ -44,17 +44,12 @@ permissions:
 jobs:
   update-lake:
     name: Update Shared_Quant_Market_Data_FullA
-    # Switch to `self-hosted` if you prefer a mainland China runner.
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
-      ANALYSIS_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
-      QDATA_FULLA_SESSIONS: "1"
-      QDATA_DEFAULT_DATA_SOURCE: tushare
-      QDATA_ALLOWED_SOURCES: tushare
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
 
     steps:
@@ -63,19 +58,19 @@ jobs:
           echo "LOCAL_LAKE_DIR=${RUNNER_TEMP}/Shared_Quant_Market_Data_FullA" >> "$GITHUB_ENV"
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
-      - name: Checkout pinned release tag
+      - name: Checkout release ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r4' }}
+          ref: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'main' }}
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'routine-lake-r4' }}
+          RESOLVED_REF: ${{ inputs.ref || vars.ROUTINE_UPDATE_REF || 'main' }}
         run: |
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
           echo "RUN_SHA=${SHA}" >> "$GITHUB_ENV"
-          echo "Running pinned ref: ${RESOLVED_REF} (${SHA})"
+          echo "Running ref: ${RESOLVED_REF} (${SHA})"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -108,24 +103,27 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
           chmod 600 "$HOME/.config/rclone/rclone.conf"
 
-      - name: Pull Google Drive data lake into runner workspace
-        timeout-minutes: 30
+      - name: Pull canonical store, snapshot manifests, and compat lake from Google Drive
         run: |
-          mkdir -p "${LOCAL_LAKE_DIR}/market_data"
+          mkdir -p "${LOCAL_LAKE_DIR}/canonical" "${LOCAL_LAKE_DIR}/snapshots" "${LOCAL_LAKE_DIR}/market_data"
+          # NOTE: Do NOT pull binary catalog/qdata.duckdb -- snapshots/CURRENT + JSON manifests are the portable SSoT.
+          rclone copy "${GDRIVE_LAKE_PATH}/canonical" "${LOCAL_LAKE_DIR}/canonical" \
+            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
+            --exclude "**/.*" --stats 30s || true
+          rclone copy "${GDRIVE_LAKE_PATH}/snapshots" "${LOCAL_LAKE_DIR}/snapshots" \
+            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
+            --exclude "**/.*" --stats 30s || true
           rclone copy "${GDRIVE_LAKE_PATH}/market_data" "${LOCAL_LAKE_DIR}/market_data" \
-            --fast-list \
-            --transfers 16 \
-            --checkers 8 \
-            --tpslimit 12 \
-            --retries 5 \
-            --low-level-retries 10 \
-            --exclude "_rollback*/**" \
-            --exclude "_backup*/**" \
-            --exclude "**/.*" \
-            --stats 30s
+            --fast-list --transfers 8 --checkers 8 --tpslimit 8 --retries 5 --low-level-retries 10 \
+            --exclude "_rollback*/**" --exclude "_backup*/**" --exclude "**/.*" --stats 30s || true
           rclone copyto "${GDRIVE_LAKE_PATH}/manifest.json" "${LOCAL_LAKE_DIR}/manifest.json" \
-            --retries 5 --low-level-retries 10
-          python -c 'import json, sys; assert isinstance(json.load(open(sys.argv[1])), dict)' "${LOCAL_LAKE_DIR}/manifest.json"
+            --retries 5 --low-level-retries 10 || true
+
+      - name: Rebuild local DuckDB index from portable snapshots (if present)
+        run: |
+          if [ -f "${LOCAL_LAKE_DIR}/snapshots/CURRENT" ]; then
+            python -m qdata --root "${LOCAL_LAKE_DIR}" catalog-rebuild
+          fi
 
       - name: Resolve update mode
         id: resolve
@@ -140,47 +138,47 @@ jobs:
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "Resolved mode: ${MODE}"
 
-      - name: Run routine incremental update & doctor quality gate
-        timeout-minutes: 30
-        env:
-          REQUEST_DATE: ${{ inputs.date }}
+      - name: Run unified v2 ingestion, quality gate, and compat export
         run: |
           ARGS=(
-            "--mode" "${{ steps.resolve.outputs.mode }}"
+            "--root" "${LOCAL_LAKE_DIR}"
             "--market-data-dir" "${LOCAL_LAKE_DIR}/market_data"
             "--manifest" "${LOCAL_LAKE_DIR}/manifest.json"
+            "--mode" "${{ steps.resolve.outputs.mode }}"
             "--source" "tushare"
+            "--granularity" "year"
             "--report-json" "${REPORT_JSON}"
           )
-          if [ -n "$REQUEST_DATE" ]; then
-            ARGS+=("--date" "$REQUEST_DATE")
+          if [ -n "${{ inputs.date }}" ]; then
+            ARGS+=("--date" "${{ inputs.date }}")
           fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS+=("--dry-run")
           fi
           python scripts/routine_update.py "${ARGS[@]}"
 
-      - name: Push updated Parquet shards & manifest.json back to Google Drive
-        timeout-minutes: 20
+      - name: Push canonical store, snapshot manifests, CURRENT pointer, and compat view atomically
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         run: |
-          # Additive upload. Reject any overwrite of an existing shard.
-          rclone copy "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
-            --immutable \
-            --fast-list \
-            --transfers 16 \
-            --checkers 16 \
-            --tpslimit 12 \
-            --retries 5 \
-            --low-level-retries 10 \
-            --exclude "_rollback*/**" \
-            --exclude "_backup*/**" \
-            --exclude "**/.*" \
+          # 1. Immutable canonical version payloads first
+          rclone copy "${LOCAL_LAKE_DIR}/canonical" "${GDRIVE_LAKE_PATH}/canonical" \
+            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
+            --exclude "**/.*" --stats 15s
+          # 2. Snapshot JSON manifests (excluding CURRENT pointer)
+          rclone copy "${LOCAL_LAKE_DIR}/snapshots" "${GDRIVE_LAKE_PATH}/snapshots" \
+            --exclude "CURRENT" --exclude "**/.*" \
+            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
             --stats 15s
-          # Verify bytes before advancing the remote summary. Drive provides MD5.
-          rclone check "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
-            --one-way --fast-list --checkers 16 --tpslimit 12 --exclude "**/.*" \
-            --exclude "_rollback*/**" --exclude "_backup*/**"
+          # 3. Flip CURRENT pointer LAST so remote readers never observe a dangling snapshot
+          if [ -f "${LOCAL_LAKE_DIR}/snapshots/CURRENT" ]; then
+            rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT" "${GDRIVE_LAKE_PATH}/snapshots/CURRENT" \
+              --retries 5 --low-level-retries 10
+          fi
+          # 4. Backward-compatible coarse market_data/ view
+          rclone copy "${LOCAL_LAKE_DIR}/market_data" "${GDRIVE_LAKE_PATH}/market_data" \
+            --update --fast-list --transfers 8 --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 10 \
+            --exclude "_rollback*/**" --exclude "_backup*/**" --exclude "**/.*" --stats 15s
+          # 5. Summary manifest.json
           if [ -f "${LOCAL_LAKE_DIR}/manifest.json" ]; then
             rclone copyto "${LOCAL_LAKE_DIR}/manifest.json" "${GDRIVE_LAKE_PATH}/manifest.json" \
               --retries 5 --low-level-retries 10

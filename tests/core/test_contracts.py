@@ -64,10 +64,10 @@ def test_partition_spec_is_always_a_real_field():
 
 
 def test_overlay_never_invents_a_field():
-    for name, field_annotations in FIELD_METADATA.items():
+    for name, field_meta in FIELD_METADATA.items():
         contract = DEFAULT_CONTRACTS.get_or_none(name)
         assert contract is not None, f"overlay describes unknown dataset {name}"
-        unknown = set(field_annotations) - set(contract.field_names)
+        unknown = set(field_meta) - set(contract.field_names)
         assert not unknown, f"{name} overlay describes non-existent fields: {sorted(unknown)}"
 
 

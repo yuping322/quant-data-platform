@@ -1,26 +1,32 @@
-"""One-shot legacy Parquet migration into an immutable qdata v1 root.
+"""Legacy Parquet migration into an immutable, portable qdata canonical root.
 
 Legacy partitions carry no provenance: nobody recorded which source supplied
 which cell.  Rather than guess, every migrated field is stamped
 ``UNKNOWN_LEGACY`` so a later run can tell "we know this came from Tushare" apart
 from "this predates provenance".
 """
+
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
 from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
-from qdata.core.store.parquet import is_valid_parquet_file
 from qdata.ingestion import Materializer
-from qdata.providers import FieldState, legacy_bindings
+from qdata.providers import FieldState, default_bindings
 from qdata.quality import QualityLedger, contract_gate, dataset_gate
+from qdata.storage._parquet import is_valid_parquet_file
 
 LEGACY_SOURCE_ID = "legacy.parquet.import"
+MIGRATION_STATE_FILENAME = ".migration_state.json"
 
 
 @dataclass
@@ -31,6 +37,7 @@ class MigrationReport:
     quarantine: list[str] = field(default_factory=list)
     snapshot_id: str | None = None
     dry_run: bool = False
+    skipped_files: int = 0
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -39,6 +46,7 @@ class MigrationReport:
             "snapshot_id": self.snapshot_id,
             "dry_run": self.dry_run,
             "datasets": self.datasets,
+            "skipped_files": self.skipped_files,
             "quarantined": len(self.quarantine),
             "quarantine_sample": self.quarantine[:20],
         }
@@ -49,10 +57,10 @@ def _dataset_of(path: Path, registry: ContractRegistry) -> str | None:
     for part in path.parts:
         for prefix in ("table=", "dataset="):
             if part.startswith(prefix):
-                return part[len(prefix):]
+                return part[len(prefix) :]
     if registry.get_or_none(path.stem) is not None:
         return path.stem
-    # analysis_v2 laid tables out as <root>/<layer>/<table>/<partition>/file.parquet
+    # Legacy layout: <root>/<layer>/<table>/<partition>/file.parquet
     for part in reversed(path.parts[:-1]):
         if registry.get_or_none(part) is not None:
             return part
@@ -60,21 +68,44 @@ def _dataset_of(path: Path, registry: ContractRegistry) -> str | None:
 
 
 def _partition_from_path(path: Path, partition_field: str | None) -> str | None:
-    """Read a Hive-style partition value when legacy files omit the column.
-
-    The original cache wrote the partition into the directory name for some
-    tables (for example ``stock_valuation/date=2026-08-13``), while newer
-    exports also include it in the parquet rows.  The directory is the only
-    reliable value for the former shape, so use it to restore the canonical
-    partition column before contract validation.
-    """
+    """Read a Hive-style partition value when legacy files omit the column."""
     if not partition_field:
         return None
     marker = f"{partition_field}="
     for part in reversed(path.parts[:-1]):
         if part.startswith(marker):
-            return part[len(marker):]
+            return part[len(marker) :]
     return None
+
+
+def _bucket_partition(value: str, granularity: str) -> str:
+    if granularity == "year" and len(value) >= 4 and value[:4].isdigit():
+        return value[:4]
+    if granularity == "month" and len(value) >= 7 and value[:4].isdigit():
+        return value[:7]
+    return value
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _save_state_atomic(path: Path, state: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".migration_state_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, sort_keys=True, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def migrate_legacy(
@@ -85,6 +116,8 @@ def migrate_legacy(
     publish: bool = True,
     dry_run: bool = False,
     run_id: str = "legacy-import",
+    granularity: Literal["day", "month", "year"] = "day",
+    incremental: bool = False,
 ) -> MigrationReport:
     source, destination = Path(source_root), Path(destination_root)
     registry = contracts or DEFAULT_CONTRACTS
@@ -92,8 +125,15 @@ def migrate_legacy(
     if not source.exists():
         raise FileNotFoundError(str(source))
 
+    files = sorted(
+        p
+        for p in source.rglob("*.parquet")
+        if not any(part.startswith(".") or part.startswith("_") for part in p.relative_to(source).parts)
+        and is_valid_parquet_file(p)
+    )
+
     if dry_run:
-        for path in sorted(p for p in source.rglob("*.parquet") if is_valid_parquet_file(p)):
+        for path in files:
             dataset = _dataset_of(path, registry)
             if dataset is None:
                 report.quarantine.append(f"{path}: no matching contract")
@@ -108,15 +148,36 @@ def migrate_legacy(
     with catalog.batch():
         for contract in registry.list():
             catalog.register_contract(contract)
-        for binding in legacy_bindings():
+        for binding in default_bindings():
             catalog.register_source(binding)
 
+    state_path = destination / "catalog" / MIGRATION_STATE_FILENAME
+    prev_state: dict[str, str] = {}
+    if incremental and state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_state = {str(k): str(v) for k, v in loaded.items()}
+        except (OSError, ValueError):
+            prev_state = {}
+    new_state = dict(prev_state)
+
+    # For coarse granularity, accumulate frames per (dataset, bucket) so multiple
+    # files belonging to the same year/month coalesce into one immutable version.
+    bucket_frames: dict[tuple[str, str], list[tuple[Path, pd.DataFrame]]] = {}
     snapshot_parts: list[dict[str, str]] = []
-    for path in sorted(p for p in source.rglob("*.parquet") if is_valid_parquet_file(p)):
+
+    for path in files:
         dataset = _dataset_of(path, registry)
         if dataset is None:
             report.quarantine.append(f"{path}: no matching contract")
             continue
+        rel_key = path.relative_to(source).as_posix()
+        file_hash = _file_sha256(path) if incremental else ""
+        if incremental and prev_state.get(rel_key) == file_hash:
+            report.skipped_files += 1
+            continue
+
         contract = registry.get(dataset)
         try:
             frame = pd.read_parquet(path)
@@ -127,19 +188,12 @@ def migrate_legacy(
         part_col = contract.partition_spec
         path_partition = _partition_from_path(path, part_col)
         if dataset == "stock_daily" and "adjust" in frame.columns:
-            # qdata stores canonical (unadjusted) prices and applies qfq/hfq
-            # at read time from adj_factor.  Legacy caches may contain all
-            # three physical variants in one partition; retain the canonical
-            # none-adjusted rows so they do not become duplicate observations.
             adjust = frame["adjust"].astype("string").str.lower()
             if (adjust == "none").any():
                 frame = frame.loc[adjust == "none"].copy()
         if "pub_date" in {f.name for f in contract.fields} and (
             "pub_date" not in frame.columns or frame["pub_date"].isna().all()
         ):
-            # Some legacy daily valuation exports have no publication column.
-            # Their partition is the observation/fetch date, which is the
-            # conservative publication boundary available during migration.
             if "announce_date" in frame.columns and frame["announce_date"].notna().any():
                 frame["pub_date"] = frame["announce_date"]
             elif dataset == "stock_valuation" and path_partition:
@@ -166,81 +220,112 @@ def migrate_legacy(
             if pd.isna(value):
                 report.quarantine.append(f"{path}: null partition value")
                 continue
-            partition = (
+            day_str = (
                 pd.Timestamp(value).strftime("%Y-%m-%d") if hasattr(value, "to_pydatetime") else str(value)
             )
-            key = [k for k in contract.storage_key if k in group.columns]
-            collapsed: dict[str, int] = {}
-            if key:
-                extra = int(group.duplicated(key).sum())
-                if extra:
-                    # Counted before collapsing: a legacy file whose own key is
-                    # not unique cannot be silently repaired into a clean one.
-                    collapsed[LEGACY_SOURCE_ID] = extra
-                group = group.drop_duplicates(key, keep="last")
-            required = tuple(f.name for f in contract.fields if f.required)
-            gate = contract_gate(
-                group,
-                required=required,
-                primary_key=tuple(key),
-                source_duplicates=collapsed,
-                table=dataset,
+            partition = (
+                _bucket_partition(day_str, granularity)
+                if part_col and day_str != "all"
+                else day_str
             )
-            ledger.record(
-                run_id=run_id, dataset=dataset, partition_value=partition, layer="contract",
-                status="PASSED" if gate.passed else "FAILED", metrics=dict(gate.metrics),
-            )
-            shape = dataset_gate(group, partition_field=part_col)
-            ledger.record(
-                run_id=run_id, dataset=dataset, partition_value=partition, layer="dataset",
-                status="PASSED" if shape.passed else "FAILED", metrics=dict(shape.metrics),
-            )
-            if not gate.passed or not shape.passed:
-                # A legacy file that cannot satisfy its own contract is quarantined,
-                # not quietly published with the bad rows still in it.
-                entry["rejected"] = entry.get("rejected", 0) + 1
-                report.quarantine.append(
-                    f"{path}:{partition}: {'; '.join(gate.reasons + shape.reasons)}"
-                )
-                continue
+            bucket_frames.setdefault((dataset, partition), []).append((path, group))
+        if incremental:
+            new_state[rel_key] = file_hash
 
-            state = pd.DataFrame(
-                {
-                    "field": [c for c in group.columns if c not in contract.storage_key],
-                    "state": FieldState.UNKNOWN_LEGACY.value,
-                    "source_id": LEGACY_SOURCE_ID,
-                }
+    for (dataset, partition), pieces in sorted(bucket_frames.items()):
+        contract = registry.get(dataset)
+        part_col = contract.partition_spec
+        entry = report.datasets.setdefault(dataset, {"files": 0, "rows": 0, "partitions": 0, "rejected": 0})
+        first_path = pieces[0][0]
+        group = pd.concat([g for _, g in pieces], ignore_index=True)
+
+        key = [k for k in contract.storage_key if k in group.columns]
+        collapsed: dict[str, int] = {}
+        if key:
+            extra = int(group.duplicated(key).sum())
+            if extra:
+                collapsed[LEGACY_SOURCE_ID] = extra
+            group = group.drop_duplicates(key, keep="last")
+        required = tuple(f.name for f in contract.fields if f.required)
+        gate = contract_gate(
+            group,
+            required=required,
+            primary_key=tuple(key),
+            source_duplicates=collapsed,
+            table=dataset,
+        )
+        ledger.record(
+            run_id=run_id,
+            dataset=dataset,
+            partition_value=partition,
+            layer="contract",
+            status="PASSED" if gate.passed else "FAILED",
+            metrics=dict(gate.metrics),
+        )
+        shape = dataset_gate(group, partition_field=part_col)
+        ledger.record(
+            run_id=run_id,
+            dataset=dataset,
+            partition_value=partition,
+            layer="dataset",
+            status="PASSED" if shape.passed else "FAILED",
+            metrics=dict(shape.metrics),
+        )
+        if not gate.passed or not shape.passed:
+            entry["rejected"] = entry.get("rejected", 0) + 1
+            report.quarantine.append(
+                f"{first_path}:{partition}: {'; '.join(gate.reasons + shape.reasons)}"
             )
-            result = materializer.materialize(
-                dataset, partition, group,
-                contract_version=contract.version,
-                provenance={
-                    "source": "legacy",
-                    "source_path": str(path),
-                    "source_ids": [LEGACY_SOURCE_ID],
-                    "provenance_state": FieldState.UNKNOWN_LEGACY.value,
-                    "run_id": run_id,
-                },
-                field_state=state,
-            )
-            snapshot_parts.append(
-                {
-                    "dataset": dataset, "partition_value": partition,
-                    "version_id": result["version_id"], "path": result["path"],
-                }
-            )
-            entry["rows"] += len(group)
-            entry["partitions"] += 1
+            continue
+
+        state = pd.DataFrame(
+            {
+                "field": [c for c in group.columns if c not in contract.storage_key],
+                "state": FieldState.UNKNOWN_LEGACY.value,
+                "source_id": LEGACY_SOURCE_ID,
+            }
+        )
+        result = materializer.materialize(
+            dataset,
+            partition,
+            group,
+            contract_version=contract.version,
+            provenance={
+                "source": "legacy",
+                "source_path": str(first_path),
+                "source_ids": [LEGACY_SOURCE_ID],
+                "provenance_state": FieldState.UNKNOWN_LEGACY.value,
+                "run_id": run_id,
+            },
+            field_state=state,
+        )
+        snapshot_parts.append(
+            {
+                "dataset": dataset,
+                "partition_value": partition,
+                "version_id": result["version_id"],
+                "path": result["path"],
+            }
+        )
+        entry["rows"] += len(group)
+        entry["partitions"] += 1
 
     catalog.record_run(run_id, "SUCCEEDED" if not report.quarantine else "PARTIAL", {"source": str(source)})
     if snapshot_parts:
         report.snapshot_id = catalog.create_snapshot(
             snapshot_parts,
-            metadata={"migration": "legacy", "source_root": str(source), "run_id": run_id},
+            metadata={
+                "migration": "legacy",
+                "source_root": str(source),
+                "run_id": run_id,
+                "granularity": granularity,
+            },
             publish=publish,
             inherit_from=catalog.current_snapshot(),
         )
+    if incremental and not dry_run:
+        _save_state_atomic(state_path, new_state)
     return report
 
 
-__all__ = ["LEGACY_SOURCE_ID", "MigrationReport", "migrate_legacy"]
+__all__ = ["LEGACY_SOURCE_ID", "MIGRATION_STATE_FILENAME", "MigrationReport", "migrate_legacy"]

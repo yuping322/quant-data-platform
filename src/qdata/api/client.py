@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from qdata.catalog import Catalog, is_date_partition
+from qdata.catalog import Catalog, is_temporal_partition
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.storage import CanonicalStore
 from qdata.transforms import apply_adjustment, as_of, factor_anchor
@@ -123,8 +123,8 @@ class DataClient:
                 ),
             )
 
-        # Prune before reading: only date partitions have an order we can trust.
-        prunable = bool(contract.partition_spec) and all(is_date_partition(v) for v in all_values)
+        # Prune before reading: YYYY-MM-DD, YYYY-MM, and YYYY partitions have trusted chronological order.
+        prunable = bool(contract.partition_spec) and all(is_temporal_partition(v) for v in all_values)
         partitions = self.catalog.snapshot_partitions(
             sid,
             query.dataset,
@@ -145,8 +145,9 @@ class DataClient:
                     {"partitions": list(read.missing[:20])},
                 )
             )
-        frame = read.frame
-        frame = self._apply_query(frame, query, contract)
+        raw_frame = read.frame
+        observed_dates = self._observed_dates(raw_frame, query, contract)
+        frame = self._apply_query(raw_frame, query, contract)
 
         adjustment_algorithm = None
         if query.adjustment != "none":
@@ -162,6 +163,7 @@ class DataClient:
             present=[p["partition_value"] for p in partitions],
             requested_columns=requested_columns, unreadable=len(read.missing),
             instrument_frame=ordered_frame,
+            observed_dates=observed_dates,
         )
         if coverage.method == "unverified" and (query.start is not None or query.end is not None):
             warnings.append(
@@ -341,14 +343,24 @@ class DataClient:
             out = out.head(query.limit).reset_index(drop=True)
         return out.reset_index(drop=True)
 
+    @staticmethod
+    def _observed_dates(frame: pd.DataFrame, query: DataQuery, contract: Any) -> tuple[str, ...]:
+        time_field = contract.time_semantics.business_time_field
+        if frame.empty or not time_field or time_field not in frame.columns:
+            return ()
+        parsed = pd.to_datetime(frame[time_field], errors="coerce").dropna()
+        return tuple(sorted({ts.strftime("%Y-%m-%d") for ts in parsed}))
+
     def _coverage_report(
         self, *, sid: str, query: DataQuery, contract: Any, frame: pd.DataFrame,
         present: list[str], requested_columns: list[str], unreadable: int,
         instrument_frame: pd.DataFrame | None = None,
+        observed_dates: tuple[str, ...] = (),
     ) -> Coverage:
         partition_coverage = self._coverage.partitions(
             snapshot_id=sid, dataset=query.dataset, contract=contract,
             start=query.start, end=query.end, present=present,
+            observed_dates=observed_dates,
         )
         inst_src = instrument_frame if instrument_frame is not None else frame
         return Coverage(
@@ -378,12 +390,12 @@ class DataClient:
             return ResultStatus.PARTIAL if gaps else ResultStatus.EMPTY
         return ResultStatus.PARTIAL if gaps else ResultStatus.COMPLETE
 
-    @staticmethod
-    def _source_ids(partitions: list[dict[str, Any]]) -> tuple[str, ...]:
+    def _source_ids(self, partitions: list[dict[str, Any]]) -> tuple[str, ...]:
         found: set[str] = set()
         for part in partitions:
             try:
-                payload = json.loads((Path(part["path"]) / "provenance.json").read_text(encoding="utf-8"))
+                resolved = self.store.resolve_path(part["path"])
+                payload = json.loads((resolved / "provenance.json").read_text(encoding="utf-8"))
             except (OSError, ValueError, TypeError):
                 continue
             found |= {str(x) for x in payload.get("source_ids", [])}

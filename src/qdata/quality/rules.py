@@ -1,11 +1,9 @@
 """Single Source of Truth for DataFrame-level data quality rules.
 
-Layer 1 canonical rule kernel — depends only on `qdata.core.market_rules` and
-standard data libraries (zero imports from `qdata.data_quality` or `qdata.core.store`).
+Layer 1 canonical rule kernel — depends only on `qdata.contracts.market_rules` and
+standard data libraries (zero legacy imports).
 Consumed uniformly by:
   - `qdata.quality.gates` (ingestion & migration gates)
-  - `qdata.core.store.quality_gate` & `normalize` (write-time gates)
-  - `qdata.data_quality` (`audit`, `contract_guard`, `recent_range`, `value_rules`)
 """
 
 from __future__ import annotations
@@ -15,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from qdata.core.market_rules import (
+from qdata.contracts.market_rules import (
     AMOUNT_MIN_YUAN,
     MARKET_CAP_MIN_YUAN,
     MIN_VALID_DATE_STR,

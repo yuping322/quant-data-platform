@@ -9,8 +9,6 @@ import json
 import subprocess
 import sys
 
-import pytest
-
 from kernel_fixtures import TRADING_DAYS, publish_daily
 
 from qdata.cli import EXIT_OK, EXIT_PARTIAL, EXIT_USAGE, main

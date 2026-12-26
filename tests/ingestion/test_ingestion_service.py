@@ -6,14 +6,12 @@ way for a byte to reach a published snapshot, and it goes through every gate.
 from __future__ import annotations
 
 import pandas as pd
-import pytest
-
 from kernel_fixtures import TRADING_DAYS, binding, daily_frame, publish_daily, service_with
 
 from qdata.api import DataQuery, ResultStatus, open_client
 from qdata.catalog import Catalog
 from qdata.ingestion import IngestionStatus
-from qdata.providers import FrameProvider, ProviderRegistry
+from qdata.providers import ProviderRegistry
 
 
 def test_run_publishes_and_records_every_ledger(tmp_path):
@@ -41,7 +39,12 @@ def test_run_publishes_and_records_every_ledger(tmp_path):
 def test_published_data_is_readable_through_the_client(tmp_path):
     publish_daily(tmp_path)
     result = open_client(tmp_path).query(
-        DataQuery("stock_daily", start=TRADING_DAYS[0], end=TRADING_DAYS[-1], columns=("symbol", "date", "close"))
+        DataQuery(
+            "stock_daily",
+            start=TRADING_DAYS[0],
+            end=TRADING_DAYS[-1],
+            columns=("symbol", "date", "close"),
+        )
     )
     assert result.status is ResultStatus.COMPLETE
     assert len(result.data) == len(TRADING_DAYS) * 2
@@ -99,7 +102,9 @@ def test_failing_source_does_not_abort_the_run(tmp_path):
 
     # The failure is queryable from the ledger, not only from the return value.
     with Catalog(tmp_path, read_only=True).connect() as conn:
-        rows = conn.execute("SELECT status, metadata_json FROM source_attempts WHERE status='FAILED'").fetchall()
+        rows = conn.execute(
+            "SELECT status, metadata_json FROM source_attempts WHERE status='FAILED'"
+        ).fetchall()
     assert rows and "upstream 503" in rows[0][1]
 
 
@@ -121,13 +126,17 @@ def test_no_publish_keeps_the_current_pointer_untouched(tmp_path):
     latest = open_client(tmp_path).query(DataQuery("stock_daily", columns=("date",)))
     assert "2025-01-06" not in set(latest.data["date"].astype(str))
     # ...but a reader that pins the new snapshot explicitly can.
-    pinned = open_client(tmp_path, snapshot=receipt.snapshot_id).query(DataQuery("stock_daily", columns=("date",)))
+    pinned = open_client(tmp_path, snapshot=receipt.snapshot_id).query(
+        DataQuery("stock_daily", columns=("date",))
+    )
     assert "2025-01-06" in set(pinned.data["date"].astype(str))
 
 
 def test_snapshot_inherits_untouched_partitions(tmp_path):
     publish_daily(tmp_path, days=TRADING_DAYS[:2], with_calendar=False)
-    service = service_with(tmp_path, {"stock_daily::fixture.daily": {"2025-01-06": daily_frame("2025-01-06")}})
+    service = service_with(
+        tmp_path, {"stock_daily::fixture.daily": {"2025-01-06": daily_frame("2025-01-06")}}
+    )
     service.run(service.plan(["stock_daily"], start="2025-01-06", end="2025-01-06", mode="full"))
 
     result = open_client(tmp_path).query(DataQuery("stock_daily", columns=("date",)))
@@ -146,7 +155,9 @@ def test_incremental_mode_skips_already_published_partitions(tmp_path):
 
 
 def test_dry_run_writes_nothing(tmp_path):
-    service = service_with(tmp_path, {"stock_daily::fixture.daily": {"2025-01-02": daily_frame("2025-01-02")}})
+    service = service_with(
+        tmp_path, {"stock_daily::fixture.daily": {"2025-01-02": daily_frame("2025-01-02")}}
+    )
     plan = service.plan(["stock_daily"], start="2025-01-02", end="2025-01-02", mode="full")
     receipt = service.run(plan, dry_run=True)
     assert receipt.status is IngestionStatus.PLANNED

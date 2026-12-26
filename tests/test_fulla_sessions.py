@@ -14,16 +14,12 @@ spec.loader.exec_module(fulla)
 
 
 def test_calendar_excludes_holidays_and_weekends(tmp_path):
-    from qdata.data.storage import StorageDataSource
-
     df = pd.DataFrame(
         {"date": pd.date_range("2026-12-18", periods=6), "is_trading_day": ["1", "1", "0", "0", "1", "1"]}
     )
     (tmp_path / "meta").mkdir()
     df.to_parquet(tmp_path / "meta/trading_calendar.parquet")
     assert fulla.sessions(tmp_path, date(2026, 12, 22), None) == ["2026-12-18", "2026-12-22"]
-    source = SimpleNamespace(_manager=SimpleNamespace(read=lambda t: df))
-    assert list(StorageDataSource.get_trading_calendar(source, count=2).day) == [22, 23]
     with pytest.raises(ValueError):
         fulla.sessions(tmp_path, date(2026, 12, 22), "2026-12-19")
     with pytest.raises(ValueError):
@@ -82,33 +78,3 @@ def test_append_preserves_schema_and_history(tmp_path, monkeypatch):
     assert old.read_bytes() == before
     row = pd.read_parquet(new).iloc[0]
     assert (row.adjust, row.amount, row.volume, row.amplitude) == ("none", 2000, 300, 5)
-
-
-def test_archive_schema_gate_remains_strict_for_required_fields(monkeypatch):
-    from qdata.data_quality.audit import _check_schema
-
-    schema = {"total_assets": "float64", "notes_payable": "float64"}
-    issues = []
-    monkeypatch.setenv("QDATA_FULLA_SESSIONS", "1")
-    _check_schema(issues, "financial_balance", "2025", set(), schema)
-    assert [(i.check, i.severity) for i in issues] == [
-        ("legacy_quarterly_coverage", "medium"),
-        ("missing_columns", "high"),
-    ]
-    assert issues[1].before == ["total_assets"]
-    monkeypatch.delenv("QDATA_FULLA_SESSIONS")
-    issues = []
-    _check_schema(issues, "financial_balance", "2025", {"total_assets"}, schema)
-    assert issues[0].severity == "high"
-
-
-@pytest.mark.parametrize("statistics", [True, False])
-def test_mixed_quarter_and_day_shards_use_actual_dates(tmp_path, statistics):
-    from qdata.data_quality._layout import extract_date_range
-
-    for year in range(2006, 2027):
-        pd.DataFrame({"date": [date(year, 12, 18)]}).to_parquet(tmp_path / f"{year}_Q4.parquet")
-    pd.DataFrame({"date": [date(2026, 12, 24), date(2026, 12, 25)]}).to_parquet(
-        tmp_path / "2026_12_25.parquet", write_statistics=statistics, row_group_size=1
-    )
-    assert extract_date_range(tmp_path) == (date(2006, 12, 18), date(2026, 12, 25), 22)

@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import pandas as pd
-
-from kernel_fixtures import TRADING_DAYS, adj_factor_frame, daily_frame, service_with
+from kernel_fixtures import adj_factor_frame, daily_frame, service_with
 
 from qdata.api import DataQuery, ResultStatus, open_client
 from qdata.transforms import apply_adjustment
@@ -46,7 +45,7 @@ def test_qfq_scales_by_the_factor_ratio(tmp_path):
         DataQuery("stock_daily", instruments=("000001",), columns=("symbol", "date", "close"),
                   adjustment="qfq")
     )
-    by_day = dict(zip(result.data["date"].astype(str), result.data["close"]))
+    by_day = dict(zip(result.data["date"].astype(str), result.data["close"], strict=False))
     # factor 1.0 anchored on 2.0 halves the earlier day; the anchor day is unchanged.
     assert by_day["2025-01-02"] == 5.0
     assert by_day["2025-01-03"] == 10.0

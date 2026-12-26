@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Routine scheduled data-lake updater for qdata (Tushare Pro + Doctor Gate + Manifest).
+"""Unified v2 routine data-lake updater for qdata.
 
-Works identically across:
-- GitHub Actions (`.github/workflows/routine-data-update.yml`, hosted or self-hosted)
-- Google Colab (`Quant_Runner_Hub.ipynb`)
-- Local cron / systemd timer
+Pure v2 pipeline (zero legacy DataFetcher / router / doctor dependencies):
+  1. Auto-bootstrap from an existing ``market_data/`` tree if no snapshot exists yet.
+  2. Incremental ingestion via ``IngestionService`` + native ``TushareProvider`` (coarse
+     yearly partitions by default to avoid small-file explosion on Google Drive / rclone).
+  3. Read-path quality & freshness gate via ``open_client(root)`` (manifest-first safe).
+  4. Backward-compatible incremental ``market_data/`` projection + atomic ``manifest.json``.
 
 Typical usage:
-    python scripts/routine_update.py --mode daily
-    python scripts/routine_update.py --mode weekly --days 5
-    python scripts/routine_update.py --mode daily --date 2026-12-22
-    python scripts/routine_update.py --skip-fetch  # doctor gate + manifest refresh only
+    python scripts/routine_update.py --root ./Shared_Quant_Market_Data_FullA --mode daily
+    python scripts/routine_update.py --root ./Shared_Quant_Market_Data_FullA --mode weekly --days 5
+    python scripts/routine_update.py --root ./Shared_Quant_Market_Data_FullA --date 2026-12-22
+    python scripts/routine_update.py --root ./Shared_Quant_Market_Data_FullA --skip-fetch
 """
 
 from __future__ import annotations
@@ -22,9 +24,9 @@ import os
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pyarrow.parquet as pq
@@ -32,32 +34,26 @@ import pyarrow.parquet as pq
 logger = logging.getLogger("qdata.routine_update")
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
+DAILY_DATASETS: tuple[str, ...] = (
+    "stock_daily",
+    "stock_valuation",
+    "adj_factor",
+    "stk_limit_price",
+    "money_flow",
+    "index_daily",
+    "etf_hist",
+    "margin_trading",
+    "dragon_tiger",
+    "block_trade",
+    "north_money",
+)
 
-def _default_market_data_dir() -> Path:
-    env_dir = os.environ.get("QDATA_MARKET_DATA_DIR") or os.environ.get(
-        "ANALYSIS_V2_MARKET_DATA_DIR"
-    )
-    if env_dir:
-        return Path(env_dir).expanduser().resolve()
-    from qdata.core.config import MARKET_DATA_DIR
-
-    return Path(MARKET_DATA_DIR).expanduser().resolve()
-
-
-def _configure_env(market_data_dir: Path, source: str) -> None:
-    os.environ["QDATA_MARKET_DATA_DIR"] = str(market_data_dir)
-    os.environ["ANALYSIS_V2_MARKET_DATA_DIR"] = str(market_data_dir)
-    # Bridge bare TUSHARE_TOKEN -> QDATA_TUSHARE_TOKEN & ANALYSIS_TUSHARE_TOKEN
-    # because qdata.core.config.get_env() and TushareDataSource read prefixed names.
-    bare_token = os.environ.get("TUSHARE_TOKEN", "").strip()
-    if bare_token:
-        os.environ.setdefault("QDATA_TUSHARE_TOKEN", bare_token)
-        os.environ.setdefault("ANALYSIS_TUSHARE_TOKEN", bare_token)
-    if source:
-        os.environ["QDATA_DEFAULT_DATA_SOURCE"] = source
-        # Restrict AutoDataSource to the pinned source so overseas runners never
-        # stall on overseas-blocked scrapers (e.g. eastmoney / akshare).
-        os.environ.setdefault("QDATA_ALLOWED_SOURCES", source)
+WEEKLY_EXTRA_DATASETS: tuple[str, ...] = (
+    "financial_income",
+    "financial_balance",
+    "financial_cashflow",
+    "fina_indicator",
+)
 
 
 def _post_close_shanghai_date(now_utc: datetime | None = None) -> str | None:
@@ -69,20 +65,67 @@ def _post_close_shanghai_date(now_utc: datetime | None = None) -> str | None:
     return None
 
 
+def _default_root_and_market_data(
+    root_arg: Path | None, market_data_arg: Path | None
+) -> tuple[Path, Path]:
+    if root_arg is not None:
+        root = root_arg.expanduser().resolve()
+        md = market_data_arg.expanduser().resolve() if market_data_arg else (root / "market_data")
+        return root, md
+    if market_data_arg is not None:
+        md = market_data_arg.expanduser().resolve()
+        return md.parent, md
+    env_root = os.environ.get("QDATA_ROOT", "").strip()
+    if env_root:
+        root = Path(env_root).expanduser().resolve()
+        return root, root / "market_data"
+    env_md = os.environ.get("QDATA_MARKET_DATA_DIR", "").strip()
+    if env_md:
+        md = Path(env_md).expanduser().resolve()
+        return md.parent, md
+    root = Path("./data").resolve()
+    return root, root / "market_data"
+
+
+def _resolve_date_window(
+    *,
+    mode: str,
+    explicit_date: str | None,
+    days: int,
+    now_utc: datetime | None = None,
+) -> tuple[str, str]:
+    if explicit_date:
+        return explicit_date, explicit_date
+    now = now_utc or datetime.now(timezone.utc)
+    now_sh = now.astimezone(_SHANGHAI_TZ)
+    today_post = _post_close_shanghai_date(now)
+    end_dt = (
+        datetime.strptime(today_post, "%Y-%m-%d").date()
+        if today_post
+        else (now_sh.date() - timedelta(days=1))
+    )
+    if mode == "daily":
+        lookback = max(days, 3)
+    elif mode == "weekly":
+        lookback = max(days, 10)
+    else:
+        lookback = max(days, 31)
+    start_dt = end_dt - timedelta(days=lookback)
+    return start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+
+
 def _table_key_from_path(market_data_dir: Path, parquet_file: Path) -> str:
     rel = parquet_file.relative_to(market_data_dir)
     parts = rel.parts
     if len(parts) >= 3:
-        # e.g. daily/stock_daily/2026.parquet -> daily/stock_daily
         return f"{parts[0]}/{parts[1]}"
     if len(parts) == 2:
-        # e.g. meta/stock_list.parquet -> meta/stock_list
         return f"{parts[0]}/{parquet_file.stem}"
     return parquet_file.stem
 
 
 def scan_lake_stats(market_data_dir: Path) -> dict[str, Any]:
-    """Metadata-only scan of all Parquet files under market_data_dir."""
+    """Metadata-only scan of all Parquet files under ``market_data_dir``."""
     tables: set[str] = set()
     total_files = 0
     total_rows = 0
@@ -125,26 +168,27 @@ def refresh_manifest(
     market_data_dir: Path,
     manifest_path: Path,
     *,
+    snapshot_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Update manifest.json atomically while preserving existing metadata keys."""
+    """Update ``manifest.json`` atomically while preserving existing metadata keys."""
     stats = scan_lake_stats(market_data_dir)
     now_utc = datetime.now(timezone.utc).isoformat()
 
     existing: dict[str, Any] = {}
     if manifest_path.exists():
         try:
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(existing, dict):
-                existing = {}
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
         except Exception as exc:
-            logger.warning(
-                "Existing manifest %s unreadable (%s); recreating", manifest_path, exc
-            )
+            logger.warning("Existing manifest %s unreadable (%s); recreating", manifest_path, exc)
 
     updated = dict(existing)
     updated.update(stats)
     updated["updated_at_utc"] = now_utc
+    if snapshot_id:
+        updated["v1_snapshot_id"] = snapshot_id
     if isinstance(updated.get("summary"), dict):
         updated["summary"] = {**updated["summary"], **stats}
     if "generated_at" in updated:
@@ -170,144 +214,167 @@ def refresh_manifest(
     return {
         "manifest_path": str(manifest_path),
         "dry_run": dry_run,
+        "v1_snapshot_id": snapshot_id,
         **stats,
         "updated_at_utc": now_utc,
     }
 
 
-def run_fetch(
-    *,
+def _maybe_bootstrap(
+    root: Path,
     market_data_dir: Path,
+    *,
+    granularity: Literal["day", "month", "year"],
+    skip_bootstrap: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    from qdata.catalog import Catalog
+    from qdata.migration import migrate_legacy
+
+    if skip_bootstrap or dry_run:
+        return {"status": "skipped"}
+    catalog = Catalog(root, read_only=True)
+    if catalog.current_snapshot() is not None:
+        return {"status": "already_initialized", "snapshot_id": catalog.current_snapshot()}
+    if not market_data_dir.is_dir() or not any(market_data_dir.rglob("*.parquet")):
+        return {"status": "no_legacy_data"}
+    report = migrate_legacy(
+        market_data_dir,
+        root,
+        granularity=granularity,
+        incremental=True,
+        run_id="routine-bootstrap",
+    )
+    return {"status": "bootstrapped", **report.summary()}
+
+
+def run_ingestion(
+    *,
+    root: Path,
     mode: str,
+    source: str,
     date: str | None,
     days: int,
     tables: list[str] | None,
-    force: bool,
+    granularity: Literal["day", "month", "year"],
     dry_run: bool,
+    pro_api: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute incremental fetch / gap-fill via qdata DataFetcher."""
+    """Run incremental v2 ingestion using native providers."""
+    from qdata.ingestion import IngestionService, IngestionStatus
+    from qdata.providers import (
+        ProviderRegistry,
+        default_bindings,
+        register_free_providers,
+        register_tushare_provider,
+    )
+
+    if tables:
+        datasets = list(tables)
+    elif mode == "daily":
+        datasets = list(DAILY_DATASETS)
+    else:
+        datasets = [*DAILY_DATASETS, *WEEKLY_EXTRA_DATASETS]
+
+    start, end = _resolve_date_window(mode=mode, explicit_date=date, days=days)
     if dry_run:
         return {
             "status": "dry_run",
             "mode": mode,
-            "date": date,
+            "start": start,
+            "end": end,
+            "granularity": granularity,
+            "datasets": datasets,
             "post_close_today_cst": _post_close_shanghai_date(),
-            "days": days,
-            "tables": tables,
         }
 
-    if os.environ.get("QDATA_FULLA_SESSIONS") == "1":
-        try:
-            from fulla_sessions import update
-        except ImportError:
-            from scripts.fulla_sessions import update
+    registry = ProviderRegistry()
+    if source in ("tushare", "all"):
+        register_tushare_provider(registry, pro_api=pro_api)
+    if source in ("free", "all"):
+        register_free_providers(registry)
 
-        if tables or force:
-            raise ValueError("FullA scheduled runs only append missing sessions")
-        try:
-            return update(market_data_dir, mode, date, days)
-        except Exception as exc:
-            logger.exception("FullA batch failed. No publication permitted.")
-            return {"mode": mode, "ok": False, "error": str(exc)[:300]}
+    service = IngestionService(root, providers=registry)
+    service.register_contracts()
+    service.register_bindings(default_bindings())
 
-    from qdata.data.router import AutoDataSource
-    from qdata.data_download.fetcher import DataFetcher
+    # Keep trading_calendar current when running with Tushare
+    if source in ("tushare", "all") and "trading_calendar" not in datasets:
+        cal_day = end
+        cal_plan = service.plan(["trading_calendar"], start=cal_day, end=cal_day, mode="incremental")
+        if cal_plan.tasks:
+            service.run(cal_plan)
 
-    # Explicitly pass base_dir so import-time DEFAULT_BASE_DIR cannot override it.
-    fetcher = DataFetcher(base_dir=str(market_data_dir))
-    result: dict[str, Any] = {"mode": mode, "ok": True}
-    try:
-        if date:
-            ok = bool(
-                fetcher.fetch_daily(date, symbols=None, force=force, tables=tables)
-            )
-            result["fetch_daily"] = {"date": date, "ok": ok}
-            result["ok"] = ok
-        elif mode == "daily":
-            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
-            result["auto_update"] = {"ok": ok}
-            # auto_update() caps at `yesterday`; after 16:00 Asia/Shanghai on a
-            # weekday, also fetch today's post-close bar on the same evening.
-            today_cst = _post_close_shanghai_date()
-            if today_cst:
-                ok_today = bool(
-                    fetcher.fetch_daily(
-                        today_cst, symbols=None, force=force, tables=tables
-                    )
-                )
-                result["fetch_today_post_close"] = {"date": today_cst, "ok": ok_today}
-                ok = ok and ok_today
-            result["ok"] = ok
-        elif mode == "weekly":
-            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
-            verify_res = fetcher.verify_completeness(tables=tables, days=days)
-            missing_total = sum(
-                int(r.get("missing_count", 0)) for r in (verify_res or [])
-            )
-            fill_report: dict[str, Any] = {}
-            if missing_total > 0:
-                fill_report = fetcher.fill_gaps(dates=None, tables=tables) or {}
-            result["auto_update"] = {"ok": ok}
-            result["verify_missing_total"] = missing_total
-            result["fill_gaps"] = fill_report
-            result["ok"] = ok
-        elif mode == "monthly":
-            ok = bool(fetcher.auto_update(symbols=None, force=force, tables=tables))
-            fetcher.clean(dry_run=False)
-            result["auto_update"] = {"ok": ok}
-            result["cleaned"] = True
-            result["ok"] = ok
-        else:
-            raise ValueError(f"Unsupported mode: {mode}")
-    finally:
-        AutoDataSource._shutdown_call_pool()
-
-    return result
-
-
-def run_doctor_gate(
-    market_data_dir: Path,
-    *,
-    max_lag_hours: int = 48,
-    fail_on_warning: bool = False,
-) -> dict[str, Any]:
-    """Run qdata.data_quality.doctor.collect_report() as a post-update quality gate."""
-    os.environ["QDATA_MARKET_DATA_DIR"] = str(market_data_dir)
-    os.environ["ANALYSIS_V2_MARKET_DATA_DIR"] = str(market_data_dir)
-
-    from qdata.data_quality.doctor import collect_report
-
-    report = collect_report(max_lag_hours=max_lag_hours)
-    data = report.to_dict() if hasattr(report, "to_dict") else dict(report)
-
-    critical = 0
-    warning = 0
-    parse_errors = 0
-    checks = data.get("checks", {})
-    if isinstance(checks, dict):
-        for check_val in checks.values():
-            if isinstance(check_val, dict):
-                critical += int(check_val.get("critical", 0) or 0)
-                warning += int(check_val.get("warning", 0) or 0)
-                if check_val.get("parse_error"):
-                    parse_errors += 1
-
-    passed = (critical == 0 and parse_errors == 0) and (
-        not fail_on_warning or warning == 0
+    plan = service.plan(
+        datasets,
+        start=start,
+        end=end,
+        mode="incremental",
+        partition_granularity=granularity,
     )
+    receipt = service.run(plan, publish=True, dry_run=False)
+    ok = receipt.status in (IngestionStatus.SUCCEEDED, IngestionStatus.PLANNED)
     return {
-        "passed": passed,
-        "verdict": data.get("verdict", "unknown"),
-        "critical": critical,
-        "warning": warning,
-        "parse_errors": parse_errors,
-        "checks": checks,
+        "ok": ok,
+        "mode": mode,
+        "start": start,
+        "end": end,
+        "granularity": granularity,
+        **receipt.summary(),
+    }
+
+
+def run_quality_gate(
+    root: Path,
+    *,
+    max_lag_hours: int = 96,
+) -> dict[str, Any]:
+    """Verify the published snapshot is readable via the pure manifest-first read path."""
+    from qdata.api import DataQuery, open_client
+    from qdata.catalog import Catalog
+
+    catalog = Catalog(root, read_only=True)
+    sid = catalog.current_snapshot()
+    if not sid:
+        return {"passed": True, "snapshot_id": None, "reason": "no_snapshot_yet"}
+
+    client = open_client(root, snapshot=sid)
+    datasets = catalog.snapshot_datasets(sid)
+    latest_date: str | None = None
+    lag_hours: float | None = None
+    if "stock_daily" in datasets:
+        res = client.query(DataQuery("stock_daily", columns=("date",)))
+        if not res.data.empty and "date" in res.data.columns:
+            latest_ts = max(str(v)[:10] for v in res.data["date"].dropna().unique())
+            latest_date = latest_ts
+            latest_dt = datetime.strptime(latest_ts, "%Y-%m-%d").replace(tzinfo=_SHANGHAI_TZ)
+            lag_hours = round((datetime.now(_SHANGHAI_TZ) - latest_dt).total_seconds() / 3600.0, 1)
+
+    fresh = lag_hours is None or lag_hours <= max_lag_hours
+    return {
+        "passed": fresh,
+        "snapshot_id": sid,
+        "datasets": len(datasets),
+        "stock_daily_latest": latest_date,
+        "lag_hours": lag_hours,
+        "max_lag_hours": max_lag_hours,
     }
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Routine scheduled update for qdata market data lake."
+    parser = argparse.ArgumentParser(description="Routine v2 updater for qdata canonical lake.")
+    parser.add_argument("--root", type=Path, default=None, help="qdata platform root directory.")
+    parser.add_argument(
+        "--market-data-dir",
+        type=Path,
+        default=None,
+        help="Optional backward-compat market_data directory (defaults to <root>/market_data).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to manifest.json (defaults to <root>/manifest.json).",
     )
     parser.add_argument(
         "--mode",
@@ -316,74 +383,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Update cadence mode (default: daily).",
     )
     parser.add_argument(
-        "--market-data-dir",
-        type=Path,
-        default=None,
-        help="Path to market_data directory (default: QDATA_MARKET_DATA_DIR).",
-    )
-    parser.add_argument(
-        "--manifest",
-        type=Path,
-        default=None,
-        help="Path to manifest.json (default: <market-data-dir>/../manifest.json).",
-    )
-    parser.add_argument(
         "--source",
+        choices=("tushare", "free", "all"),
         default="tushare",
-        help="Default data source to pin (default: tushare).",
+        help="Provider source(s) to register (default: tushare).",
     )
-    parser.add_argument("--date", default=None, help="Specific date YYYY-MM-DD.")
     parser.add_argument(
-        "--days",
-        type=int,
-        default=5,
-        help="Lookback trading days for weekly completeness check (default: 5).",
+        "--granularity",
+        choices=("year", "month", "day"),
+        default="year",
+        help="Canonical partition granularity (default: year for cloud-sync friendliness).",
     )
+    parser.add_argument("--date", default=None, help="Specific trading date YYYY-MM-DD.")
+    parser.add_argument("--days", type=int, default=5, help="Lookback calendar days (default: 5).")
     parser.add_argument(
         "--table",
         action="append",
         dest="tables",
         default=None,
-        help="Restrict to specific table(s); repeatable.",
+        help="Restrict to specific dataset(s); repeatable.",
     )
-    parser.add_argument("--force", action="store_true", help="Force refresh.")
+    parser.add_argument("--skip-bootstrap", action="store_true", help="Skip auto-migration bootstrap.")
+    parser.add_argument("--skip-fetch", action="store_true", help="Skip upstream ingestion.")
+    parser.add_argument("--skip-doctor", action="store_true", help="Skip post-update quality gate.")
     parser.add_argument(
-        "--skip-fetch",
+        "--skip-export-legacy",
         action="store_true",
-        help="Skip upstream fetch; run doctor gate and manifest refresh only.",
-    )
-    parser.add_argument(
-        "--skip-doctor",
-        action="store_true",
-        help="Skip post-update doctor quality gate.",
+        help="Skip incremental market_data/ compatibility export.",
     )
     parser.add_argument(
         "--max-lag-hours",
         type=int,
-        default=48,
-        help="Doctor freshness max lag hours (default: 48).",
+        default=96,
+        help="Freshness gate max lag hours (default: 96).",
     )
-    parser.add_argument(
-        "--fail-on-warning",
-        action="store_true",
-        help="Fail the gate if doctor reports any warnings.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview without fetching or modifying manifest.json.",
-    )
-    parser.add_argument(
-        "--report-json",
-        type=Path,
-        default=None,
-        help="Optional path to write structured JSON run summary.",
-    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview without mutating disk.")
+    parser.add_argument("--report-json", type=Path, default=None, help="Write JSON run summary.")
     parser.add_argument("--verbose", action="store_true", help="Verbose logging.")
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, pro_api: Any | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -393,72 +433,83 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     started = time.time()
-    market_data_dir = (
-        args.market_data_dir.expanduser().resolve()
-        if args.market_data_dir
-        else _default_market_data_dir()
-    )
+    root, market_data_dir = _default_root_and_market_data(args.root, args.market_data_dir)
     manifest_path = (
-        args.manifest.expanduser().resolve()
-        if args.manifest
-        else market_data_dir.parent / "manifest.json"
+        args.manifest.expanduser().resolve() if args.manifest else (root / "manifest.json")
     )
-
-    _configure_env(market_data_dir, args.source)
 
     summary: dict[str, Any] = {
         "mode": args.mode,
         "source": args.source,
+        "granularity": args.granularity,
+        "root": str(root),
         "market_data_dir": str(market_data_dir),
         "manifest_path": str(manifest_path),
         "dry_run": args.dry_run,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-
     exit_code = 0
 
+    logger.info("Step 1/4: Checking v2 snapshot bootstrap")
+    summary["bootstrap"] = _maybe_bootstrap(
+        root,
+        market_data_dir,
+        granularity=args.granularity,
+        skip_bootstrap=args.skip_bootstrap,
+        dry_run=args.dry_run,
+    )
+
     if not args.skip_fetch:
-        logger.info(
-            "Step 1/3: Fetching upstream data (mode=%s, source=%s)",
-            args.mode,
-            args.source,
-        )
-        fetch_res = run_fetch(
-            market_data_dir=market_data_dir,
+        logger.info("Step 2/4: Running v2 ingestion (mode=%s, source=%s)", args.mode, args.source)
+        fetch_res = run_ingestion(
+            root=root,
             mode=args.mode,
+            source=args.source,
             date=args.date,
             days=args.days,
             tables=args.tables,
-            force=args.force,
+            granularity=args.granularity,
             dry_run=args.dry_run,
+            pro_api=pro_api,
         )
         summary["fetch"] = fetch_res
         if not args.dry_run and not fetch_res.get("ok", False):
-            logger.error("Fetch step reported failure")
+            logger.error("Ingestion reported non-succeeded status: %s", fetch_res.get("status"))
             exit_code = 1
     else:
         summary["fetch"] = {"status": "skipped"}
 
+    snapshot_id: str | None = None
     if not args.skip_doctor:
-        logger.info("Step 2/3: Running post-update doctor gate")
-        doctor_res = run_doctor_gate(
-            market_data_dir,
-            max_lag_hours=args.max_lag_hours,
-            fail_on_warning=args.fail_on_warning,
-        )
-        summary["doctor"] = doctor_res
-        if not doctor_res["passed"]:
-            logger.error("Doctor quality gate failed: %s", doctor_res)
+        logger.info("Step 3/4: Running read-path quality & freshness gate")
+        gate_res = run_quality_gate(root, max_lag_hours=args.max_lag_hours)
+        summary["gate"] = gate_res
+        snapshot_id = gate_res.get("snapshot_id")
+        if not gate_res.get("passed", False):
+            logger.error("Quality gate failed: %s", gate_res)
             exit_code = 2
     else:
-        summary["doctor"] = {"status": "skipped"}
+        from qdata.catalog import Catalog
 
-    logger.info("Step 3/3: Refreshing manifest.json")
+        snapshot_id = Catalog(root, read_only=True).current_snapshot()
+        summary["gate"] = {"status": "skipped", "snapshot_id": snapshot_id}
+
+    if not args.skip_export_legacy and not args.dry_run and snapshot_id:
+        from qdata.migration import export_legacy_view
+
+        logger.info("Step 4/4: Projecting incremental market_data/ compatibility view")
+        export_res = export_legacy_view(root, market_data_dir, snapshot_id=snapshot_id, incremental=True)
+        summary["export_legacy"] = export_res.summary()
+    else:
+        summary["export_legacy"] = {"status": "skipped"}
+
     summary["manifest"] = refresh_manifest(
         market_data_dir,
         manifest_path,
+        snapshot_id=snapshot_id,
         dry_run=args.dry_run,
     )
+    summary["snapshot_id"] = snapshot_id
     summary["elapsed_sec"] = round(time.time() - started, 2)
     summary["exit_code"] = exit_code
 

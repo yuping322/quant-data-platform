@@ -1,9 +1,9 @@
-"""Operational CLI for the v1 kernel.
+"""Operational CLI for qdata.
 
 Read-only commands (``datasets``, ``describe``, ``query``, ``snapshots``,
 ``status``) never import a provider SDK and never create a directory, so they
-stay usable for inspecting a broken environment.  Write commands all accept
-``--dry-run`` and report a structured exit code.
+stay usable for inspecting a broken environment or read-only mounted Drive lake.
+Write commands all accept ``--dry-run`` and report a structured exit code.
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ def cmd_describe(args: argparse.Namespace) -> int:
         "version": contract.version,
         "primary_key": list(contract.primary_key),
         "partition_spec": contract.partition_spec,
+        "partition_granularity": contract.partition_granularity,
         "time_semantics": contract.time_semantics.__dict__,
         "adjustment": contract.adjustment_policy.__dict__,
         "quality": contract.quality_policy.__dict__,
@@ -147,10 +148,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     from qdata.catalog import Catalog
 
     catalog = Catalog(args.root, read_only=True)
-    if not catalog.path.exists():
-        print(f"no catalog under {args.root}", file=sys.stderr)
+    current = catalog.current_snapshot()
+    if not catalog.path.exists() and current is None:
+        print(f"no catalog or snapshots under {args.root}", file=sys.stderr)
         return EXIT_USAGE
-    datasets = [args.dataset] if args.dataset else catalog.snapshot_datasets(catalog.current_snapshot() or "")
+    datasets = [args.dataset] if args.dataset else catalog.snapshot_datasets(current or "")
     payload = [catalog.dataset_status(name) for name in datasets]
     _print(payload if args.json else [_status_line(p) for p in payload], args.json)
     return EXIT_OK
@@ -165,18 +167,28 @@ def _status_line(payload: dict[str, Any]) -> str:
 
 def cmd_ingest(args: argparse.Namespace) -> int:
     from qdata.ingestion import IngestionService, IngestionStatus
-    from qdata.providers import LegacyRouterProvider, ProviderRegistry, legacy_bindings
+    from qdata.providers import (
+        ProviderRegistry,
+        default_bindings,
+        register_free_providers,
+        register_tushare_provider,
+    )
 
     registry = ProviderRegistry()
-    bindings = legacy_bindings()
-    for binding in bindings:
-        if binding.provider_family == "legacy":
-            # Bound lazily: the SDK is imported only if this source is actually used.
-            registry.register_factory(binding.source_id, lambda b=binding: LegacyRouterProvider(b))
+    if args.source in ("tushare", "all"):
+        register_tushare_provider(registry)
+    if args.source in ("free", "all"):
+        register_free_providers(registry)
     service = IngestionService(args.root, providers=registry)
     service.register_contracts()
-    service.register_bindings(bindings)
-    plan = service.plan(args.datasets, start=args.start, end=args.end, mode=args.mode)
+    service.register_bindings(default_bindings())
+    plan = service.plan(
+        args.datasets,
+        start=args.start,
+        end=args.end,
+        mode=args.mode,
+        partition_granularity=args.granularity,
+    )
     receipt = service.run(plan, publish=not args.no_publish, dry_run=args.dry_run)
     _print(receipt.summary(), args.json or not args.dry_run)
     if receipt.status is IngestionStatus.SUCCEEDED or receipt.status is IngestionStatus.PLANNED:
@@ -187,9 +199,39 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 def cmd_migrate(args: argparse.Namespace) -> int:
     from qdata.migration import migrate_legacy
 
-    report = migrate_legacy(args.source, args.root, publish=not args.no_publish, dry_run=args.dry_run)
+    report = migrate_legacy(
+        args.source,
+        args.root,
+        publish=not args.no_publish,
+        dry_run=args.dry_run,
+        granularity=args.granularity,
+        incremental=args.incremental,
+    )
     _print(report.summary(), True)
     return EXIT_OK if not report.quarantine else EXIT_PARTIAL
+
+
+def cmd_export_legacy(args: argparse.Namespace) -> int:
+    from qdata.migration import export_legacy_view
+
+    report = export_legacy_view(
+        args.root,
+        args.out,
+        datasets=args.datasets or None,
+        snapshot_id=args.snapshot,
+        incremental=not args.full,
+    )
+    _print(report.summary(), True)
+    return EXIT_OK if report.snapshot_id else EXIT_USAGE
+
+
+def cmd_catalog_rebuild(args: argparse.Namespace) -> int:
+    from qdata.catalog import Catalog
+
+    catalog = Catalog(args.root)
+    summary = catalog.rebuild_from_snapshots()
+    _print(summary, args.json or True)
+    return EXIT_OK
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -216,18 +258,6 @@ def cmd_gc(args: argparse.Namespace) -> int:
     staged = CanonicalStore(args.root).gc_staging()
     _print({"removed_raw": len(removed), "removed_staging": len(staged)}, args.json)
     return EXIT_OK
-
-
-def cmd_download(args: argparse.Namespace) -> int:
-    """The migrated downloader, kept reachable during the transition."""
-    from qdata.data_download.cli import main as downloader_main
-
-    sys.argv = ["qdata-download", *args.passthrough]
-    result = downloader_main()
-    return 0 if result is None else int(result)
-
-
-# ----------------------------------------------------------------------- parser
 
 
 def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
@@ -306,6 +336,9 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
     return EXIT_USAGE
 
 
+# ----------------------------------------------------------------------- parser
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qdata", description="Quant data platform")
     default_root = (
@@ -355,15 +388,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start")
     p.add_argument("--end")
     p.add_argument("--mode", choices=("incremental", "full"), default="incremental")
+    p.add_argument("--source", choices=("tushare", "free", "all"), default="tushare")
+    p.add_argument("--granularity", choices=("day", "month", "year"), default="day")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-publish", action="store_true", help="commit without moving the current pointer")
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("migrate", help="import a legacy parquet tree")
     p.add_argument("source")
+    p.add_argument("--granularity", choices=("day", "month", "year"), default="day")
+    p.add_argument("--incremental", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-publish", action="store_true")
     p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("export-legacy", help="project snapshot into coarse market_data/ view")
+    p.add_argument("--out", required=True, help="destination market_data directory")
+    p.add_argument("--datasets", nargs="*")
+    p.add_argument("--snapshot", default="latest")
+    p.add_argument("--full", action="store_true", help="rewrite all shards instead of incremental")
+    p.set_defaults(func=cmd_export_legacy)
+
+    p = sub.add_parser("catalog-rebuild", help="rebuild local qdata.duckdb from snapshots/")
+    p.set_defaults(func=cmd_catalog_rebuild)
 
     p = sub.add_parser("verify", help="compare legacy store against a qdata snapshot")
     p.add_argument("--legacy", required=True, help="legacy market_data root")
@@ -375,10 +422,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("gc", help="drop unreferenced raw artifacts and stale staging")
     p.add_argument("--retention-days", type=int, default=90)
     p.set_defaults(func=cmd_gc)
-
-    p = sub.add_parser("download", help="legacy downloader (migration only)")
-    p.add_argument("passthrough", nargs=argparse.REMAINDER)
-    p.set_defaults(func=cmd_download)
 
     p_eb = sub.add_parser("export-etf-bundle", help="export/update/verify standardized ETF PIT bundles")
     eb_sub = p_eb.add_subparsers(dest="bundle_action", required=True)

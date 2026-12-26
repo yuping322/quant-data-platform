@@ -70,6 +70,7 @@ class DatasetContract:
     fields: tuple[FieldContract, ...]
     primary_key: tuple[str, ...]
     partition_spec: str | None = None
+    partition_granularity: Literal["day", "month", "year", "all"] = "day"
     time_semantics: TimeSemantics = field(default_factory=TimeSemantics)
     quality_policy: QualityPolicy = field(default_factory=QualityPolicy)
     retention_policy: RetentionPolicy = field(default_factory=RetentionPolicy)
@@ -112,22 +113,31 @@ class DatasetContract:
             raise ValueError(f"Unknown fields for {self.name}: {unknown}")
 
 
-def contract_from_cache_table(table: Any) -> DatasetContract:
-    """Create a complete v1 contract from a legacy CacheTable without changing it."""
-    names = set(table.schema)
-    financial = table.name.startswith("financial_") or table.name in {
-        "finance_indicators", "analyst_forecast", "performance_forecast", "financial_news"
+def contract_from_spec(spec: dict[str, Any]) -> DatasetContract:
+    """Create a complete contract from a declarative JSON table specification."""
+    name = str(spec["name"])
+    schema: dict[str, str] = dict(spec["schema"])
+    primary_key = tuple(str(k) for k in spec["primary_key"])
+    partition_by = spec.get("partition_by")
+    names = set(schema)
+    financial = name.startswith("financial_") or name in {
+        "finance_indicators",
+        "analyst_forecast",
+        "performance_forecast",
+        "financial_news",
     }
-    pit = financial or any(x in table.name for x in ("announcement", "constituent", "industry", "st"))
+    pit = financial or any(x in name for x in ("announcement", "constituent", "industry", "st"))
     fields = tuple(
         FieldContract(
-            name=name,
+            name=col,
             dtype=dtype,
-            nullable=name not in table.primary_key,
-            required=name in table.primary_key,
-            pit_role=("business" if name in {"date", "report_date", "announce_date", "event_time"} else None),
+            nullable=col not in primary_key,
+            required=col in primary_key,
+            pit_role=(
+                "business" if col in {"date", "report_date", "announce_date", "event_time"} else None
+            ),
         )
-        for name, dtype in table.schema.items()
+        for col, dtype in schema.items()
     )
     business = next(
         (
@@ -153,26 +163,48 @@ def contract_from_cache_table(table: Any) -> DatasetContract:
         pit_policy="required" if pit and available is not None else "not_applicable",
     )
     adjustment = AdjustmentPolicy(
-        supported=("none", "qfq", "hfq") if table.name == "stock_daily" else ("none",),
-        factor_dataset="adj_factor" if table.name == "stock_daily" else None,
+        supported=("none", "qfq", "hfq") if name == "stock_daily" else ("none",),
+        factor_dataset="adj_factor" if name == "stock_daily" else None,
         adjusted_fields=("open", "high", "low", "close", "pre_close"),
     )
     return DatasetContract(
-        name=table.name,
+        name=name,
         version="1.0.0",
         fields=fields,
-        primary_key=tuple(table.primary_key),
-        partition_spec=table.partition_by,
+        primary_key=primary_key,
+        partition_spec=partition_by,
+        partition_granularity=spec.get("partition_granularity", "day"),
         time_semantics=time,
         adjustment_policy=adjustment,
         compatibility_policy=CompatibilityPolicy(),
         metadata={
-            "legacy_priority": table.priority,
-            "storage_layer": table.storage_layer,
-            "frequency": table.frequency,
-            "universe": table.universe,
-            "provider_method": table.provider_method,
+            "legacy_priority": spec.get("priority", "P0"),
+            "storage_layer": spec.get("storage_layer", "daily"),
+            "frequency": spec.get("frequency", "daily"),
+            "universe": spec.get("universe", "stocks"),
+            "provider_method": spec.get("provider_method"),
+            "ttl_hours": spec.get("ttl_hours"),
+            "nullable_pk_cols": tuple(spec.get("nullable_pk_cols", ())),
         },
+    )
+
+
+def contract_from_cache_table(table: Any) -> DatasetContract:
+    """Create a complete contract from a CacheTable-like object."""
+    return contract_from_spec(
+        {
+            "name": table.name,
+            "partition_by": table.partition_by,
+            "ttl_hours": getattr(table, "ttl_hours", None),
+            "schema": dict(table.schema),
+            "primary_key": list(table.primary_key),
+            "priority": getattr(table, "priority", "P0"),
+            "storage_layer": getattr(table, "storage_layer", "daily"),
+            "frequency": getattr(table, "frequency", "daily"),
+            "provider_method": getattr(table, "provider_method", None),
+            "universe": getattr(table, "universe", "stocks"),
+            "nullable_pk_cols": list(getattr(table, "nullable_pk_cols", ())),
+        }
     )
 
 
@@ -185,4 +217,5 @@ __all__ = [
     "RetentionPolicy",
     "TimeSemantics",
     "contract_from_cache_table",
+    "contract_from_spec",
 ]

@@ -2,8 +2,8 @@
 """One-command backfill script for upstream-referenced missing lake tables.
 
 Reuses ``MacroFreeProvider`` (bond_yield, currency_exchange_rate, index_valuation)
-and ``AkShareOptionStatsProvider`` (option_stats), plus Tushare ``DataFetcher``
-for historical equity/option/event tables absent from Shared_Quant_Market_Data_FullA.
+and ``AkShareOptionStatsProvider`` (option_stats), plus native v2 Tushare ``IngestionService`` /
+``TushareProvider`` for historical equity/option/event tables absent from Shared_Quant_Market_Data_FullA.
 """
 
 from __future__ import annotations
@@ -427,22 +427,29 @@ def backfill_tushare_table(
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
 
-    os.environ["QDATA_MARKET_DATA_DIR"] = str(market_data_dir)
     os.environ["QDATA_TUSHARE_TOKEN"] = token
-    os.environ["QDATA_DEFAULT_DATA_SOURCE"] = "tushare"
-    os.environ["QDATA_ALLOWED_SOURCES"] = "tushare"
+    root = market_data_dir.parent
 
-    from qdata.data_download.fetcher import DataFetcher
+    from qdata.ingestion import IngestionService, IngestionStatus
+    from qdata.migration import export_legacy_view
+    from qdata.providers import ProviderRegistry, default_bindings, register_tushare_provider
 
-    fetcher = DataFetcher(base_dir=str(market_data_dir))
-    ok = bool(
-        fetcher.fetch(
-            symbols=None,
-            start_date=start_date,
-            end_date=end_date,
-            tables=[spec.table],
-        )
+    registry = ProviderRegistry()
+    register_tushare_provider(registry, token=token)
+    service = IngestionService(root, providers=registry)
+    service.register_contracts()
+    service.register_bindings(default_bindings())
+    plan = service.plan(
+        [spec.table],
+        start=start_date,
+        end=end_date,
+        mode="incremental",
+        partition_granularity="year",
     )
+    receipt = service.run(plan, publish=True)
+    ok = receipt.status in (IngestionStatus.SUCCEEDED, IngestionStatus.PLANNED)
+    if ok and receipt.snapshot_id:
+        export_legacy_view(root, market_data_dir, datasets=[spec.table], snapshot_id=receipt.snapshot_id)
     return {
         "table": spec.table,
         "source": spec.source,

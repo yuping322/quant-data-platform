@@ -5,14 +5,16 @@ asked for and what the snapshot actually holds has been *checked*, not assumed.
 This module produces that check, and says which method produced it so an
 unverifiable answer is never dressed up as a verified one.
 """
+
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import pandas as pd
 
-from qdata.catalog import is_date_partition
+from qdata.catalog import is_date_partition, is_temporal_partition
 
 CoverageMethod = Literal["calendar", "boundary", "unverified", "not_partitioned"]
 
@@ -73,17 +75,51 @@ class CoverageResolver:
         start: Any | None,
         end: Any | None,
         present: list[str],
+        observed_dates: Sequence[str] | None = None,
     ) -> PartitionCoverage:
         present_sorted = tuple(sorted(str(p) for p in present))
         if not contract.partition_spec:
             return PartitionCoverage("not_partitioned", present=present_sorted)
 
         date_partitioned = all(is_date_partition(p) for p in present_sorted) and bool(present_sorted)
+        coarse_partitioned = (
+            not date_partitioned
+            and bool(present_sorted)
+            and all(is_temporal_partition(p) for p in present_sorted)
+        )
         if start is None and end is None:
             # Without a requested range there is nothing to be missing.
             return PartitionCoverage("not_partitioned", present=present_sorted)
-        if not date_partitioned:
+        if not date_partitioned and not coarse_partitioned:
             return PartitionCoverage("unverified", present=present_sorted)
+
+        if coarse_partitioned:
+            observed_sorted = tuple(sorted({str(d)[:10] for d in (observed_dates or ())}))
+            if not observed_sorted:
+                return PartitionCoverage("unverified", present=present_sorted)
+            lo = _as_day(start) if start is not None else observed_sorted[0]
+            hi = _as_day(end) if end is not None else observed_sorted[-1]
+            calendar = self.trading_days(snapshot_id) if dataset != CALENDAR_DATASET else None
+            if calendar:
+                expected = tuple(d for d in calendar if lo <= d <= hi)
+                observed_set = set(observed_sorted)
+                missing = [d for d in expected if d not in observed_set]
+                if lo < calendar[0]:
+                    missing.append(f"<{calendar[0]} (outside calendar)")
+                if hi > calendar[-1]:
+                    missing.append(f">{calendar[-1]} (outside calendar)")
+                return PartitionCoverage("calendar", expected, observed_sorted, tuple(missing))
+            missing_edges = []
+            if lo < observed_sorted[0]:
+                missing_edges.append(f"<{observed_sorted[0]}")
+            if hi > observed_sorted[-1]:
+                missing_edges.append(f">{observed_sorted[-1]}")
+            return PartitionCoverage(
+                "boundary" if missing_edges else "unverified",
+                (),
+                observed_sorted,
+                tuple(missing_edges),
+            )
 
         lo = _as_day(start) if start is not None else present_sorted[0]
         hi = _as_day(end) if end is not None else present_sorted[-1]

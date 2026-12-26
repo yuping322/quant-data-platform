@@ -1,19 +1,21 @@
 # Quant Data Platform
 
-`quant-data-platform` (Python package `qdata`) is the standalone data base layer for
-quantitative research: contract-driven, read/write separated, reproducible by snapshot,
-and explicit about what is missing.
+`quant-data-platform` (Python package `qdata` v2.0.0) is the standalone, portable,
+PIT-safe data base layer for quantitative research: contract-driven, read/write
+separated, reproducible by snapshot, and explicit about what is missing.
 
-## 当前状态
+## 当前状态（v2.0.0）
 
-v1 内核已经通电：数据只能通过一条写链路进入快照，读路径不联网、不写盘、按快照固定。
+仓库已完成全量收敛：旧版迁移单体（`core/`、`data/`、`data_download/`、`data_quality/`、
+`schemas/` 等 ~49.3k 行）已归档至 git tag `archive/v1-legacy-monolith` 并从 `main` 移除。
+当前 `src/qdata/` 为 55 个文件 / ~9.1k 行统一内核，全仓实施无豁免 `ruff` + `mypy` 检查。
 
 ```text
 Provider.fetch -> RawArtifact(+manifest) -> raw gate -> binding normalize
   -> deterministic merge -> contract gate -> dataset gate
-  -> Materializer(原子发布) -> publish gate -> Catalog 原子提交 -> Snapshot
+  -> Materializer(原子发布, 相对路径) -> publish gate -> Manifest-First Snapshot
                                                                     |
-                                                DataClient.query ---+  (只读)
+                                                DataClient.query ---+  (零 SDK / 只读 / 零 DuckDB 可降级)
 ```
 
 已实现并有测试锁定：
@@ -21,15 +23,19 @@ Provider.fetch -> RawArtifact(+manifest) -> raw gate -> binding normalize
 | 能力 | 说明 |
 |---|---|
 | `DataQuery` / `DataResult` | 6 种状态 + Coverage + provenance，不再用裸 DataFrame 表达一切 |
-| Snapshot Catalog | 内容寻址版本、原子目录发布、`current` 指针、`--no-publish` 提交 |
-| Coverage | 按交易日历核对缺口；核不了就说核不了，不谎称 COMPLETE |
+| Portable Snapshot Store | 内容寻址版本、相对 POSIX 路径、原子目录发布、`snapshots/<sid>.json` + `snapshots/CURRENT` 原子指针 |
+| Manifest-First 只读 | 缺失或损坏 `catalog/qdata.duckdb` 时无缝降级至纯 JSON 清单只读（零写盘、零锁） |
+| 粗粒度时间分区 | 支持 `YYYY` / `YYYY-MM` / `YYYY-MM-DD` 裁剪、增量 merge-upsert 与 `allow_growth` 发布门 |
+| Coverage | 按交易日历核对日分区与粗分区内部实际交易日；核不了就说核不了，不谎称 COMPLETE |
 | PIT | `knowledge_time` 按业务键取最新修订；PIT 数据集缺 `knowledge_time` 直接报错 |
-| 多源治理 | 角色 + 优先级排序，低阶只补洞不覆盖，冲突入账本 |
+| 声明式契约 | `src/qdata/contracts/builtin_tables.json`（115 张表）+ `overlay.py` 语义/单位/币种标注 |
+| 多源治理 | 原生 `TushareProvider` + 免费源（EastMoney / Tencent / Sina / Macro / FRED / AkShare staging），角色 + 优先级合并 |
 | 质量门 | raw / contract / dataset / publish 四层，全部写入 `quality_results` |
 | 持久台账 | `ingestion_runs` / `ingestion_tasks` / `source_attempts` / `conflicts` / `retention_refs` |
-| 复权 | 未复权 OHLCV + 独立 `adj_factor` + 查询期变换，锚点由快照决定 |
+| 复权 | 未复权 OHLCV + 独立 `adj_factor` + 查询期变换，锚点由快照决定（`qfq` 超出 `end` 自动告警） |
 | Instrument master | `uuid5` 确定性 ID、provider alias、歧义报错 |
-| 运维 CLI | `datasets / describe / query / snapshots / status / ingest / migrate / verify / gc` |
+| 向后兼容投影 & Bundle | `qdata export-legacy` 增量导出粗分片 `market_data/`；`qdata export-etf-bundle` 导出标准化 ETF/宏观/正交 PIT bundle |
+| 运维 CLI | `datasets / describe / query / snapshots / status / ingest / migrate / export-legacy / export-etf-bundle / catalog-rebuild / verify / gc` |
 
 ## 快速开始
 
@@ -38,7 +44,7 @@ pip install -e '.[dev]'
 python -m pytest -q
 ```
 
-读取（不联网、不写盘）：
+读取（不联网、不写盘，无需 `catalog/qdata.duckdb`）：
 
 ```python
 from qdata import DataQuery, open_client
@@ -77,44 +83,50 @@ income = client.query(
 `financial_income` 这类会被追溯修正的数据集，不传 `knowledge_time` 会直接报错；
 确实想读全部修订时传 `all_revisions=True`，把选择写在代码里。
 
-## 采集
+## 采集与例行更新
 
 ```bash
-qdata --root ./data ingest stock_daily adj_factor --start 2026-09-01 --end 2026-09-11 --dry-run
-qdata --root ./data ingest stock_daily adj_factor --start 2026-09-01 --end 2026-09-11
+qdata --root ./data ingest stock_daily adj_factor --start 2026-09-01 --end 2026-09-11 --granularity year --dry-run
+qdata --root ./data ingest stock_daily adj_factor --start 2026-09-01 --end 2026-09-11 --granularity year
 qdata --root ./data status stock_daily
+qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索引
 ```
+
+例行调度入口 `scripts/routine_update.py`（由 `.github/workflows/routine-data-update.yml`
+调用）执行纯 v2 流程：首次自动 bootstrap → 增量 `IngestionService`（按年粗分片）→
+读路径质量/新鲜度门 → 增量 `export-legacy` 兼容投影 → 原子更新 `snapshots/CURRENT` 与 `manifest.json`。
 
 写命令退出码可被调度器区分：`0` 完成，`2` 部分完成，`3` 失败，`4` 用法错误。
 
-## 从旧 Parquet 目录迁移
+## 从旧 Parquet 目录迁移与向后兼容导出
 
 ```bash
-qdata --root ./data migrate /path/to/analysis_v2/data_cache/market_data --dry-run
-qdata --root ./data migrate /path/to/analysis_v2/data_cache/market_data
-qdata --root ./data verify --legacy /path/to/analysis_v2/data_cache/market_data --datasets stock_daily
+qdata --root ./data migrate /path/to/market_data --granularity year --dry-run
+qdata --root ./data migrate /path/to/market_data --granularity year --incremental
+qdata --root ./data verify --legacy /path/to/market_data --datasets stock_daily
+qdata --root ./data export-legacy --out /path/to/market_data
 ```
 
-`verify` 输出逐字段差异报告（主键、dtype、数值容差、单边多余行），
-这是切 Reader 之前必须先拿到的东西。迁移进来的数据字段状态一律标
-`UNKNOWN_LEGACY`——旧数据没有 provenance，不伪造。
+`verify` 输出逐字段差异报告（主键、dtype、数值容差、单边多余行）。迁移进来的数据字段
+状态一律标 `UNKNOWN_LEGACY`——旧数据没有 provenance，不伪造。
 
 ## Provider
 
-Provider SDK 是可选依赖，按需安装：
+可选 SDK 按需安装：
 
 ```bash
-pip install -e '.[akshare,tushare]'
+pip install -e '.[tushare]'
 ```
 
 读路径永远不会 import 它们，`tests/api/test_read_path_isolation.py` 用子进程和
 socket 拦截锁住了这一点。
 
-## 迁移边界
+## 历史归档
 
-`qdata.data` / `qdata.data_download` / `qdata.data_quality` 是从 `analysis_v2` 等价搬迁
-过来的实现，目前只作为迁移期的旧链路和 `LegacyRouterProvider` 的后端，不属于 v1 公共 API。
-`data/news` 的 NLP、策略池、概念映射等业务模块仍随副本保留，应在切换完成后移回研究层。
+旧版迁移单体（`core/`、`data/`、`data_download/`、`data_quality/`、`schemas/`）已完整
+归档于 git tag `archive/v1-legacy-monolith`。仅读已退役的 `analysis_v2` 仓库可将依赖
+固定在 `quant-data-platform<2.0`；其余活跃下游消费方请统一使用 `qdata.open_client()`
+（过渡期可消费 `qdata export-legacy` 产出的 `market_data/` 粗分片视图）。
 
-设计文档见 [`docs/design/`](docs/design/)，当前进度与剩余工作见
+设计文档见 [`docs/design/`](docs/design/)，演进记录见
 [`docs/design/v1_kernel_status.md`](docs/design/v1_kernel_status.md)。

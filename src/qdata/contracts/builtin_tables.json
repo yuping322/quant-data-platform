@@ -1,0 +1,3095 @@
+[
+  {
+    "name": "adj_factor",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "adj_factor": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_adj_factor",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "ah_premium",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "a_price": "float64",
+      "h_price": "float64",
+      "exchange_rate": "float64",
+      "premium_rate": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_ah_premium",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "analyst_forecast",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "eps_mean": "float64",
+      "num_analysts": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P2",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_analyst_forecast",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "analyst_report",
+    "partition_by": "pub_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "pub_date": "date",
+      "title": "string",
+      "broker": "string",
+      "rating": "string",
+      "url": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "pub_date",
+      "broker"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_analyst_report",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "audit_opinion",
+    "partition_by": "report_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "auditor": "string",
+      "opinion_type": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_audit_opinion",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "balance_detailed",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "total_assets": "float64",
+      "current_assets": "float64",
+      "cash_equivalents": "float64",
+      "notes_receivable": "float64",
+      "accounts_receivable": "float64",
+      "inventory": "float64",
+      "other_current_assets": "float64",
+      "total_non_current_assets": "float64",
+      "long_term_equity": "float64",
+      "fixed_assets": "float64",
+      "construction_in_progress": "float64",
+      "intangible_assets": "float64",
+      "goodwill": "float64",
+      "deferred_tax_assets": "float64",
+      "total_liabilities": "float64",
+      "short_term_loan": "float64",
+      "accounts_payable": "float64",
+      "contract_liabilities": "float64",
+      "employee_payable": "float64",
+      "tax_payable": "float64",
+      "other_current_liabilities": "float64",
+      "total_non_current_liabilities": "float64",
+      "long_term_loan": "float64",
+      "bonds_payable": "float64",
+      "deferred_tax_liabilities": "float64",
+      "total_equity": "float64",
+      "total_shares": "float64",
+      "capital_reserve": "float64",
+      "surplus_reserve": "float64",
+      "undistributed_profit": "float64",
+      "equity_parent": "float64",
+      "minority_interest": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_balance_detailed",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "block_deal_summary",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "index_close": "float64",
+      "index_change_pct": "float64",
+      "total_amount": "float64",
+      "premium_amount": "float64",
+      "premium_ratio": "float64",
+      "discount_amount": "float64",
+      "discount_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_block_deal_summary",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "block_trade",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "name": "string",
+      "price": "float64",
+      "close": "float64",
+      "change_pct": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "amount_to_float_ratio": "float64",
+      "trade_count": "int64",
+      "premium_rate": "float64",
+      "buyer_broker": "string",
+      "seller_broker": "string",
+      "rank": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol",
+      "rank"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_block_deal",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "bond_yield",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "yield_cn_2y": "float64",
+      "yield_cn_5y": "float64",
+      "yield_cn_10y": "float64",
+      "yield_cn_30y": "float64",
+      "yield_cn_spread_10_2": "float64",
+      "cn_gdp_yoy": "float64",
+      "yield_us_2y": "float64",
+      "yield_us_5y": "float64",
+      "yield_us_10y": "float64",
+      "yield_us_30y": "float64",
+      "yield_us_spread_10_2": "float64",
+      "us_gdp_yoy": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_bond_yield",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "broker_recommend",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "month": "string",
+      "date": "date",
+      "broker": "string",
+      "symbol": "string",
+      "name": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "month",
+      "broker",
+      "symbol"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_broker_recommend",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "call_auction",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "time": "string",
+      "price": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "bid_volume": "float64",
+      "ask_volume": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "date",
+      "time"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_call_auction",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "cashflow_detailed",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "goods_sale_cash": "float64",
+      "tax_refund_cash": "float64",
+      "goods_service_cash": "float64",
+      "employee_cash": "float64",
+      "tax_cash": "float64",
+      "other_operating_cash": "float64",
+      "operating_cf": "float64",
+      "invest_disposal_cash": "float64",
+      "invest_income_cash": "float64",
+      "fixed_asset_purchase": "float64",
+      "other_invest_cash": "float64",
+      "investing_cf": "float64",
+      "borrow_cash": "float64",
+      "repay_debt_cash": "float64",
+      "dividend_interest_cash": "float64",
+      "other_finance_cash": "float64",
+      "financing_cf": "float64",
+      "net_increase_cash": "float64",
+      "depreciation_amortization": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_cashflow_detailed",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "chip_distribution",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "his_low": "float64",
+      "his_high": "float64",
+      "cost_5pct": "float64",
+      "cost_15pct": "float64",
+      "cost_50pct": "float64",
+      "cost_85pct": "float64",
+      "cost_95pct": "float64",
+      "weight_avg": "float64",
+      "winner_rate": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_chip_distribution",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "commodity_futures_daily",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "open_interest": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_commodity_futures_daily",
+    "universe": "futures",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "concept_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "concept_code": "string",
+      "concept_name": "string",
+      "stock_count": "int64",
+      "source": "string",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "concept_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_concept_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "concept_member",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "concept_code": "string",
+      "symbol": "string",
+      "include_date": "date",
+      "fetch_date": "date"
+    },
+    "primary_key": [
+      "concept_code",
+      "symbol",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_concept_constituents",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "concept_sentiment",
+    "partition_by": "date",
+    "ttl_hours": 72,
+    "schema": {
+      "concept": "string",
+      "date": "date",
+      "mention_count": "int64",
+      "heat_ratio": "float64",
+      "related_stocks": "string",
+      "stock_count": "int64",
+      "sentiment_mean": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "concept",
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "convert_bond_hist",
+    "partition_by": "date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "change": "float64",
+      "change_pct": "float64",
+      "pre_close": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_convert_bond_hist",
+    "universe": "cbond",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "convert_bond_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "bond_code": "string",
+      "bond_name": "string",
+      "stock_code": "string",
+      "stock_name": "string",
+      "listing_date": "date",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "bond_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_convert_bond_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "cpi_data",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "cpi_yoy": "float64",
+      "cpi_mom": "float64",
+      "cpi_level": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_cpi_data",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "crude_oil",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "date": "date",
+      "crude_oil_price": "float64",
+      "crude_oil_change_pct": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_crude_oil",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "currency_exchange_rate",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "date": "date",
+      "usd_cny": "float64",
+      "eur_cny": "float64",
+      "gbp_cny": "float64",
+      "jpy_cny": "float64",
+      "hkd_cny": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_currency_exchange_rate",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "daily_basic",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "pe_ttm": "float64",
+      "pb": "float64",
+      "ps_ttm": "float64",
+      "dv_ratio": "float64",
+      "dv_ttm": "float64",
+      "total_mv": "float64",
+      "circ_mv": "float64",
+      "turnover_rate": "float64",
+      "turnover_rate_f": "float64",
+      "volume_ratio": "float64",
+      "total_share": "float64",
+      "circulating_shares": "float64",
+      "free_share": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_daily_basic",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "disclosure_date",
+    "partition_by": "disclosure_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "disclosure_date": "date",
+      "actual_date": "date",
+      "report_type": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_disclosure_date",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "dividend",
+    "partition_by": "ex_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "ex_date": "date",
+      "cash_dividend": "float64",
+      "stock_dividend": "float64",
+      "stock_split": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "ex_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_dividend",
+    "universe": "stocks",
+    "nullable_pk_cols": [
+      "ex_date"
+    ]
+  },
+  {
+    "name": "dividend_detail",
+    "partition_by": "ex_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "ex_date": "date",
+      "record_date": "date",
+      "cash_div": "float64",
+      "stock_div": "float64",
+      "transfer_div": "float64",
+      "bonus_distribution": "float64",
+      "div_describe": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "ex_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "none",
+    "provider_method": "get_dividend_detail",
+    "universe": "stocks",
+    "nullable_pk_cols": [
+      "ex_date"
+    ]
+  },
+  {
+    "name": "dragon_tiger",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "reason": "string",
+      "buy_amount": "float64",
+      "sell_amount": "float64",
+      "net_amount": "float64",
+      "rank": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol",
+      "rank"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_dragon_tiger_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "dragon_tiger_detail",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "broker": "string",
+      "buy_amount": "float64",
+      "sell_amount": "float64",
+      "net_amount": "float64",
+      "type": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol",
+      "broker",
+      "type"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_dragon_tiger_summary",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "eco_calendar",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "country": "string",
+      "event": "string",
+      "value": "float64",
+      "pre_value": "float64",
+      "fore_value": "float64",
+      "importance": "string"
+    },
+    "primary_key": [
+      "date",
+      "country",
+      "event"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_eco_calendar",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "equity_pledge",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "pledgor": "string",
+      "pledgee": "string",
+      "pledge_shares": "float64",
+      "pledge_ratio": "float64",
+      "total_pledge_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "pledgor"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_equity_pledge",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "etf_hist",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "etf_code": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "adj_factor": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "etf_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_etf_hist",
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "etf_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "etf_code": "string",
+      "name": "string",
+      "fund_type": "string",
+      "management": "string",
+      "custodian": "string",
+      "listing_date": "date",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "etf_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_etf_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "etf_nav_premium",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "etf_code": "string",
+      "date": "date",
+      "unit_nav": "float64",
+      "accum_nav": "float64",
+      "close": "float64",
+      "premium_rate": "float64",
+      "ann_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "etf_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "etf_option_iv_surface",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "underlying_code": "string",
+      "date": "date",
+      "atm_iv": "float64",
+      "atm_call_iv": "float64",
+      "atm_put_iv": "float64",
+      "rr_25d": "float64",
+      "put_skew": "float64",
+      "pcr_oi": "float64",
+      "pcr_vol": "float64",
+      "total_oi": "float64",
+      "total_vol": "float64",
+      "n_contracts": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "underlying_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "etf_share_flow",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "etf_code": "string",
+      "date": "date",
+      "fd_share": "float64",
+      "ann_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "etf_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "fina_indicator",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "eps": "float64",
+      "bps": "float64",
+      "roe": "float64",
+      "roa": "float64",
+      "grossprofit_margin": "float64",
+      "netprofit_margin": "float64",
+      "debt_to_assets": "float64",
+      "current_ratio": "float64",
+      "quick_ratio": "float64",
+      "ocf_to_or": "float64",
+      "or_yoy": "float64",
+      "op_yoy": "float64",
+      "netprofit_yoy": "float64",
+      "netprofit_cut_yoy": "float64",
+      "equity_yoy": "float64",
+      "assets_yoy": "float64",
+      "assets_turnover": "float64",
+      "ar_turnover": "float64",
+      "inventory_turnover": "float64",
+      "ap_turnover": "float64",
+      "cash_ratio": "float64",
+      "equity_to_asset": "float64",
+      "free_cash_flow": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_fina_indicator",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "finance_indicators",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "roe": "float64",
+      "roa": "float64",
+      "gross_profit_margin": "float64",
+      "net_profit_margin": "float64",
+      "debt_to_asset": "float64",
+      "current_ratio": "float64",
+      "quick_ratio": "float64",
+      "eps": "float64",
+      "eps_weighted": "float64",
+      "eps_adjusted": "float64",
+      "eps_deducted": "float64",
+      "eps_kc": "float64",
+      "eps_diluted": "float64",
+      "eps_yoy": "float64",
+      "bps": "float64",
+      "revenue": "float64",
+      "net_profit": "float64",
+      "operating_revenue_yoy": "float64",
+      "net_profit_yoy": "float64",
+      "net_profit_cut": "float64",
+      "net_profit_cut_yoy": "float64",
+      "operating_profit_yoy": "float64",
+      "ebit": "float64",
+      "ebitda": "float64",
+      "ebit_margin": "float64",
+      "receivables_turnover": "float64",
+      "inventory_turnover": "float64",
+      "total_asset_turnover": "float64",
+      "equity_multiplier": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_finance_indicators",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "financial_balance",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "total_assets": "float64",
+      "report_type": "string",
+      "total_current_assets": "float64",
+      "total_non_current_assets": "float64",
+      "total_liabilities": "float64",
+      "total_current_liabilities": "float64",
+      "total_non_current_liabilities": "float64",
+      "total_equity": "float64",
+      "current_assets": "float64",
+      "current_liabilities": "float64",
+      "equity_parent": "float64",
+      "total_shares": "float64",
+      "capital_reserve": "float64",
+      "surplus_reserve": "float64",
+      "undistributed_profit": "float64",
+      "cash_equivalents": "float64",
+      "long_term_debt": "float64",
+      "short_term_loan": "float64",
+      "noncurrent_liab_1y": "float64",
+      "other_receivables": "float64",
+      "notes_payable": "float64",
+      "bonds_payable": "float64",
+      "fixed_assets": "float64",
+      "notes_receivable": "float64",
+      "accounts_receivable": "float64",
+      "inventory": "float64",
+      "prepayments": "float64",
+      "other_equity_instruments": "float64",
+      "construction_in_progress": "float64",
+      "intangible_assets": "float64",
+      "accounts_payable": "float64",
+      "advance_receipts": "float64",
+      "contract_assets": "float64",
+      "contract_liabilities": "float64",
+      "minority_interest": "float64",
+      "employee_benefits_payable": "float64",
+      "tax_payable": "float64",
+      "dividend_payable": "float64",
+      "interest_payable": "float64",
+      "long_term_equity_investment": "float64",
+      "investment_property": "float64",
+      "deferred_tax_assets": "float64",
+      "deferred_tax_liabilities": "float64",
+      "goodwill": "float64",
+      "right_of_use_assets": "float64",
+      "operating_lease_liabilities": "float64",
+      "other_current_assets": "float64",
+      "other_non_current_assets": "float64",
+      "other_current_liabilities": "float64",
+      "other_non_current_liabilities": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "report_type"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_financial",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "financial_cashflow",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "operating_cf": "float64",
+      "report_type": "string",
+      "investing_cf": "float64",
+      "financing_cf": "float64",
+      "net_increase_cash": "float64",
+      "goods_service_cash": "float64",
+      "employee_cash": "float64",
+      "tax_cash": "float64",
+      "goods_sale_cash": "float64",
+      "free_cash_flow": "float64",
+      "capex": "float64",
+      "depreciation_amortization": "float64",
+      "repay_debt_cash": "float64",
+      "dividend_interest_cash": "float64",
+      "cash_dividend_paid": "float64",
+      "cash_and_equivalents_end": "float64",
+      "invest_disposal_cash": "float64",
+      "invest_income_cash": "float64",
+      "other_operating_cash": "float64",
+      "other_invest_cash": "float64",
+      "other_finance_cash": "float64",
+      "borrow_cash": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "report_type"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_financial",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "financial_income",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "operating_revenue": "float64",
+      "report_type": "string",
+      "total_revenue": "float64",
+      "operating_profit": "float64",
+      "net_profit": "float64",
+      "total_profit": "float64",
+      "income_tax_expense": "float64",
+      "net_profit_parent": "float64",
+      "adjusted_net_profit": "float64",
+      "operating_cost": "float64",
+      "total_operating_cost": "float64",
+      "sale_expense": "float64",
+      "admin_expense": "float64",
+      "financial_expense": "float64",
+      "research_expense": "float64",
+      "eps": "float64",
+      "diluted_eps": "float64",
+      "interest_expense": "float64",
+      "interest_income": "float64",
+      "non_operating_income": "float64",
+      "non_operating_expense": "float64",
+      "fair_value_change_income": "float64",
+      "invest_income": "float64",
+      "operate_net_income": "float64",
+      "total_shares": "float64",
+      "asset_impairment_loss": "float64",
+      "minority_interest": "float64",
+      "total_operating_revenue": "float64",
+      "comprehensive_income": "float64",
+      "comprehensive_income_parent": "float64",
+      "net_profit_cut": "float64",
+      "credit_impairment_loss": "float64",
+      "operating_revenue_yoy": "float64",
+      "net_profit_yoy": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "report_type"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_financial",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "foreign_trade",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "export_amount": "float64",
+      "export_yoy": "float64",
+      "import_amount": "float64",
+      "import_yoy": "float64",
+      "trade_balance": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_foreign_trade",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "fund_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "fund_code": "string",
+      "name": "string",
+      "fund_type": "string",
+      "management": "string",
+      "custodian": "string",
+      "issue_date": "date",
+      "found_date": "date",
+      "invest_type": "string",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "fund_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_fund_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "fund_nav",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "fund_code": "string",
+      "date": "date",
+      "nav": "float64",
+      "acc_nav": "float64",
+      "daily_return": "float64",
+      "iopv": "float64",
+      "ann_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "fund_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_fund_nav",
+    "universe": "fund",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "fund_portfolio",
+    "partition_by": "date",
+    "ttl_hours": 720,
+    "schema": {
+      "fund_code": "string",
+      "date": "date",
+      "symbol": "string",
+      "weight": "float64",
+      "shares": "float64",
+      "market_value": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "fund_code",
+      "date",
+      "symbol"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "quarterly",
+    "provider_method": "get_fund_portfolio",
+    "universe": "fund",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "gdp_data",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "gdp": "float64",
+      "gdp_yoy": "float64",
+      "gdp_qoq": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "quarterly",
+    "provider_method": "get_gdp",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "gold_price",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "date": "date",
+      "gold_price_usd": "float64",
+      "gold_price_cny": "float64",
+      "gold_change_pct": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_gold_price",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "goodwill",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "goodwill": "float64",
+      "goodwill_impairment": "float64",
+      "net_profit": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_goodwill_data",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "income_detailed",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "pub_date": "date",
+      "total_revenue": "float64",
+      "operating_revenue": "float64",
+      "total_cost": "float64",
+      "operating_cost": "float64",
+      "sale_expense": "float64",
+      "admin_expense": "float64",
+      "financial_expense": "float64",
+      "research_expense": "float64",
+      "asset_impairment_loss": "float64",
+      "credit_impairment_loss": "float64",
+      "operating_profit": "float64",
+      "invest_income": "float64",
+      "non_operating_income": "float64",
+      "non_operating_expense": "float64",
+      "total_profit": "float64",
+      "income_tax": "float64",
+      "net_profit": "float64",
+      "net_profit_parent": "float64",
+      "adjusted_net_profit": "float64",
+      "minority_interest": "float64",
+      "comprehensive_income": "float64",
+      "comprehensive_income_parent": "float64",
+      "eps": "float64",
+      "diluted_eps": "float64",
+      "ebit": "float64",
+      "ebitda": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_income_detailed",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_components",
+    "partition_by": "date",
+    "ttl_hours": 720,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "symbol": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date",
+      "symbol"
+    ],
+    "priority": "P0",
+    "storage_layer": "snapshot",
+    "frequency": "none",
+    "provider_method": "get_index_components",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_daily",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_index_daily",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_daily_basic",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "pe": "float64",
+      "pb": "float64",
+      "total_mv": "float64",
+      "float_mv": "float64",
+      "turnover_rate": "float64",
+      "volume_ratio": "float64"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_index_daily_basic",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_minute",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "time": "string",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "avg_price": "float64",
+      "freq": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date",
+      "time",
+      "freq"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_index_minute",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_monthly",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_index_monthly",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_spot",
+    "partition_by": "date",
+    "ttl_hours": 1,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "name": "string",
+      "close": "float64",
+      "change": "float64",
+      "change_pct": "float64",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "pre_close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "snapshot",
+    "frequency": "none",
+    "provider_method": "get_index_spot",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_valuation",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "pe": "float64",
+      "pe_ttm": "float64",
+      "pb": "float64",
+      "pb_mrq": "float64",
+      "dividend_yield": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_index_valuation",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_weekly",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "weekly",
+    "provider_method": "get_index_weekly",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "index_weight",
+    "partition_by": "date",
+    "ttl_hours": 720,
+    "schema": {
+      "index_code": "string",
+      "date": "date",
+      "symbol": "string",
+      "weight": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "index_code",
+      "date",
+      "symbol"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_index_weight",
+    "universe": "indices",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "industry",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "industry_l1": "string",
+      "industry_l2": "string",
+      "industry_l3": "string",
+      "source": "string",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_industry_classification",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "industry_daily",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "industry_code": "string",
+      "industry_name": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "change_pct": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "industry_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_industry_daily",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "industry_news_sentiment",
+    "partition_by": "date",
+    "ttl_hours": 72,
+    "schema": {
+      "industry": "string",
+      "date": "date",
+      "stock_count": "int64",
+      "coverage_ratio": "float64",
+      "sentiment_mean": "float64",
+      "sentiment_std": "float64",
+      "news_volume_total": "int64",
+      "positive_ratio": "float64",
+      "sentiment_zscore_mean": "float64",
+      "top_stocks": "string",
+      "bottom_stocks": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "industry",
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "insider_trade",
+    "partition_by": "trade_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "trade_date": "date",
+      "trader_name": "string",
+      "relation": "string",
+      "change_shares": "float64",
+      "change_price": "float64",
+      "hold_shares_after": "float64",
+      "change_type": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "trade_date",
+      "trader_name"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_insider_trade",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "institution_holdings",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "institution_code": "string",
+      "institution_name": "string",
+      "holding_shares": "float64",
+      "holding_ratio": "float64",
+      "change": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "institution_code"
+    ],
+    "priority": "P2",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_institution_holdings",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "institutional_research",
+    "partition_by": "survey_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "survey_date": "date",
+      "institution": "string",
+      "num_participants": "int64",
+      "summary": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "survey_date",
+      "institution"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_institutional_research",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "limit_data",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "limit_type": "string",
+      "limit_times": "int64",
+      "first_time": "string",
+      "last_time": "string",
+      "open_times": "int64",
+      "turnover_rate": "float64",
+      "float_mkt_cap": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol",
+      "limit_type"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_limit_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "limit_down_pool",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "name": "string",
+      "limit_time": "string",
+      "limit_reason": "string",
+      "turnover_rate": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_limit_down_pool",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "limit_stats",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "limit_up_count": "int64",
+      "limit_down_count": "int64",
+      "break_upboard_count": "int64",
+      "break_downboard_count": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_limit_stats",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "limit_up_pool",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "symbol": "string",
+      "name": "string",
+      "limit_times": "int64",
+      "first_limit_time": "string",
+      "last_limit_time": "string",
+      "open_times": "int64",
+      "limit_reason": "string",
+      "turnover_rate": "float64",
+      "float_mkt_cap": "float64",
+      "pool_type": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "symbol",
+      "pool_type"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_limit_up_pool",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "lof_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "lof_code": "string",
+      "name": "string",
+      "listing_date": "date",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "lof_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_lof_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "m2_supply",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "m2": "float64",
+      "m2_yoy": "float64",
+      "m1": "float64",
+      "m1_yoy": "float64",
+      "m0": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_m2_supply",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "macro_indicator",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "indicator": "string",
+      "value": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "indicator"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_macro_indicator",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "macro_series",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "indicator": "string",
+      "value": "float64"
+    },
+    "primary_key": [
+      "date",
+      "indicator"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_macro_series",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "major_contract",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "contract_type": "string",
+      "contract_name": "string",
+      "contract_amount": "float64",
+      "revenue_ratio": "float64",
+      "counterpart": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "contract_name"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_major_contract",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "margin_trading",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "margin_balance": "float64",
+      "margin_buy": "float64",
+      "margin_repay": "float64",
+      "short_balance": "float64",
+      "short_sell": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_margin_trading",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "market_spot",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "close": "float64",
+      "change_pct": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "market_cap": "float64",
+      "circulating_market_cap": "float64",
+      "pe_ratio": "float64",
+      "pb_ratio": "float64",
+      "turnover_rate": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_market_spot",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "money_flow",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "net_inflow": "float64",
+      "super_large_net_inflow": "float64",
+      "large_net_inflow": "float64",
+      "medium_net_inflow": "float64",
+      "small_net_inflow": "float64",
+      "net_inflow_pct": "float64",
+      "super_large_net_inflow_pct": "float64",
+      "large_net_inflow_pct": "float64",
+      "medium_net_inflow_pct": "float64",
+      "small_net_inflow_pct": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_money_flow",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "name_history",
+    "partition_by": "effective_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "effective_date": "date",
+      "old_name": "string",
+      "new_name": "string",
+      "change_reason": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "effective_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_name_history",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "news_flash",
+    "partition_by": "pub_date",
+    "ttl_hours": 72,
+    "schema": {
+      "pub_date": "date",
+      "pub_time": "string",
+      "title": "string",
+      "content": "string",
+      "source": "string",
+      "source_id": "string"
+    },
+    "primary_key": [
+      "pub_date",
+      "source_id"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_news_flash",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "news_raw",
+    "partition_by": "date",
+    "ttl_hours": 1,
+    "schema": {
+      "date": "date",
+      "content_hash": "string",
+      "cluster_id": "string",
+      "source_id": "string",
+      "source": "string",
+      "title": "string",
+      "content": "string",
+      "url": "string",
+      "pub_ts": "timestamp",
+      "first_seen_at": "timestamp"
+    },
+    "primary_key": [
+      "content_hash"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "news_sentiment_daily",
+    "partition_by": "date",
+    "ttl_hours": 72,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "sentiment_mean": "float64",
+      "sentiment_std": "float64",
+      "news_volume": "int64",
+      "positive_ratio": "float64",
+      "sentiment_zscore": "float64",
+      "source_count": "int64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_news_sentiment_daily",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "news_sources",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "source_id": "string",
+      "name": "string",
+      "fetch_date": "date"
+    },
+    "primary_key": [
+      "source_id",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_news_sources",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "north_holdings",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "holding_shares": "float64",
+      "holding_ratio": "float64",
+      "hold_amount": "float64",
+      "change_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_north_money_holdings",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "north_money",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "net_inflow": "float64",
+      "sh_north_net_inflow": "float64",
+      "sz_north_net_inflow": "float64",
+      "north_net_inflow": "float64",
+      "south_net_inflow": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P1",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_north_money",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "option_daily",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "ts_code": "string",
+      "date": "date",
+      "exchange": "string",
+      "pre_settle": "float64",
+      "pre_close": "float64",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "settle": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "open_interest": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "ts_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_option_hist",
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "option_list",
+    "partition_by": "fetch_date",
+    "ttl_hours": 168,
+    "schema": {
+      "ts_code": "string",
+      "exchange": "string",
+      "name": "string",
+      "underlying": "string",
+      "call_put": "string",
+      "exercise_price": "float64",
+      "list_date": "date",
+      "delist_date": "date",
+      "maturity_date": "date",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "ts_code",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_option_list",
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "option_stats",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "underlying_code": "string",
+      "underlying_name": "string",
+      "date": "date",
+      "contract_count": "int64",
+      "total_amount": "float64",
+      "total_volume": "float64",
+      "call_volume": "float64",
+      "put_volume": "float64",
+      "pcr_volume": "float64",
+      "open_interest": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "underlying_code",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": null,
+    "universe": "etf",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "performance_express",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "period": "string",
+      "operating_revenue": "float64",
+      "net_profit": "float64",
+      "eps": "float64",
+      "roe": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "period"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_performance_express",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "performance_forecast",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "period": "string",
+      "forecast_type": "string",
+      "net_profit_lower": "float64",
+      "net_profit_upper": "float64",
+      "change_ratio_lower": "float64",
+      "change_ratio_upper": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "period"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_performance_forecast",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "pmi_index",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "pmi_manufacturing": "float64",
+      "pmi_non_manufacturing": "float64",
+      "pmi_composite": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_pmi_index",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "ppi_data",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "ppi_yoy": "float64",
+      "ppi_mom": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_ppi_data",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "repurchase",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "repurchase_shares": "float64",
+      "repurchase_amount": "float64",
+      "price_low": "float64",
+      "price_high": "float64",
+      "status": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_repurchase_data",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "restricted_release",
+    "partition_by": "release_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "release_date": "date",
+      "release_shares": "float64",
+      "release_ratio": "float64",
+      "release_market_value": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "release_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_restricted_release",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "revenue_composition",
+    "partition_by": "report_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "segment_type": "string",
+      "segment_name": "string",
+      "revenue": "float64",
+      "revenue_ratio": "float64",
+      "cost": "float64",
+      "profit": "float64",
+      "profit_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "segment_type",
+      "segment_name"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_revenue_composition",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "share_structure",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "fetch_date": "date",
+      "share_type": "string",
+      "share_count": "float64",
+      "share_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "fetch_date",
+      "share_type"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "none",
+    "provider_method": "get_share_structure",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "shareholder",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "num_shareholders": "float64",
+      "num_shareholders_change": "float64",
+      "num_shareholders_change_pct": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date"
+    ],
+    "priority": "P2",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_shareholder_data",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "shareholder_changes",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "shareholder": "string",
+      "change_shares": "float64",
+      "change_ratio": "float64",
+      "change_reason": "string",
+      "after_shares": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "shareholder"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_shareholder_changes",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "shibor_rate",
+    "partition_by": "date",
+    "ttl_hours": 24,
+    "schema": {
+      "date": "date",
+      "shibor_overnight": "float64",
+      "shibor_1w": "float64",
+      "shibor_2w": "float64",
+      "shibor_1m": "float64",
+      "shibor_3m": "float64",
+      "shibor_6m": "float64",
+      "shibor_9m": "float64",
+      "shibor_1y": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_shibor_rate",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "social_financing",
+    "partition_by": "date",
+    "ttl_hours": 2160,
+    "schema": {
+      "date": "date",
+      "total_amount": "float64",
+      "total_yoy": "float64",
+      "new_rmb_loans": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_social_financing",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "st_history",
+    "partition_by": "date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "st_type": "string",
+      "is_st": "bool",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_st_stocks",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stk_limit_price",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "limit_up_price": "float64",
+      "limit_down_price": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_limit_price",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_announcement",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "title": "string",
+      "category": "string",
+      "url": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "title"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_stock_announcement",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_daily",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "pre_close": "float64",
+      "change": "float64",
+      "change_pct": "float64",
+      "amplitude": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "turnover_rate": "float64",
+      "adjust": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date",
+      "adjust"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_stock_daily",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_hot_rank",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "date": "date",
+      "hot_rank": "int64",
+      "symbol": "string",
+      "stock_name": "string",
+      "price": "float64",
+      "change": "float64",
+      "change_pct": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_stock_hot_rank",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_info",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "name": "string",
+      "industry": "string",
+      "list_date": "date",
+      "delist_date": "date",
+      "special_name": "string",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_stock_info",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_minute",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "time": "string",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "freq": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date",
+      "time",
+      "freq"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_stock_minute",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_monthly",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "turnover_rate": "float64",
+      "adjust": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date",
+      "adjust"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "monthly",
+    "provider_method": "get_stock_monthly",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_news",
+    "partition_by": "pub_date",
+    "ttl_hours": 72,
+    "schema": {
+      "symbol": "string",
+      "pub_date": "date",
+      "title": "string",
+      "content": "string",
+      "url": "string",
+      "source": "string",
+      "source_id": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "pub_date",
+      "source_id"
+    ],
+    "priority": "P2",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_stock_news",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_pledge_detail",
+    "partition_by": "announce_date",
+    "ttl_hours": 720,
+    "schema": {
+      "symbol": "string",
+      "announce_date": "date",
+      "pledgor": "string",
+      "pledgee": "string",
+      "pledge_shares": "float64",
+      "pledge_ratio": "float64",
+      "total_shares_pledged": "float64",
+      "total_shares": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "announce_date",
+      "pledgor"
+    ],
+    "priority": "P2",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_pledge_detail",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_suspend",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "suspend_type": "string",
+      "reason": "string",
+      "resume_date": "date"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "event",
+    "frequency": "daily",
+    "provider_method": "get_stock_suspend",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_valuation",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "pub_date": "date",
+      "pe_ratio": "float64",
+      "pe_ttm": "float64",
+      "pb_ratio": "float64",
+      "ps_ratio": "float64",
+      "pcf_ratio": "float64",
+      "peg_ratio": "float64",
+      "market_cap": "float64",
+      "circulating_market_cap": "float64",
+      "total_shares": "float64",
+      "circulating_shares": "float64",
+      "dv_ratio": "float64",
+      "dv_ttm": "float64",
+      "turnover_ratio": "float64",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "daily",
+    "provider_method": "get_valuation",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "stock_weekly",
+    "partition_by": "date",
+    "ttl_hours": 0,
+    "schema": {
+      "symbol": "string",
+      "date": "date",
+      "open": "float64",
+      "high": "float64",
+      "low": "float64",
+      "close": "float64",
+      "volume": "float64",
+      "amount": "float64",
+      "turnover_rate": "float64",
+      "adjust": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "date",
+      "adjust"
+    ],
+    "priority": "P0",
+    "storage_layer": "daily",
+    "frequency": "weekly",
+    "provider_method": "get_stock_weekly",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "theme_meta",
+    "partition_by": null,
+    "ttl_hours": 720,
+    "schema": {
+      "name": "string",
+      "description": "string",
+      "keywords": "string",
+      "source": "string"
+    },
+    "primary_key": [
+      "name"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_theme_list",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "theme_stock",
+    "partition_by": null,
+    "ttl_hours": 720,
+    "schema": {
+      "theme_name": "string",
+      "symbol": "string",
+      "weight": "float64"
+    },
+    "primary_key": [
+      "theme_name",
+      "symbol"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_theme_basket",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "top10_float_shareholders",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "rank": "int64",
+      "shareholder_name": "string",
+      "holding_shares": "float64",
+      "holding_ratio": "float64",
+      "change": "float64"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "rank"
+    ],
+    "priority": "P2",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_top10_float_shareholders",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "top_shareholders",
+    "partition_by": "report_date",
+    "ttl_hours": 2160,
+    "schema": {
+      "symbol": "string",
+      "report_date": "date",
+      "rank": "int64",
+      "shareholder_name": "string",
+      "holding_shares": "float64",
+      "holding_ratio": "float64",
+      "change": "float64",
+      "shareholder_type": "string",
+      "_source": "string"
+    },
+    "primary_key": [
+      "symbol",
+      "report_date",
+      "rank"
+    ],
+    "priority": "P2",
+    "storage_layer": "quarterly",
+    "frequency": "quarterly",
+    "provider_method": "get_top_shareholders",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  },
+  {
+    "name": "trading_calendar",
+    "partition_by": "fetch_date",
+    "ttl_hours": 720,
+    "schema": {
+      "date": "date",
+      "is_trading_day": "bool",
+      "fetch_date": "date",
+      "_source": "string"
+    },
+    "primary_key": [
+      "date",
+      "fetch_date"
+    ],
+    "priority": "P0",
+    "storage_layer": "meta",
+    "frequency": "none",
+    "provider_method": "get_trading_calendar",
+    "universe": "stocks",
+    "nullable_pk_cols": []
+  }
+]

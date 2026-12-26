@@ -1,13 +1,13 @@
-"""Standalone local trusted-data platform.
+"""Standalone, portable, PIT-safe quantitative data platform (v2).
 
-The stable v1 boundary is :class:`DataQuery` -> :class:`DataResult`; the historical
-``qdata.data`` provider/router modules remain available only as migration implementation
-details and are never imported by the read-only client.
+The stable read boundary is :class:`DataQuery` -> :class:`DataResult`; reading
+never imports a provider SDK, never opens a socket, and works directly against
+portable JSON snapshot manifests (with optional local DuckDB indexing).
 """
 
 from __future__ import annotations
 
-__version__ = "1.0.1"
+__version__ = "2.0.0"
 
 from .api import DataClient, DataQuery, DataResult, ResultStatus, open_client
 

@@ -12,8 +12,8 @@ concurrency:
 
 jobs:
   core:
-    # The contract that matters most: the kernel works with core dependencies
-    # only.  A green run here proves no provider SDK crept into the read path.
+    # The contract that matters most: the entire platform works with core
+    # dependencies only.  A green run proves no provider SDK leaked into reads.
     name: core deps (py${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
@@ -43,7 +43,7 @@ jobs:
           python -m qdata describe stock_daily > /dev/null
 
   with-sources:
-    # The provider-dependent tests skip in the core job; this is where they run.
+    # Provider-dependent tests run with optional SDKs installed.
     name: provider SDKs
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -54,11 +54,11 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -e '.[dev,tushare]'
-      - name: Fail if provider tests silently skip here
+      - name: Run non-live suite with provider SDKs
         run: python -m pytest -q -m "not live" -p no:cacheprovider -rs
 
   lint:
-    name: lint and types
+    name: lint and types (full repo)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,11 +67,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -e '.[dev]'
-      # Rule set and line length are pinned in pyproject.toml; without that, a
-      # different ruff build selects a different rule set and CI reddens on code
-      # that lints clean locally.
-      - run: ruff check src/qdata/api src/qdata/catalog src/qdata/contracts src/qdata/ingestion src/qdata/providers src/qdata/quality src/qdata/reference src/qdata/storage src/qdata/transforms src/qdata/migration src/qdata/cli
-      - name: Type-check the v1 kernel
-        # follow-imports=silent keeps the report to the v1 kernel; the migrated
-        # legacy packages are not type-clean yet and are not in scope here.
-        run: mypy --ignore-missing-imports --no-strict-optional --follow-imports=silent src/qdata/api src/qdata/catalog src/qdata/contracts src/qdata/storage src/qdata/transforms src/qdata/providers src/qdata/quality
+      - name: Lint entire repository
+        run: ruff check src tests scripts
+      - name: Type-check entire qdata package
+        run: mypy --ignore-missing-imports --no-strict-optional src/qdata

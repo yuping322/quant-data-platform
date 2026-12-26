@@ -17,7 +17,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from qdata.core.store.parquet import is_valid_parquet_file
+from qdata.storage._parquet import is_valid_parquet_file
 
 APIS = {
     "stock_daily": "daily",
@@ -153,7 +153,12 @@ def transform(name, raw, day, fetch):
             f["adjust"] = "none"
             f["amplitude"] = (f.high - f.low) / f.pre_close.replace(0, float("nan")) * 100
         else:
-            adj = fetch("fund_adj", day).drop_duplicates("ts_code", keep="last").set_index("ts_code").adj_factor
+            adj = (
+                fetch("fund_adj", day)
+                .drop_duplicates("ts_code", keep="last")
+                .set_index("ts_code")
+                .adj_factor
+            )
             f["adj_factor"] = f.symbol.map(adj)
             f = f.rename(columns={"symbol": "etf_code", "change_pct": "pct_change"})
     elif name == "stock_valuation":

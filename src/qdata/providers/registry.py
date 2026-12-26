@@ -324,37 +324,107 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
         "role": "authoritative",
         "priority": 10,
     },
+    # Native TusharePro cross-section / reference / indicator bindings
+    {
+        "dataset": "stk_limit_price",
+        "source_id": "tushare.stk_limit",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "stk_limit",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "money_flow",
+        "source_id": "tushare.moneyflow",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "moneyflow",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "etf_hist",
+        "source_id": "tushare.fund_daily",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fund_daily",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "index_daily",
+        "source_id": "tushare.index_daily",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "index_daily",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "margin_trading",
+        "source_id": "tushare.margin_detail",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "margin_detail",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "dragon_tiger",
+        "source_id": "tushare.top_list",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "top_list",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "block_trade",
+        "source_id": "tushare.block_trade",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "block_trade",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "north_money",
+        "source_id": "tushare.moneyflow_hsgt",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "moneyflow_hsgt",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "stock_info",
+        "source_id": "tushare.stock_basic",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "stock_basic",
+        "role": "authoritative",
+        "priority": 10,
+    },
+    {
+        "dataset": "fina_indicator",
+        "source_id": "tushare.fina_indicator",
+        "provider_family": "tushare",
+        "upstream": "tushare",
+        "endpoint": "fina_indicator_vip",
+        "role": "authoritative",
+        "priority": 10,
+    },
 )
 
 
-def legacy_bindings() -> tuple[ProviderBinding, ...]:
-    """Declare endpoint identity for every dataset without importing any SDK.
-
-    Datasets outside the curated core still get a binding so ingestion can name
-    them, but they are marked ``upstream="unknown"`` rather than pretending the
-    real upstream has been established.
-    """
+def default_bindings() -> tuple[ProviderBinding, ...]:
+    """Return declared native provider bindings without importing any SDK."""
     from qdata.contracts import DEFAULT_CONTRACTS
 
     by_key: dict[tuple[str, str], ProviderBinding] = {}
-    for contract in DEFAULT_CONTRACTS.list():
-        endpoint = contract.metadata.get("provider_method") or f"get_{contract.name}"
-        binding = ProviderBinding(
-            source_id=f"legacy.router.{endpoint}",
-            provider_family="legacy",
-            upstream="unknown",
-            endpoint=endpoint,
-            dataset=contract.name,
-            role="authoritative",
-            priority=100,
-            supported_fields=contract.field_names,
-        )
-        by_key[(contract.name, binding.source_id)] = binding
-
     for spec in _CORE_BINDINGS:
-        from qdata.contracts import DEFAULT_CONTRACTS as registry
-
-        spec_contract = registry.get_or_none(spec["dataset"])
+        spec_contract = DEFAULT_CONTRACTS.get_or_none(spec["dataset"])
         if spec_contract is None:
             continue
         binding = ProviderBinding(
@@ -366,16 +436,15 @@ def legacy_bindings() -> tuple[ProviderBinding, ...]:
             role=spec["role"],
             priority=spec["priority"],
             supported_fields=spec_contract.field_names,
+            supported_markets=("CN",),
         )
         by_key[(spec["dataset"], spec["source_id"])] = binding
-        # A curated authoritative source demotes the generic legacy route to a
-        # fallback rather than leaving two sources claiming authority.
-        legacy_endpoint = spec_contract.metadata.get("provider_method") or f"get_{spec_contract.name}"
-        legacy_key = (spec["dataset"], f"legacy.router.{legacy_endpoint}")
-        if spec["role"] == "authoritative" and legacy_key in by_key:
-            old = by_key[legacy_key]
-            by_key[legacy_key] = ProviderBinding(**{**old.__dict__, "role": "emergency", "priority": 200})
     return tuple(by_key[key] for key in sorted(by_key))
+
+
+def legacy_bindings() -> tuple[ProviderBinding, ...]:
+    """Compatibility alias returning :func:`default_bindings`."""
+    return default_bindings()
 
 
 class ProviderRegistry:
@@ -411,6 +480,20 @@ class ProviderRegistry:
 
     def __contains__(self, source_id: object) -> bool:
         return isinstance(source_id, str) and self.get(source_id) is not None
+
+
+def register_tushare_provider(
+    registry: ProviderRegistry, **kwargs: Any
+) -> tuple[ProviderBinding, ...]:
+    """Register the native Tushare Pro provider (SDK remains lazily imported on fetch)."""
+    from .tushare import TushareProvider
+
+    prov = TushareProvider(**kwargs)
+    registered: list[ProviderBinding] = []
+    for b in prov.capabilities():
+        registry.register(b.source_id, prov)
+        registered.append(b)
+    return tuple(registered)
 
 
 def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding, ...]:
@@ -451,4 +534,11 @@ def register_etf_macro_providers(
     return tuple(registered)
 
 
-__all__ = ["ProviderRegistry", "legacy_bindings", "register_etf_macro_providers", "register_free_providers"]
+__all__ = [
+    "ProviderRegistry",
+    "default_bindings",
+    "legacy_bindings",
+    "register_etf_macro_providers",
+    "register_free_providers",
+    "register_tushare_provider",
+]

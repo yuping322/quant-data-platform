@@ -8,7 +8,7 @@ from .eastmoney import (
     EastMoneyF10Provider,
     EastMoneyMarketProvider,
 )
-from .legacy import FrameProvider, LegacyRouterProvider
+from .frame import FrameProvider
 from .macro import (
     AKSHARE_BOND_YIELD_BINDING,
     AKSHARE_FX_BINDING,
@@ -27,9 +27,11 @@ from .merge import (
 )
 from .registry import (
     ProviderRegistry,
+    default_bindings,
     legacy_bindings,
     register_etf_macro_providers,
     register_free_providers,
+    register_tushare_provider,
 )
 from .sina import (
     SINA_BALANCE_BINDING,
@@ -46,6 +48,7 @@ from .tencent import (
     TENCENT_VALUATION_BINDING,
     TencentQuoteProvider,
 )
+from .tushare import TUSHARE_BINDINGS, TushareProvider
 from .tushare_etf import (
     TUSHARE_BOND_YIELD_BINDING,
     TUSHARE_ETF_HIST_BINDING,
@@ -80,6 +83,7 @@ __all__ = [
     "TENCENT_ETF_HIST_BINDING",
     "TENCENT_INDEX_DAILY_BINDING",
     "TENCENT_VALUATION_BINDING",
+    "TUSHARE_BINDINGS",
     "TUSHARE_BOND_YIELD_BINDING",
     "TUSHARE_ETF_HIST_BINDING",
     "TUSHARE_ETF_NAV_PREMIUM_BINDING",
@@ -91,7 +95,6 @@ __all__ = [
     "EastMoneyMarketProvider",
     "FieldState",
     "FrameProvider",
-    "LegacyRouterProvider",
     "MacroFreeProvider",
     "MergeResult",
     "Provider",
@@ -105,8 +108,11 @@ __all__ = [
     "TencentQuoteProvider",
     "TushareETFProvider",
     "TushareHTTPClient",
+    "TushareProvider",
+    "default_bindings",
     "legacy_bindings",
     "merge_sources",
     "register_etf_macro_providers",
     "register_free_providers",
+    "register_tushare_provider",
 ]
