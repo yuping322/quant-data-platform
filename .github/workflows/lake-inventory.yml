@@ -5,9 +5,13 @@ permissions:
   contents: read
 jobs:
   inventory:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Inspect shard counts and dates (aggregates only)
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -37,7 +41,9 @@ jobs:
           with open(sys.argv[1]+".sample", "w") as sample:
               for name, paths in sorted(tables.items()):
                   print(f'{name}: {len(paths)} files')
-                  if name.startswith("daily/") or name == "meta/trading_calendar":
+                  if not name.startswith("daily/"):
+                      print(*paths, sep="\n", file=sample)
+                  else:
                       import re
                       # Include current-year shards so Q4 does not mask later monthly additions.
                       import datetime
@@ -55,7 +61,7 @@ jobs:
           import pandas as pd
           for path in sorted(root.rglob("*.parquet")):
               pf = pq.ParquetFile(path)
-              if "date" not in pf.schema_arrow.names:
+              if path.relative_to(root).parts[0] not in ("daily", "meta") or "date" not in pf.schema_arrow.names:
                   continue
               dates = pf.read(columns=["date"])["date"]
               print(path.relative_to(root), pc.max(dates), "rows", len(dates))
@@ -79,11 +85,14 @@ jobs:
           python - "$RUNNER_TEMP/sample" <<'PY'
           from pathlib import Path
           import os, sys, pandas as pd, tushare as ts
+          from scripts.fulla_inventory import inspect, probe
           pro = ts.pro_api(os.environ['TUSHARE_TOKEN'],timeout=15)
           pro._DataApi__http_url = "https://api.waditu.com/dataapi"
           base = Path(sys.argv[1]) / "daily"
           day = pd.Timestamp(max(pd.read_parquet(p,columns=['date']).date.max() for p in (base/'stock_daily').glob('*.parquet')))
           print("Reference session",day)
+          inspect(base.parent)
+          probe(day.date())
           for api in 'daily daily_basic adj_factor stk_limit moneyflow fund_daily fund_adj cb_daily top_list limit_list_d block_trade margin_detail moneyflow_hsgt index_dailybasic index_daily sw_daily'.split():
               try:
                   frame = getattr(pro,api)(trade_date=day.strftime('%Y%m%d'))
