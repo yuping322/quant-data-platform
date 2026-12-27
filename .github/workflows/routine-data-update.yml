@@ -10,6 +10,10 @@ on:
     - cron: "37 11 * * 6"    # Saturday 19:37, retry if needed
   workflow_dispatch:
     inputs:
+      test_release:
+        description: "Use the verified supplementary runtime for this manual run"
+        type: boolean
+        default: false
       mode:
         description: "Update mode (daily / weekly / monthly)"
         required: true
@@ -101,15 +105,23 @@ jobs:
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
       - name: Checkout release ref
+        if: ${{ !inputs.test_release }}
         uses: actions/checkout@v5
         with:
           ref: refs/tags/routine-lake-v2-r2
           persist-credentials: false
 
+      - name: Checkout candidate for manual verification
+        if: inputs.test_release
+        uses: actions/checkout@v5
+        with:
+          ref: refs/tags/routine-lake-v2-r3
+          persist-credentials: false
+
       - name: Log checked-out release
         env:
-          RESOLVED_REF: routine-lake-v2-r2
-          EXPECTED_SHA: be2cbbc63c91076dd748b3509fccdd23da915192
+          RESOLVED_REF: ${{ inputs.test_release && 'routine-lake-v2-r3' || 'routine-lake-v2-r2' }}
+          EXPECTED_SHA: ${{ inputs.test_release && 'ae2d02364e79e7ab54b5cbd573530eb2a70e9c85' || 'be2cbbc63c91076dd748b3509fccdd23da915192' }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
