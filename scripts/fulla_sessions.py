@@ -52,7 +52,11 @@ MIN_ROWS = {
 
 
 def sessions(root, today, requested):
-    frame = pd.read_parquet(root / "meta/trading_calendar.parquet")
+    files = [
+        root / "meta/trading_calendar.parquet",
+        *sorted((root / "meta/trading_calendar").glob("*.parquet")),
+    ]
+    frame = pd.concat([pd.read_parquet(path) for path in files], ignore_index=True)
     dates = pd.to_datetime(frame.date)
     if dates.max().date() < today:
         raise ValueError("Trading calendar expired")

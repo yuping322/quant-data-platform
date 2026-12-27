@@ -6,9 +6,10 @@ import argparse
 import hashlib
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -18,7 +19,7 @@ from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers import ProviderRequest, TushareProvider
 from qdata.quality.rules import check_frame_value_sanity, check_primary_key_duplicates
 from qdata.storage._parquet import write_atomic_parquet
-from scripts import fulla_sessions, fulla_snapshot
+from scripts import fulla_coverage, fulla_sessions, fulla_snapshot, fulla_supplement
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS, refresh_manifest
 
 
@@ -57,13 +58,47 @@ def new_disclosures(name: str, folder: Path, data: pd.DataFrame) -> pd.DataFrame
     return incoming.loc[~normalized_keys(incoming).isin(taken)]
 
 
+def resolve_revisions(frame, keys):
+    """Only a single explicitly marked revision may supersede competing values."""
+    flag = "_revision_flag"
+    payload = [c for c in frame if c != flag]
+    frame = frame.drop_duplicates().reset_index(drop=True)
+    duplicates = frame.duplicated(keys, keep=False)
+    keep = [frame.loc[~duplicates, payload]]
+    pending = []
+    resolved = 0
+    for _, group in frame.loc[duplicates].groupby(keys, dropna=False):
+        values = group[payload].drop_duplicates()
+        if len(values) == 1:
+            keep.append(values)
+            continue
+        if flag in group:
+            flags = pd.to_numeric(group[flag], errors="coerce")
+            marked = group.loc[flags.eq(1), payload].drop_duplicates()
+            if flags.isin([0, 1]).all() and len(marked) == 1:
+                keep.append(marked)
+                resolved += 1
+                continue
+        pending.append(group)
+    held = pd.concat(pending, ignore_index=True) if pending else frame.iloc[:0]
+    return pd.concat(keep, ignore_index=True), held, resolved
+
+
 def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any]:
     report: dict[str, Any] = {}
     for name in WEEKLY_EXTRA_DATASETS:
         frames = []
-        for delta in range(days):
-            day = through - timedelta(days=delta)
-            response = provider.fetch(ProviderRequest(dataset=name, start=day, end=day))
+        review = root.parent / "disclosure_review" / name
+        retry_days = set()
+        folder = root / "quarterly" / name
+        for file in review.glob("*.parquet"):
+            unresolved = new_disclosures(name, folder, pd.read_parquet(file))
+            retry_days.update(date.fromisoformat(str(x)[:10]) for x in unresolved.pub_date)
+        lookback = {through - timedelta(days=i) for i in range(days)}
+        for day in sorted(lookback | retry_days, reverse=True):
+            response = provider.fetch(
+                ProviderRequest(dataset=name, start=day, end=day, parameters={"include_revision_flag": True})
+            )
             if response.error:
                 # A source outage must not overwrite existing statements or
                 # block unrelated daily bars. Explicitly mark a degraded feed.
@@ -82,13 +117,15 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
         folder = root / "quarterly" / name
         fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True))
         keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
-        conflicts = fresh.duplicated(subset=keys, keep=False)
-        # Do not guess which version of simultaneous disclosures is authoritative.
-        # Neither variant is published. Subsequent queries retry the same dates.
-        held = int(conflicts.sum())
+        fresh, pending, resolved = resolve_revisions(fresh, keys)
+        held = len(pending)
         if held:
             print(f"::warning::{name} held {held} conflicting disclosure rows for review")
-            fresh = fresh.loc[~conflicts]
+            review.mkdir(parents=True, exist_ok=True)
+            stamp = hashlib.sha256(pd.util.hash_pandas_object(pending, index=False).values.tobytes())
+            target = review / f"{stamp.hexdigest()}.parquet"
+            if not target.exists():
+                pending.to_parquet(target, index=False)
         if not fresh.empty:
             if (pd.to_datetime(fresh.pub_date).dt.date > through).any():
                 raise ValueError("Future disclosure")
@@ -106,6 +143,8 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
                     group, target, schema={f.name: f.dtype for f in DEFAULT_CONTRACTS.get(name).fields}
                 )
         report[name] = {"appended": len(fresh), "conflicting_rows_held": held}
+        if resolved:
+            report[name]["revisions_resolved"] = resolved
     return report
 
 
@@ -132,6 +171,11 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             31 if mode == "monthly" else 10,
             TushareProvider(min_interval_sec=0.3),
         )
+    supplement = {}
+    if not promote and not requested:
+        supplement = fulla_supplement.update(
+            source, date.fromisoformat(feed["through"]), mode, datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        )
     current = fulla_snapshot.build(root, source)
     if current != fulla_snapshot.build(root, source):
         raise ValueError("Repeat import produced another version")
@@ -141,6 +185,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     for name, stats in verification["latest"].items():
         if stats["day"] != feed["tables"][name]["through"]:
             raise ValueError(f"{name}: read path has stale rows")
+    audit = fulla_coverage.coverage(source, feed, extra, supplement, verification["by_table"])
     summary = refresh_manifest(source, root / "manifest.json", snapshot_id=current)
     return {
         "mode": mode,
@@ -148,6 +193,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         "snapshot": current,
         "daily": feed,
         "weekly": extra,
+        "coverage": audit,
         "gate": verification,
         "manifest": summary,
     }

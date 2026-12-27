@@ -1,0 +1,52 @@
+name: FullA supplement trial (read only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  trial:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install runtime
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          pip install -q -e '.[tushare]'
+      - name: Read compatibility sample
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'unlink "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          rclone lsf "$LAKE/market_data" -R --files-only --fast-list > "$RUNNER_TEMP/list"
+          python - "$RUNNER_TEMP/list" > "$RUNNER_TEMP/files" <<'PY'
+          import sys, re, datetime
+          from pathlib import Path
+          from scripts.fulla_sessions import APIS
+          files=Path(sys.argv[1]).read_text().splitlines()
+          years=[str(datetime.date.today().year-i) for i in range(2)]
+          for f in files:
+              if not f.endswith('.parquet') or any(p.startswith(('.','_')) for p in f.split('/')):
+                  continue
+              name=f.split('/')[1]
+              if name not in APIS or re.search(r'/[0-9]{4}_[0-9]{2}_[0-9]{2}.parquet$', f):
+                  print(f)
+              elif name in ('index_daily','stock_daily') and any('/'+y in f for y in years):
+                  print(f)
+          PY
+          rclone copy "$LAKE/market_data" "$RUNNER_TEMP/test/market_data" --files-from "$RUNNER_TEMP/files" --transfers 12 --retries 4
+      - name: Verify additions without publishing
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+        run: python -u -m scripts.fulla_trial "$RUNNER_TEMP/test"

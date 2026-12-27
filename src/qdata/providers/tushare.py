@@ -757,7 +757,12 @@ class TushareProvider(Provider):
                 raw = self._call(endpoint, ann_date=trade_date)
             else:
                 raw = self._call(endpoint, start_date=start, end_date=end)
-            return norm_fn(raw) if not raw.empty else raw
+            if raw.empty:
+                return raw
+            result = norm_fn(raw)
+            if request.parameters.get("include_revision_flag") and "update_flag" in raw:
+                result["_revision_flag"] = raw["update_flag"]
+            return result
 
         raise ValueError(f"Unsupported dataset for TushareProvider: {dataset}")
 

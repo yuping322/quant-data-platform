@@ -1,0 +1,463 @@
+"""Bounded, independent supplement refreshes using the same append-only publication gate."""
+
+from __future__ import annotations
+
+import time
+from datetime import timedelta
+from functools import lru_cache
+
+import pandas as pd
+
+from qdata.providers import TushareProvider
+from scripts.fulla_coverage import LEGACY, append, max_day, read
+from scripts.fulla_derived import derive, recent
+
+VIEWS = (
+    "index_components",
+    "index_valuation",
+    "index_weekly",
+    "index_monthly",
+    "stock_weekly",
+    "stock_monthly",
+    "market_spot",
+    "index_spot",
+    "limit_stats",
+    "limit_down_pool",
+    "limit_up_pool",
+    "macro_indicator",
+    "macro_series",
+)
+DAILY = (
+    "shibor_rate",
+    "stock_suspend",
+    "st_history",
+    "etf_share_flow",
+    "etf_nav_premium",
+    "fund_nav",
+    "daily_basic",
+    "call_auction",
+    "index_valuation",
+    "limit_down_pool",
+    "limit_up_pool",
+    "limit_stats",
+    "market_spot",
+    "index_spot",
+    "currency_exchange_rate",
+    "bond_yield",
+)
+EXTRA = (
+    "industry",
+    "lof_list",
+    "disclosure_date",
+    "dividend_detail",
+    "option_list",
+    "option_daily",
+    "chip_distribution",
+    "broker_recommend",
+    "institutional_research",
+    "shareholder_changes",
+    "commodity_futures_daily",
+    "dragon_tiger_detail",
+    "north_holdings",
+    "analyst_report",
+    "stock_announcement",
+    "foreign_trade",
+)
+PERIODS = {
+    "cpi_data": ("cn_cpi", {"nt_yoy": "cpi_yoy", "nt_mom": "cpi_mom", "nt_val": "cpi_level"}),
+    "ppi_data": ("cn_ppi", {"ppi_yoy": "ppi_yoy", "ppi_mom": "ppi_mom"}),
+    "m2_supply": ("cn_m", {}),
+    "pmi_index": (
+        "cn_pmi",
+        {
+            "pmi010000": "pmi_manufacturing",
+            "pmi020100": "pmi_non_manufacturing",
+            "pmi030000": "pmi_composite",
+        },
+    ),
+    "social_financing": ("sf_month", {"inc_month": "total_amount"}),
+    "gdp_data": ("cn_gdp", {}),
+    "foreign_trade": ("external", {"exp": "export_amount", "imp": "import_amount"}),
+}
+
+
+def normalized(raw, mapping):
+    frame = raw.rename(columns=mapping).copy()
+    if "ts_code" in frame and "symbol" not in frame:
+        frame = frame.rename(columns={"ts_code": "symbol"})
+    if "trade_date" in frame and "date" not in frame:
+        frame = frame.rename(columns={"trade_date": "date"})
+    return frame
+
+
+def concat(parts):
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+class Refresh:
+    def __init__(self, source, end, observed, days, call):
+        self.source = source
+        self.end = end
+        self.observed = observed
+        self.period = days
+        self.start = end - timedelta(days=days)
+        self.call = lru_cache(maxsize=96)(call)
+        self.calendar = read(source, "trading_calendar", ["date", "is_trading_day"])
+        self.open = pd.DatetimeIndex(
+            pd.to_datetime(
+                self.calendar.loc[
+                    self.calendar.is_trading_day.astype(str).str.lower().isin(["1", "true", "1.0"]), "date"
+                ]
+            ).unique()
+        ).sort_values()
+        self.days = [d.strftime("%Y%m%d") for d in self.open if self.start <= d.date() <= end]
+        self.window = {"start_date": self.start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
+
+    def pages(self, api, **kwargs):
+        parts = []
+        seen = set()
+        for i in range(60):
+            raw = self.call(api, limit=1000, offset=i * 1000, **kwargs)
+            if raw.empty:
+                break
+            stamp = tuple(raw.iloc[0].astype(str))
+            if stamp in seen or len(raw) > 1000:
+                raise ValueError("pagination ignored")
+            seen.add(stamp)
+            parts.append(raw)
+            if len(raw) < 1000:
+                break
+        else:
+            raise ValueError("page budget")
+        return concat(parts)
+
+    def batches(self, api, field="trade_date", **kwargs):
+        frames = []
+        for day in self.days:
+            part = self.call(api, **{field: day}, **kwargs)
+            if part.empty:
+                continue
+            if field in part and not part[field].astype(str).str.replace("-", "").eq(day).all():
+                raise ValueError("ignored date")
+            if len(part) >= 5000 and len(part) % 1000 == 0:
+                part = self.pages(api, **{field: day}, **kwargs)
+            frames.append(part)
+        return concat(frames)
+
+    def inputs(self, name):
+        if name in VIEWS:
+            span = 100 if name.endswith(("monthly", "weekly")) else self.period
+            return derive(
+                self.source, name, self.end - timedelta(days=span), self.end, self.open
+            ), "fulla.view"
+        if name == "trading_calendar":
+            last = max_day(self.source, name, "date")
+            if last is None:
+                raise ValueError("missing calendar")
+            if (last - self.observed).days > 100:
+                return pd.DataFrame(), "calendar_not_due"
+            raw = self.call(
+                "trade_cal",
+                exchange="SSE",
+                start_date=(last + timedelta(days=1)).strftime("%Y%m%d"),
+                end_date=f"{self.observed.year + 1}1231",
+            )
+            if raw.empty:
+                raise ValueError("calendar extension unavailable")
+            f = normalized(raw, {"cal_date": "date", "is_open": "is_trading_day"})
+            if not set(f.is_trading_day.astype(str)) <= {"0", "1"}:
+                raise ValueError("invalid session")
+            f["is_trading_day"] = f.is_trading_day.astype(int).astype(bool)
+            if not set(pd.to_datetime(f.date)) == set(
+                pd.date_range(last + timedelta(days=1), pd.to_datetime(f.date).max())
+            ):
+                raise ValueError("incomplete calendar")
+            return f.assign(fetch_date=self.observed), "tushare.trade_cal"
+        if name == "index_weight":
+            codes = read(self.source, name, ["index_code"]).index_code.unique()
+            start = (self.end - timedelta(days=62)).strftime("%Y%m%d")
+            frames = []
+            for code in codes:
+                raw = self.pages(
+                    "index_weight", index_code=code, start_date=start, end_date=self.window["end_date"]
+                )
+                if raw.empty or not raw.index_code.eq(code).all():
+                    raise ValueError("missing index")
+                sums = raw.groupby("trade_date").weight.sum()
+                if not sums.between(98, 102).all():
+                    raise ValueError("partial weights")
+                frames.append(raw)
+            return normalized(concat(frames), {"con_code": "symbol"}), "tushare.index_weight"
+        if name in PERIODS:
+            api, mapping = PERIODS[name]
+            raw = self.call(api)
+            if raw.empty:
+                return raw, api
+            d = normalized(raw, mapping)
+            if "quarter" in d:
+                d["date"] = pd.PeriodIndex(d.quarter, freq="Q").end_time.normalize()
+            else:
+                d["date"] = pd.to_datetime(d.month.astype(str), format="%Y%m") + pd.offsets.MonthEnd(0)
+            return d[d.date.dt.date.between(self.end - timedelta(days=500), self.end)], api
+        return self.other(name)
+
+    def other(self, name):
+        if name == "shibor_rate":
+            raw = self.call(
+                "shibor",
+                start_date=(self.end - timedelta(days=90)).strftime("%Y%m%d"),
+                end_date=self.window["end_date"],
+            )
+            return raw.rename(
+                columns={
+                    x: "shibor_" + ("overnight" if x == "on" else x)
+                    for x in ["on", "1w", "2w", "1m", "3m", "6m", "9m", "1y"]
+                }
+            ), "shibor"
+        if name == "industry":
+            data = self.call("index_member_all", is_new="Y")
+            if len(data) < 4000 or len(data) >= 10000:
+                raise ValueError("incomplete industry universe")
+            return normalized(
+                data, {"l1_name": "industry_l1", "l2_name": "industry_l2", "l3_name": "industry_l3"}
+            ).assign(source="SW", fetch_date=self.observed), "index_member_all"
+        if name == "stock_info":
+            data = self.pages("stock_basic", list_status="L")
+            if len(data) < 4000:
+                raise ValueError("partial listing")
+            data = concat(
+                [data, self.pages("stock_basic", list_status="D"), self.pages("stock_basic", list_status="P")]
+            )
+            return normalized(data, {}).assign(fetch_date=self.observed), "stock_basic"
+        if name in ("fund_list", "etf_list", "lof_list"):
+            market = ["O"] if name == "fund_list" else ["E"]
+            funds = concat([self.pages("fund_basic", market=m, status="L") for m in market])
+            if name == "lof_list":
+                kind = name.split("_")[0].upper()
+                funds = funds[funds.name.str.contains(kind, case=False, na=False)]
+            code = name.split("_")[0] + "_code"
+            return normalized(funds, {"ts_code": code, "list_date": "listing_date"}).assign(
+                fetch_date=self.observed
+            ), "fund_basic"
+        if name == "convert_bond_list":
+            data = self.pages("cb_basic")
+            return normalized(
+                data,
+                {
+                    "ts_code": "bond_code",
+                    "bond_short_name": "bond_name",
+                    "stk_code": "stock_code",
+                    "stk_short_name": "stock_name",
+                    "list_date": "listing_date",
+                },
+            ).assign(fetch_date=self.observed), "cb_basic"
+        if name == "concept_list":
+            data = self.pages("ths_index", exchange="A")
+            return normalized(
+                data, {"ts_code": "concept_code", "name": "concept_name", "count": "stock_count"}
+            ).assign(fetch_date=self.observed, source="ths_index"), "ths_index"
+        if name in ("dividend", "dividend_detail"):
+            data = self.batches("dividend", "ex_date")
+            return normalized(
+                data,
+                {"cash_div_tax": "cash_dividend", "stk_div": "stock_dividend"}
+                if name == "dividend"
+                else {
+                    "stk_div": "stock_div",
+                    "stk_bo_rate": "bonus_distribution",
+                    "stk_co_rate": "transfer_div",
+                },
+            ), "dividend"
+        if name == "shareholder":
+            raw = self.pages("stk_holdernumber", **self.window)
+            return normalized(
+                raw, {"end_date": "report_date", "holder_num": "num_shareholders"}
+            ), "stk_holdernumber"
+        if name == "restricted_release":
+            data = normalized(self.pages("share_float", **self.window), {"float_date": "release_date"})
+            if data.empty:
+                return data, "share_float"
+            if data.duplicated().any():
+                raise ValueError("duplicate holders")
+            data = data.groupby(["symbol", "release_date"], as_index=False)[
+                ["float_share", "float_ratio"]
+            ].sum(min_count=1)
+            data["release_shares"] = data.float_share * 10000
+            data["release_ratio"] = data.float_ratio
+            return data, "share_float"
+        if name in ("performance_forecast", "performance_express"):
+            api = "forecast_vip" if name == "performance_forecast" else "express_vip"
+            raw = self.pages(api, **self.window)
+            f = normalized(
+                raw,
+                {
+                    "ann_date": "announce_date",
+                    "end_date": "period",
+                    "type": "forecast_type",
+                    "revenue": "operating_revenue",
+                    "n_income": "net_profit",
+                    "diluted_eps": "eps",
+                    "diluted_roe": "roe",
+                    "p_change_min": "change_ratio_lower",
+                    "p_change_max": "change_ratio_upper",
+                },
+            )
+            if not f.empty and api == "forecast_vip":
+                f["net_profit_lower"] = f.net_profit_min * 10000
+                f["net_profit_upper"] = f.net_profit_max * 10000
+            if "period" in f:
+                f["period"] = pd.to_datetime(f.period).dt.strftime("%Y-%m-%d")
+            return f, api
+        if name == "disclosure_date":
+            period = (pd.Timestamp(self.end).to_period("Q") - 1).end_time
+            raw = self.pages("disclosure_date", end_date=period.strftime("%Y%m%d"))
+            return normalized(
+                raw, {"end_date": "report_date", "pre_date": "disclosure_date"}
+            ), "disclosure_date"
+        if name == "repurchase":
+            return normalized(
+                self.pages("repurchase", **self.window),
+                {
+                    "ann_date": "announce_date",
+                    "vol": "repurchase_shares",
+                    "amount": "repurchase_amount",
+                    "low_limit": "price_low",
+                    "high_limit": "price_high",
+                    "proc": "status",
+                },
+            ), "repurchase"
+        if name == "name_history":
+            return normalized(
+                self.pages("namechange", **self.window), {"start_date": "effective_date", "name": "new_name"}
+            ), "namechange"
+        if name in ("etf_nav_premium", "etf_share_flow", "fund_nav"):
+            return self.etf(name)
+        if name == "option_list":
+            data = concat([self.pages("opt_basic", exchange=ex) for ex in ("SSE", "SZSE")])
+            return data.rename(columns={"opt_code": "underlying"}).assign(
+                fetch_date=self.observed
+            ), "opt_basic"
+        if name == "broker_recommend":
+            raw = self.call("broker_recommend", month=self.end.strftime("%Y%m"))
+            return normalized(raw, {}).assign(date=self.observed), "broker_recommend"
+        return self.cross_section(name)
+
+    def etf(self, name):
+        if name == "etf_share_flow":
+            frame = normalized(self.batches("fund_share"), {"ts_code": "etf_code"})
+            if frame.empty:
+                return frame, "fund_share"
+            frame["ann_date"] = frame.date
+        else:
+            frame = normalized(
+                self.batches("fund_nav", "nav_date", market="E"), {"nav_date": "date", "ts_code": "etf_code"}
+            )
+            if frame.empty:
+                return frame, "fund_nav"
+            frame = frame[pd.to_datetime(frame.ann_date, errors="coerce").dt.date <= self.observed]
+            if name == "fund_nav":
+                return frame.rename(
+                    columns={"etf_code": "fund_code", "unit_nav": "nav", "accum_nav": "acc_nav"}
+                ), "fund_nav"
+        close = recent(self.source, "etf_hist", self.start, self.end)[["etf_code", "date", "close"]]
+        close["date"] = pd.to_datetime(close.date)
+        frame["date"] = pd.to_datetime(frame.date)
+        data = frame.merge(close, on=["etf_code", "date"], validate="m:1")
+        if name == "etf_share_flow":
+            return data, "fund_share"
+        data = data[data.unit_nav > 0].copy()
+        data["premium_rate"] = data.close / data.unit_nav - 1
+        return data, "fund_nav"
+
+    def cross_section(self, name):
+        endpoints = {
+            "daily_basic": ("daily_basic", {"float_share": "circulating_shares"}),
+            "call_auction": ("stk_auction", {"vol": "volume"}),
+            "st_history": ("stock_st", {"type": "st_type"}),
+            "stock_suspend": ("suspend_d", {}),
+            "chip_distribution": ("cyq_perf", {}),
+            "option_daily": ("opt_daily", {"vol": "volume", "oi": "open_interest"}),
+            "north_holdings": ("hk_hold", {"vol": "holding_shares", "ratio": "holding_ratio"}),
+            "commodity_futures_daily": ("fut_daily", {"vol": "volume", "oi": "open_interest"}),
+            "dragon_tiger_detail": (
+                "top_inst",
+                {
+                    "exalter": "broker",
+                    "side": "type",
+                    "buy": "buy_amount",
+                    "sell": "sell_amount",
+                    "net_buy": "net_amount",
+                },
+            ),
+        }
+        ranges = {
+            "institutional_research": (
+                "stk_surv",
+                {"surv_date": "survey_date", "fund_visitors": "institution", "rece_place": "summary"},
+            ),
+            "shareholder_changes": (
+                "stk_holdertrade",
+                {
+                    "ann_date": "announce_date",
+                    "holder_name": "shareholder",
+                    "change_vol": "change_shares",
+                    "after_share": "after_shares",
+                },
+            ),
+            "analyst_report": (
+                "report_rc",
+                {"report_date": "pub_date", "org_name": "broker", "report_title": "title"},
+            ),
+            "stock_announcement": ("anns_d", {"ann_date": "announce_date"}),
+            "currency_exchange_rate": ("fx_daily", {"bid_close": "usd_cny"}),
+            "bond_yield": (
+                "us_tycr",
+                {"y2": "yield_us_2y", "y5": "yield_us_5y", "y10": "yield_us_10y", "y30": "yield_us_30y"},
+            ),
+        }
+        if name in ranges:
+            api, mapping = ranges[name]
+            params = dict(self.window)
+            if name == "currency_exchange_rate":
+                params["ts_code"] = "USDCNY.FXCM"
+            return normalized(self.pages(api, **params), mapping), api
+        api, mapping = endpoints[name]
+        raw = self.batches(api)
+        if raw.empty:
+            return raw, api
+        f = normalized(raw, mapping)
+        if name == "option_daily":
+            f = f.rename(columns={"symbol": "ts_code"})
+        if name == "call_auction":
+            f["time"] = "09:25:00"
+        if name == "st_history":
+            f["is_st"] = True
+        return f, api
+
+
+def update(source, end, mode, observed, call=None, budget=720):
+    if call is None:
+        call = TushareProvider(timeout=10, min_interval_sec=0.34, max_retries=2)._call
+    start = time.monotonic()
+    fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], call)
+    names = list(DAILY)
+    if mode != "daily":
+        names = list(dict.fromkeys([*sorted(LEGACY), *DAILY, *VIEWS, *EXTRA]))
+    result = {}
+    for name in names:
+        if time.monotonic() - start > budget:
+            result[name] = {"state": "deferred"}
+            print(f"::warning::{name} outside time budget")
+            continue
+        try:
+            frame, origin = fetch.inputs(name)
+            report = append(source, name, frame, origin)
+            if origin == "calendar_not_due":
+                report["state"] = "not_due"
+            result[name] = {**report, "source": origin}
+            print("Supplement", name, result[name], flush=True)
+        except Exception as exc:
+            # Never include SDK exception text: upstream error messages may contain credentials.
+            result[name] = {"state": "failed", "error": type(exc).__name__}
+            print(f"::warning::{name} refresh failed ({type(exc).__name__}), kept history", flush=True)
+    return result
