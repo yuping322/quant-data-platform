@@ -31,7 +31,9 @@ def keys_for(frame, keys):
     out = frame[keys].copy()
     for key in keys:
         if key.endswith("date"):
-            out[key] = pd.to_datetime(out[key], errors="coerce").dt.strftime("%Y-%m-%d")
+            out[key] = pd.to_datetime(out[key].astype("string"), format="mixed", errors="raise").dt.strftime(
+                "%Y-%m-%d"
+            )
         else:
             out[key] = out[key].astype("string").str.strip()
     return pd.MultiIndex.from_frame(out)
@@ -44,6 +46,10 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     contract = DEFAULT_CONTRACTS.get(name)
     keys = ["date"] if name == "trading_calendar" else list(contract.storage_key)
     schema = {f.name: f.dtype for f in contract.fields}
+    if name == "eco_calendar":
+        schema.update({key + "_raw": "string" for key in ("value", "pre_value", "fore_value")})
+    if name in ("audit_opinion", "fund_portfolio", "revenue_composition"):
+        schema.update(ann_date="date", fetch_date="date")
     data = frame[[c for c in frame if c in schema]].copy()
     if name == "convert_bond_list":
         for col in ("bond_code", "stock_code"):
@@ -53,7 +59,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         raise ValueError("missing key columns")
     for col in data:
         if schema[col] == "date":
-            data[col] = pd.to_datetime(data[col].astype("string"), errors="coerce").dt.date
+            data[col] = pd.to_datetime(data[col].astype("string"), format="mixed", errors="coerce").dt.date
         elif schema[col] in ("float64", "int64"):
             data[col] = pd.to_numeric(data[col], errors="raise").astype(
                 "Int64" if schema[col] == "int64" else "float64"
@@ -63,7 +69,14 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     if data[keys].isna().any().any():
         raise ValueError("null key")
     metrics = [c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date")]
-    if not metrics and name not in {"index_components", "concept_member", "theme_stock"}:
+    # These keys themselves encode a membership, a named theme or a visit.
+    if not metrics and name not in {
+        "index_components",
+        "concept_member",
+        "theme_stock",
+        "institutional_research",
+        "theme_meta",
+    }:
         raise ValueError("missing observation")
     if metrics:
         data = data.loc[~data[metrics].isna().all(axis=1)].copy()
@@ -146,7 +159,7 @@ def max_day(source, name, column):
         if column not in pf.schema_arrow.names:
             continue
         values = pf.read(columns=[column]).column(0).to_pandas()
-        last = pd.to_datetime(values.astype("string"), errors="coerce").max()
+        last = pd.to_datetime(values.astype("string"), format="mixed", errors="coerce").max()
         if pd.notna(last):
             dates.append(last.date())
     return max(dates, default=None)
@@ -178,6 +191,9 @@ def coverage(source: Path, feed, weekly, extra, rows):
             age = 160
         elif name == "trading_calendar":
             age = -45
+        elif name in ("audit_opinion", "revenue_composition", "fund_portfolio"):
+            column = "date" if name == "fund_portfolio" else "report_date"
+            age = {"audit_opinion": 510, "revenue_composition": 310, "fund_portfolio": 150}[name]
         elif name == "disclosure_date":
             column = "report_date"
             age = 180

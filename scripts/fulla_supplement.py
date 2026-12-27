@@ -123,6 +123,8 @@ class Refresh:
             if api in ("fund_basic", "stock_basic", "share_float", "disclosure_date", "opt_basic")
             else 1000
         )
+        if api == "eco_cal":
+            size = 100
         for i in range(60):
             raw = self.call(api, limit=size, offset=i * size, **kwargs)
             if raw.empty:
@@ -454,7 +456,7 @@ class Refresh:
         return f, api
 
 
-def update(source, end, mode, observed, call=None, budget=720):
+def update(source, end, mode, observed, call=None, budget=1200):
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
     start = time.monotonic()
@@ -484,8 +486,14 @@ def update(source, end, mode, observed, call=None, budget=720):
                 "option_daily",
                 "concept_member",
                 "theme_stock",
+                "audit_opinion",
+                "fund_portfolio",
+                "revenue_composition",
             ):
                 report["scope"] = {
+                    "audit_opinion": "每周轮换最多40只股票",
+                    "fund_portfolio": "每周轮换最多20只股票或混合基金",
+                    "revenue_composition": "最近披露期结束的半年报或年报按产品统计",
                     "bond_yield": "US Treasury",
                     "stock_minute": "latest SSE 50",
                     "index_minute": "tracked indices",

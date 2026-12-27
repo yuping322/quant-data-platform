@@ -245,3 +245,86 @@ def test_currency_quotes_are_cny_per_unit():
     assert fx.usd_cny.item() == pytest.approx(6.4)
     assert fx.jpy_cny.item() == pytest.approx(0.05)
     assert convert_euros(tree, date(2026, 12, 25), date(2026, 12, 26)).empty
+
+
+def test_observed_keys_and_mixed_dates(tmp_path):
+    for name, frame in (
+        ("theme_meta", {"name": ["电力"], "source": ["ths_index"]}),
+        (
+            "institutional_research",
+            {"symbol": ["a", "b"], "survey_date": ["2026-12-10", "20261211"], "institution": ["x", "y"]},
+        ),
+    ):
+        data = pd.DataFrame(frame)
+        assert cache.append(tmp_path, name, data, "test")["added"] == len(data)
+        assert cache.append(tmp_path, name, data, "test")["added"] == 0
+    with pytest.raises(ValueError, match="missing observation"):
+        cache.append(tmp_path, "shibor_rate", pd.DataFrame({"date": ["20261223"]}), "test")
+
+
+def test_calendar_keeps_units_without_guessing(tmp_path):
+    from scripts.fulla_optional import calendar_values
+
+    data = calendar_values(
+        pd.DataFrame(
+            {
+                "date": ["20261225"],
+                "country": ["中国"],
+                "event": ["测试"],
+                "value": ["-0.2%"],
+                "fore_value": ["--"],
+                "pre_value": ["3万"],
+            }
+        )
+    )
+    assert cache.append(tmp_path, "eco_calendar", data, "test")["added"] == 1
+    row = cache.read(tmp_path, "eco_calendar").iloc[0]
+    assert row.value == -0.2 and row.value_raw == "-0.2%"
+    assert pd.isna(row.fore_value) and pd.isna(row.pre_value) and row.pre_value_raw == "3万"
+
+
+@pytest.mark.parametrize("audit", [True, False])
+def test_disclosed_reports_only(tmp_path, audit):
+    code = "600000.SH" if audit else "000001.OF"
+    field = "symbol" if audit else "fund_code"
+    name = "audit_opinion" if audit else "fund_portfolio"
+    listing = "stock_info" if audit else "fund_list"
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({field: [code], "name": ["test"]}).to_parquet(tmp_path / f"meta/{listing}.parquet")
+
+    def query(api, **params):
+        assert params["ts_code"] == code
+        return pd.DataFrame(
+            {
+                "ts_code": [code, code],
+                "ann_date": ["20261020", "20261230"],
+                "end_date": ["20260930", "20260930"],
+                **({"audit_result": ["a", "b"]} if audit else {"symbol": ["a", "b"], "amount": [1, 2]}),
+            }
+        )
+
+    f = extra.Refresh(tmp_path, date(2026, 12, 25), date(2026, 12, 27), 10, query)
+    data, origin = f.inputs(name)
+    assert cache.append(tmp_path, name, data, origin)["added"] == 1
+    assert cache.read(tmp_path, name).ann_date.tolist() == [date(2026, 10, 20)]
+
+
+@pytest.mark.parametrize(
+    ("day", "period"), [("2026-12-25", "20260630"), ("2026-04-01", "20250630"), ("2026-05-01", "20251231")]
+)
+def test_revenue_queries_published_semester(tmp_path, day, period):
+    def query(api, **params):
+        assert api == "fina_mainbz_vip" and params["period"] == period and params["type"] == "P"
+        return pd.DataFrame(
+            {
+                "end_date": [period],
+                "ts_code": ["a"],
+                "bz_item": ["b"],
+                "bz_sales": [7.0],
+                "curr_type": ["CNY"],
+            }
+        )
+
+    f = extra.Refresh(tmp_path, date.fromisoformat(day), date.fromisoformat(day), 10, query)
+    data, origin = f.inputs("revenue_composition")
+    assert cache.append(tmp_path, "revenue_composition", data, origin)["added"] == 1

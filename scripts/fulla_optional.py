@@ -46,6 +46,57 @@ def option_surface(refresh):
     return response.data, "tushare.opt_daily"
 
 
+def reported(refresh, audit):
+    """Cycle through a bounded subset of actual active codes. Keep announcement dates."""
+    name, key, api = (
+        ("stock_info", "symbol", "fina_audit") if audit else ("fund_list", "fund_code", "fund_portfolio")
+    )
+    data = read(refresh.source, name)
+    if data.empty:
+        return pd.DataFrame()
+    if audit:
+        if "delist_date" in data:
+            data = data[data.delist_date.isna()]
+        pattern = r"\d{6}\.(?:SH|SZ|BJ)"
+    else:
+        if "fund_type" in data:
+            data = data[data.fund_type.str.contains("股票|混合", na=False)]
+        pattern = r"\d{6}\.OF"
+    codes = sorted(data.loc[data[key].astype("string").str.fullmatch(pattern, na=False), key].unique())
+    if not codes:
+        return pd.DataFrame()
+    n = min(40 if audit else 20, len(codes))
+    offset = (refresh.observed.toordinal() // 7 * n) % len(codes)
+    start = (pd.Timestamp(refresh.end) - pd.Timedelta(days=540 if audit else 215)).strftime("%Y%m%d")
+    stop = refresh.window["end_date"]
+    parts = []
+    for code in (codes + codes)[offset : offset + n]:
+        rows = refresh.pages(api, ts_code=code, start_date=start, end_date=stop)
+        if rows.empty:
+            continue
+        if not rows.ts_code.eq(code).all():
+            raise ValueError("ignored code")
+        ann = pd.to_datetime(rows.ann_date.astype("string"), format="%Y%m%d", errors="coerce")
+        period = pd.to_datetime(rows.end_date.astype("string"), format="%Y%m%d", errors="coerce")
+        parts.append(rows.loc[ann.le(pd.Timestamp(stop)) & ann.ge(period) & period.ge(pd.Timestamp(start))])
+    return (
+        pd.concat(parts, ignore_index=True).assign(fetch_date=refresh.observed) if parts else pd.DataFrame()
+    )
+
+
+def calendar_values(data):
+    """Retain original units. Only unambiguous numeric and percent-point quotes get numbers."""
+    raw = data.copy()
+    for key in ("value", "pre_value", "fore_value"):
+        if key not in raw:
+            continue
+        text = raw[key].astype("string").str.strip().replace(["", "--", "-", "N/A"], pd.NA)
+        raw[key + "_raw"] = text
+        numeric = text.str.extract(r"^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))[%\uFF05]?$", expand=False)
+        raw[key] = pd.to_numeric(numeric, errors="coerce")
+    return raw
+
+
 def optional(refresh, name):
     if name == "ah_premium":
         raw = refresh.batches("stk_ah_comparison")
@@ -146,7 +197,7 @@ def optional(refresh, name):
         raw["content_hash"] = raw.content.map(lambda x: hashlib.sha256(x.encode()).hexdigest())
         return raw.assign(source_id=src, source=src), "news"
     if name == "eco_calendar":
-        return refresh.pages("eco_cal", **refresh.window), "eco_cal"
+        return calendar_values(refresh.pages("eco_cal", **refresh.window)), "eco_cal"
     if name == "gold_price":
         raw = refresh.call("sge_daily", ts_code="Au99.99", **refresh.window)
         return raw.rename(columns={"trade_date": "date", "close": "gold_price_cny"}), "sge_daily"
@@ -170,7 +221,7 @@ def optional(refresh, name):
             }
         ), api
     if name == "audit_opinion":
-        raw = refresh.pages("fina_audit", **refresh.window)
+        raw = reported(refresh, audit=True)
         return raw.rename(
             columns={
                 "ts_code": "symbol",
@@ -180,7 +231,18 @@ def optional(refresh, name):
             }
         ), "fina_audit"
     if name == "revenue_composition":
-        raw = refresh.pages("fina_mainbz_vip", type="P", **refresh.window)
+        # Product breakdowns are commonly available in half-year and annual reports.
+        # Select a period after the filing window, not the last few calendar days.
+        end = refresh.end
+        year = end.year if end.month >= 9 else end.year - 1
+        period = f"{year}1231" if 5 <= end.month <= 8 else f"{year}0630"
+        raw = refresh.pages("fina_mainbz_vip", type="P", period=period)
+        if not raw.empty:
+            if not raw.end_date.astype(str).eq(period).all():
+                raise ValueError("ignored date")
+            if "curr_type" in raw:
+                raw = raw.loc[raw.curr_type.eq("CNY")]
+            raw = raw.assign(fetch_date=refresh.observed)
         return raw.rename(
             columns={
                 "ts_code": "symbol",
@@ -192,7 +254,7 @@ def optional(refresh, name):
             }
         ).assign(segment_type="P"), "fina_mainbz_vip"
     if name == "fund_portfolio":
-        raw = refresh.pages("fund_portfolio", **refresh.window)
+        raw = reported(refresh, audit=False)
         return raw.rename(
             columns={
                 "ts_code": "fund_code",
