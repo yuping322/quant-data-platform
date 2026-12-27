@@ -54,3 +54,16 @@ def test_only_one_scheduled_writer_and_immutable_runtime():
     assert text.index("cmp - \"$RUNNER_TEMP/base-pointer\"") < text.index(
         'rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT"'
     )
+
+
+def test_verified_release_is_the_default_for_all_events():
+    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]
+    steps = job["steps"]
+    checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkouts) == 1 and "if" not in checkouts[0]
+    ref = checkouts[0]["with"]["ref"]
+    env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
+    assert ref == "refs/tags/" + env["RESOLVED_REF"]
+    assert env["RESOLVED_REF"] == "routine-lake-v2-r3"
+    assert env["EXPECTED_SHA"] == "ae2d02364e79e7ab54b5cbd573530eb2a70e9c85"
+    assert job["timeout-minutes"] > sum(s.get("timeout-minutes", 0) for s in steps)
