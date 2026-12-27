@@ -10,6 +10,10 @@ on:
     - cron: "37 11 * * 6"    # Saturday 19:37, retry if needed
   workflow_dispatch:
     inputs:
+      test_release:
+        description: "Use the verified supplementary runtime for this manual run"
+        type: boolean
+        default: false
       mode:
         description: "Update mode (daily / weekly / monthly)"
         required: true
@@ -101,16 +105,25 @@ jobs:
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
       - name: Checkout release ref
+        if: ${{ !inputs.test_release }}
         uses: actions/checkout@v5
         with:
           ref: refs/tags/routine-lake-v2-r1
           persist-credentials: false
 
+      - name: Checkout candidate for manual verification
+        if: inputs.test_release
+        uses: actions/checkout@v5
+        with:
+          ref: refs/tags/routine-lake-v2-r2
+          persist-credentials: false
+
       - name: Log checked-out release
         env:
-          RESOLVED_REF: routine-lake-v2-r1
+          RESOLVED_REF: ${{ inputs.test_release && 'routine-lake-v2-r2' || 'routine-lake-v2-r1' }}
+          EXPECTED_SHA: ${{ inputs.test_release && 'be2cbbc63c91076dd748b3509fccdd23da915192' || 'c56bacab63e5b94cb6de72130cdc3fd4fab502e5' }}
         run: |
-          test "$(git rev-parse HEAD)" = "c56bacab63e5b94cb6de72130cdc3fd4fab502e5"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
           echo "RUN_REF=${RESOLVED_REF}" >> "$GITHUB_ENV"
           echo "RUN_SHA=${SHA}" >> "$GITHUB_ENV"
@@ -186,10 +199,19 @@ jobs:
                   print("/"+path+"/**",file=out)
           PYTHON
           args=(--fast-list --transfers 16 --checkers 16 --tpslimit 12 --retries 5 --stats 1m)
-          rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}"
+          # Transfer the two independent read-only trees concurrently. Both must verify.
+          rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}" &
+          canonical_pid=$!
           rclone copy "$GDRIVE_LAKE_PATH/market_data" market_data "${args[@]}" \
             --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
+          wait "$canonical_pid"
           rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
+          if [[ "$RUN_REF" != routine-lake-v2-r1 ]]; then
+            rclone lsf "$GDRIVE_LAKE_PATH" --dirs-only > "$RUNNER_TEMP/lake-dirs"
+            if grep -qx 'disclosure_review/' "$RUNNER_TEMP/lake-dirs"; then
+              rclone copy "$GDRIVE_LAKE_PATH/disclosure_review" disclosure_review "${args[@]}"
+            fi
+          fi
 
       - name: Resolve update mode
         id: resolve
@@ -224,6 +246,11 @@ jobs:
         run: |
           set -euo pipefail
           args=(--fast-list --checkers 16 --tpslimit 10 --retries 5 --low-level-retries 12)
+          if [[ -d "$LOCAL_LAKE_DIR/disclosure_review" ]]; then
+            rclone copy "$LOCAL_LAKE_DIR/disclosure_review" "$GDRIVE_LAKE_PATH/disclosure_review" \
+              "${args[@]}" --immutable --checksum
+            rclone check "$LOCAL_LAKE_DIR/disclosure_review" "$GDRIVE_LAKE_PATH/disclosure_review" "${args[@]}"
+          fi
           rclone copy "${LOCAL_LAKE_DIR}/canonical" "${GDRIVE_LAKE_PATH}/canonical" \
             "${args[@]}" --immutable --checksum --transfers 12
           rclone check "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" "${args[@]}" --one-way
@@ -252,6 +279,9 @@ jobs:
         run: |
           if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
             {
+              if [[ -f scripts/fulla_status.py ]]; then
+                python scripts/fulla_status.py "$REPORT_JSON"
+              fi
               echo "### Routine Data Lake Update Summary"
               echo ""
               echo "- **Release Ref**: \`${RUN_REF:-unknown}\` (\`${RUN_SHA:-unknown}\`)"
