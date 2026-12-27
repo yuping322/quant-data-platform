@@ -49,7 +49,7 @@ jobs:
                       import datetime
                       year = datetime.date.today().year
                       for path in paths:
-                          if path == max(paths) or re.search(f"/{year}[_\.]", path):
+                          if path in sorted(paths)[-3:] or (name=="daily/stock_daily" and f"/{year}_" in path):
                               print(path, file=sample)
           PY
           rclone copy "$LAKE/market_data" "$RUNNER_TEMP/sample" --files-from "$RUNNER_TEMP/paths.sample" --transfers 8
@@ -81,7 +81,7 @@ jobs:
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
         run: |
-          pip install -q tushare
+          pip install -q -e '.[tushare]'
           python - "$RUNNER_TEMP/sample" <<'PY'
           from pathlib import Path
           import os, sys, pandas as pd, tushare as ts
