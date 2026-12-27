@@ -39,3 +39,48 @@ def test_independent_audit(fault):
             verify_sessions(*args)
     else:
         assert len(verify_sessions(*args)) == 15
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "wrong_id", "partial", "wrong_year", "duplicate", "unsafe", "missing", "empty_table"]
+)
+def test_v2_payload_matches_source(fault):
+    from scripts.fulla_health import verify_canonical
+
+    version = "v_" + "a" * 24
+    days = dict.fromkeys(APIS, "2026-12-25")
+    counts = dict.fromkeys(APIS, 2)
+    parts = [
+        {
+            "dataset": name,
+            "partition_value": "2026",
+            "version_id": version,
+            "path": f"canonical/dataset={name}/partition=2026/version={version}",
+        }
+        for name in APIS
+    ]
+    doc = {"metadata": {"rows": counts.copy()}, "partitions": parts}
+    if fault == "wrong_year":
+        parts[0]["partition_value"] = "2025"
+    if fault == "duplicate":
+        parts.append(parts[0])
+    if fault == "unsafe":
+        parts[0]["path"] = "../file"
+    if fault == "empty_table":
+        doc["metadata"]["rows"]["stock_daily"] = 0
+
+    def reader(lake, paths):
+        for path in paths:
+            if fault == "missing":
+                continue
+            yield (
+                path,
+                "wrong" if fault == "wrong_id" else version,
+                sample(["2026-12-25"] * (1 if fault == "partial" else 2)),
+            )
+
+    if fault != "ok":
+        with pytest.raises(ValueError):
+            verify_canonical("test", doc, days, counts, reader)
+    else:
+        verify_canonical("test", doc, days, counts, reader)

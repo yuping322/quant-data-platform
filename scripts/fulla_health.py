@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pyarrow.parquet as pq
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from scripts.fulla_sessions import APIS, MIN_ROWS
 
 CALENDAR = re.compile(r"meta/trading_calendar(?:/extra_[0-9a-f]{24})?\.parquet")
@@ -53,7 +54,7 @@ def download(lake, hashes, names):
             yield name, pq.ParquetFile(io.BytesIO(raw))
 
 
-def verify_sessions(lake, doc, today, reader=download):
+def verify_sessions(lake, doc, today, reader=download, *, counts=None):
     hashes = doc["metadata"]["fulla_files"]
     names = [p for p in hashes if CALENDAR.fullmatch(p)]
     if not names:
@@ -87,13 +88,82 @@ def verify_sessions(lake, doc, today, reader=download):
         if len(values) < MIN_ROWS.get(name, 1) or not values.dt.date.eq(day).all():
             raise ValueError(f"Invalid {name} observation for {day}")
         checked[name] = day.isoformat()
+        if counts is not None:
+            counts[name] = len(values)
     if set(checked) != set(APIS):
         raise ValueError("Incomplete sample")
     return checked
 
 
+def canonical_files(lake, names):
+    """Read the sampled year of each main feed on the temporary GitHub runner."""
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = Path(tmp) / "sample"
+        paths.write_text("".join(f"{path}\n" for path in names))
+        subprocess.run(
+            [
+                "rclone",
+                "copy",
+                lake,
+                tmp,
+                "--files-from",
+                str(paths),
+                "--no-traverse",
+                "--transfers",
+                "6",
+                "--retries",
+                "4",
+            ],
+            check=True,
+            timeout=420,
+        )
+        for name in names:
+            path = Path(tmp) / name
+            with path.open("rb") as stream:
+                checksum = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(chunk)
+            yield name, "v_" + checksum.hexdigest()[:24], pq.ParquetFile(path)
+
+
+def verify_canonical(lake, doc, days, counts, reader=canonical_files):
+    """Bind the v2 payload to its content ID and compare the actual day to the source."""
+    rows = doc["metadata"]["rows"]
+    if set(rows) != {p["dataset"] for p in doc["partitions"]} or any(n <= 0 for n in rows.values()):
+        raise ValueError("Inconsistent table inventory")
+    paths = {}
+    for name, day in days.items():
+        year = str(day)[:4]
+        match = [p for p in doc["partitions"] if p["dataset"] == name and str(p["partition_value"]) == year]
+        if len(match) != 1:
+            raise ValueError(f"Missing or duplicated canonical year for {name}")
+        part = match[0]
+        version = part["version_id"]
+        path = f"canonical/dataset={name}/partition={year}/version={version}"
+        if name not in APIS or not re.fullmatch("v_[0-9a-f]{24}", version) or path != part["path"]:
+            raise ValueError("Invalid canonical manifest path")
+        paths[path + "/data.parquet"] = (name, version)
+    checked = set()
+    for path, actual, pf in reader(lake, list(paths)):
+        name, expected = paths[path]
+        if expected != actual:
+            raise ValueError(f"Canonical checksum mismatch for {name}")
+        dates = pd.to_datetime(pf.read(columns=["date"]).column(0).to_pandas())
+        if (dates == pd.Timestamp(days[name])).sum() != counts[name]:
+            raise ValueError(f"Canonical day count mismatch for {name}")
+        checked.add(name)
+    if checked != set(APIS):
+        raise ValueError("Incomplete canonical sample")
+
+
 def inspect_published(lake, doc):
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    result = verify_sessions(lake, doc, today)
+    counts = {}
+    result = verify_sessions(lake, doc, today, counts=counts)
     print("Checked closed sessions", result)
-    print("Tables in published snapshot", len(doc["metadata"]["rows"]))
+    verify_canonical(lake, doc, result, counts)
+    print("Canonical day counts matched", counts)
+    tables = doc["metadata"]["rows"]
+    missing = sorted({contract.name for contract in DEFAULT_CONTRACTS.list()} - set(tables))
+    print("Tables in published snapshot", len(tables))
+    print("Absent from published snapshot", len(missing), ", ".join(missing))
