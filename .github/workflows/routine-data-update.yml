@@ -10,10 +10,6 @@ on:
     - cron: "37 11 * * 6"    # Saturday 19:37, retry if needed
   workflow_dispatch:
     inputs:
-      test_release:
-        description: "Use the verified supplementary runtime for this manual run"
-        type: boolean
-        default: false
       mode:
         description: "Update mode (daily / weekly / monthly)"
         required: true
@@ -91,7 +87,7 @@ jobs:
     if: needs.decide.outputs.run == 'yes'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
-    timeout-minutes: 160
+    timeout-minutes: 210
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -105,14 +101,6 @@ jobs:
           echo "REPORT_JSON=${RUNNER_TEMP}/routine_update_report.json" >> "$GITHUB_ENV"
 
       - name: Checkout release ref
-        if: ${{ !inputs.test_release }}
-        uses: actions/checkout@v5
-        with:
-          ref: refs/tags/routine-lake-v2-r1
-          persist-credentials: false
-
-      - name: Checkout candidate for manual verification
-        if: inputs.test_release
         uses: actions/checkout@v5
         with:
           ref: refs/tags/routine-lake-v2-r2
@@ -120,8 +108,8 @@ jobs:
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: ${{ inputs.test_release && 'routine-lake-v2-r2' || 'routine-lake-v2-r1' }}
-          EXPECTED_SHA: ${{ inputs.test_release && 'be2cbbc63c91076dd748b3509fccdd23da915192' || 'c56bacab63e5b94cb6de72130cdc3fd4fab502e5' }}
+          RESOLVED_REF: routine-lake-v2-r2
+          EXPECTED_SHA: be2cbbc63c91076dd748b3509fccdd23da915192
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
@@ -206,11 +194,9 @@ jobs:
             --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
           wait "$canonical_pid"
           rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
-          if [[ "$RUN_REF" != routine-lake-v2-r1 ]]; then
-            rclone lsf "$GDRIVE_LAKE_PATH" --dirs-only > "$RUNNER_TEMP/lake-dirs"
-            if grep -qx 'disclosure_review/' "$RUNNER_TEMP/lake-dirs"; then
-              rclone copy "$GDRIVE_LAKE_PATH/disclosure_review" disclosure_review "${args[@]}"
-            fi
+          rclone lsf "$GDRIVE_LAKE_PATH" --dirs-only > "$RUNNER_TEMP/lake-dirs"
+          if grep -qx 'disclosure_review/' "$RUNNER_TEMP/lake-dirs"; then
+            rclone copy "$GDRIVE_LAKE_PATH/disclosure_review" disclosure_review "${args[@]}"
           fi
 
       - name: Resolve update mode
@@ -223,7 +209,7 @@ jobs:
           echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
       - name: Build and validate portable FullA snapshot
-        timeout-minutes: 40
+        timeout-minutes: 60
         env:
           REQUEST_DATE: ${{ inputs.date }}
           CANDIDATE: ${{ inputs.candidate }}
@@ -241,7 +227,7 @@ jobs:
           python scripts/fulla_snapshot.py verify "$LOCAL_LAKE_DIR"
 
       - name: Publish immutable data and verify before moving CURRENT
-        timeout-minutes: 35
+        timeout-minutes: 65
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         run: |
           set -euo pipefail
