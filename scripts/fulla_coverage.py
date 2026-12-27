@@ -63,6 +63,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     if data[keys].isna().any().any():
         raise ValueError("null key")
     metrics = [c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date")]
+    if not metrics and name not in {"index_components", "concept_member", "theme_stock"}:
+        raise ValueError("missing observation")
     if metrics:
         data = data.loc[~data[metrics].isna().all(axis=1)].copy()
         if data.empty:
@@ -179,8 +181,15 @@ def coverage(source: Path, feed, weekly, extra, rows):
         elif name == "disclosure_date":
             column = "report_date"
             age = 180
+        elif name in ("balance_detailed", "cashflow_detailed", "income_detailed", "finance_indicators"):
+            column = "pub_date"
+            age = 120
         elif name in ("stock_weekly", "index_weekly"):
             age = 12
+        elif name in ("theme_meta", "theme_stock"):
+            item["freshness"] = "undated"
+            item.setdefault("state", "cached")
+            continue
         elif name not in LEGACY and name not in META:
             column = next(
                 (
@@ -201,6 +210,17 @@ def coverage(source: Path, feed, weekly, extra, rows):
             )
             if column != "date":
                 age = 150
+        if name in (
+            "market_spot",
+            "daily_basic",
+            "index_spot",
+            "shibor_rate",
+            "index_valuation",
+            "limit_stats",
+            "etf_share_flow",
+            "st_history",
+        ):
+            age = 3
         latest = max_day(source, name, column)
         item["as_of_field"] = column
         item["latest"] = str(latest) if latest else None

@@ -97,3 +97,151 @@ def test_trial_cannot_publish():
     assert yaml.safe_load(p.read_text())["permissions"] == {"contents": "read"}
     assert 'rclone copy "$LAKE/market_data" "$RUNNER_TEMP/' in p.read_text()
     assert "rclone sync" not in p.read_text()
+
+
+def test_new_tables_do_not_rewrite_history_and_reopen_without_catalog(tmp_path):
+    from scripts.fulla_snapshot import build, verify
+
+    p = tmp_path / "market_data"
+    folder = p / "macro"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"date": [date(2026, 12, 24)], "shibor_1m": [1.0]}).to_parquet(
+        folder / "shibor_rate.parquet"
+    )
+    first = build(tmp_path, p, minimum=1)
+    cache.append(p, "shibor_rate", pd.DataFrame({"date": ["20261225"], "shibor_1m": [2.0]}), "test")
+    cache.append(
+        p,
+        "index_components",
+        pd.DataFrame({"index_code": ["index"], "symbol": ["A"], "date": ["20261225"]}),
+        "test",
+    )
+    assert build(tmp_path, p, minimum=1) != first
+    (tmp_path / "catalog").rename(tmp_path / "offline")
+    assert verify(tmp_path, p, minimum=2)["rows"] == 3
+
+
+def test_optional_failure_isolated_from_another_source(tmp_path, monkeypatch):
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [date(2026, 12, 25)], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+
+    def api(name, **kwargs):
+        if name == "suspend_d":
+            raise RuntimeError("无权限 example_secret")
+        if name == "daily_basic":
+            return pd.DataFrame({"trade_date": ["20261225"], "ts_code": ["A"], "turnover_rate": [2.0]})
+        raise ValueError("unexpected endpoint")
+
+    monkeypatch.setattr(extra, "DAILY", ("stock_suspend", "daily_basic"))
+    day = date(2026, 12, 25)
+    result = extra.update(tmp_path, day, "daily", day, api)
+    assert result["stock_suspend"] == {"state": "failed", "error": "permission"}
+    assert result["daily_basic"]["added"] == 1
+    assert cache.read(tmp_path, "daily_basic").turnover_rate.item() == 0.02
+    assert extra.update(tmp_path, day, "daily", day, api, budget=-1)["daily_basic"]["state"] == "deferred"
+
+
+def test_financial_projection_is_consolidated_and_dated(tmp_path):
+    from scripts.fulla_views import statement_view
+
+    folder = tmp_path / "quarterly/financial_balance"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["a"] * 3,
+            "report_type": ["1", "2", "1"],
+            "report_date": ["20260930"] * 3,
+            "pub_date": ["20261015", "20261015", "20261230"],
+            "total_assets": [100, 20, 300],
+        }
+    ).to_parquet(folder / "2026.parquet")
+    data = statement_view(tmp_path, "balance_detailed", date(2026, 12, 25))
+    assert data.total_assets.tolist() == [100]
+
+
+def test_review_survives_window_expiry_and_is_rechecked(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    name = "financial_balance"
+    root = tmp_path / "market_data"
+    folder = root / "quarterly" / name
+    folder.mkdir(parents=True)
+    f = pd.DataFrame(
+        {
+            "symbol": ["a", "a"],
+            "total_assets": [123.0, 124.0],
+            "pub_date": ["2026-12-21"] * 2,
+            "report_date": ["2026-09-30"] * 2,
+            "report_type": ["1", "1"],
+        }
+    )
+    f.iloc[:1].assign(pub_date="2026-11-29").to_parquet(folder / "base.parquet")
+    monkeypatch.setattr(cycle, "WEEKLY_EXTRA_DATASETS", [name])
+    old = date(2026, 12, 21)
+    provider = SimpleNamespace(fetch=lambda req: SimpleNamespace(data=f, error=None))
+    assert cycle.weekly(root, old, 1, provider)[name]["conflicting_rows_held"] == 2
+    provider.fetch = lambda req: SimpleNamespace(
+        data=f.assign(_revision_flag=["0", "1"]) if req.start == old else pd.DataFrame(), error=None
+    )
+    out = cycle.weekly(root, date(2027, 1, 15), 1, provider)
+    assert out[name]["revisions_resolved"] == 1
+    assert out[name]["appended"] == 1
+    assert cycle.weekly(root, date(2027, 1, 16), 1, provider)[name]["appended"] == 0
+
+
+def test_etf_share_and_premium_use_same_date_price(tmp_path):
+    (tmp_path / "meta").mkdir()
+    day = date(2026, 12, 25)
+    pd.DataFrame({"date": [day], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    folder = tmp_path / "daily" / "etf_hist"
+    folder.mkdir(parents=True)
+    pd.DataFrame({"date": [day], "etf_code": ["A"], "close": [1.2]}).to_parquet(folder / "day.parquet")
+
+    def provider(api, **params):
+        if api == "fund_nav":
+            return pd.DataFrame(
+                {
+                    "ts_code": ["A", "B"],
+                    "nav_date": ["20261225"] * 2,
+                    "ann_date": ["20261226"] * 2,
+                    "unit_nav": [1.0, 3.0],
+                }
+            )
+        return pd.DataFrame({"ts_code": ["A"], "trade_date": ["20261225"], "fd_share": [22.0]})
+
+    before = extra.Refresh(tmp_path, day, day, 3, provider)
+    assert before.inputs("etf_nav_premium")[0].empty
+    later = extra.Refresh(tmp_path, day, date(2026, 12, 26), 3, provider)
+    assert later.inputs("etf_nav_premium")[0].premium_rate.item() == pytest.approx(0.2)
+    assert later.inputs("etf_share_flow")[0].fd_share.item() == 22
+
+
+def test_all_original_tables_have_a_job_and_failed_sources_stay_visible(tmp_path):
+    from scripts.fulla_status import describe
+
+    assert len(set(cache.APIS) | set(cache.WEEKLY_EXTRA_DATASETS) | cache.LEGACY) == 40
+    feeds = {"through": "2026-12-25"}
+    report = cache.coverage(
+        tmp_path, feeds, {}, {"etf_nav_premium": {"state": "failed", "error": "permission"}}, {}
+    )
+    text = describe({"coverage": report, "daily": feeds, "snapshot": "test"})
+    assert "0 of 115" in text and "|etf_nav_premium|failed|" in text
+
+
+def test_currency_quotes_are_cny_per_unit():
+    import xml.etree.ElementTree as ET
+
+    from scripts.fulla_optional import convert_euros
+
+    tree = ET.fromstring("""<root><day time="2026-12-24"><q currency="CNY" rate="8"/>
+    <q currency="USD" rate="1.25"/><q currency="GBP" rate="0.8"/>
+    <q currency="JPY" rate="160"/><q currency="HKD" rate="10"/></day></root>""")
+    d = date(2026, 12, 24)
+    fx = convert_euros(tree, d, d)
+    assert fx.usd_cny.item() == pytest.approx(6.4)
+    assert fx.jpy_cny.item() == pytest.approx(0.05)
+    assert convert_euros(tree, date(2026, 12, 25), date(2026, 12, 26)).empty

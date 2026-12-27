@@ -11,6 +11,8 @@ import pandas as pd
 from qdata.providers import TushareProvider
 from scripts.fulla_coverage import LEGACY, append, max_day, read
 from scripts.fulla_derived import derive, recent
+from scripts.fulla_optional import OPTIONAL, euro_cross_rates, optional
+from scripts.fulla_views import OTHER, STATEMENTS, derive_more
 
 VIEWS = (
     "index_components",
@@ -116,16 +118,21 @@ class Refresh:
     def pages(self, api, **kwargs):
         parts = []
         seen = set()
+        size = (
+            5000
+            if api in ("fund_basic", "stock_basic", "share_float", "disclosure_date", "opt_basic")
+            else 1000
+        )
         for i in range(60):
-            raw = self.call(api, limit=1000, offset=i * 1000, **kwargs)
+            raw = self.call(api, limit=size, offset=i * size, **kwargs)
             if raw.empty:
                 break
             stamp = tuple(raw.iloc[0].astype(str))
-            if stamp in seen or len(raw) > 1000:
+            if stamp in seen or len(raw) > size:
                 raise ValueError("pagination ignored")
             seen.add(stamp)
             parts.append(raw)
-            if len(raw) < 1000:
+            if len(raw) < size:
                 break
         else:
             raise ValueError("page budget")
@@ -141,10 +148,18 @@ class Refresh:
                 raise ValueError("ignored date")
             if len(part) >= 5000 and len(part) % 1000 == 0:
                 part = self.pages(api, **{field: day}, **kwargs)
+                if field not in part or not part[field].astype(str).str.replace("-", "").eq(day).all():
+                    raise ValueError("ignored date")
             frames.append(part)
         return concat(frames)
 
     def inputs(self, name):
+        if name == "currency_exchange_rate":
+            return euro_cross_rates(self.start, self.end), "ecb.reference"
+        if name in STATEMENTS or name in OTHER:
+            return derive_more(self.source, name, self.start, self.end), "fulla.view"
+        if name in OPTIONAL:
+            return optional(self, name)
         if name in VIEWS:
             span = 100 if name.endswith(("monthly", "weekly")) else self.period
             return derive(
@@ -231,7 +246,7 @@ class Refresh:
             return normalized(data, {}).assign(fetch_date=self.observed), "stock_basic"
         if name in ("fund_list", "etf_list", "lof_list"):
             market = ["O"] if name == "fund_list" else ["E"]
-            funds = concat([self.pages("fund_basic", market=m, status="L") for m in market])
+            funds = concat([self.pages("fund_basic", market=m) for m in market])
             if name == "lof_list":
                 kind = name.split("_")[0].upper()
                 funds = funds[funds.name.str.contains(kind, case=False, na=False)]
@@ -252,7 +267,7 @@ class Refresh:
                 },
             ).assign(fetch_date=self.observed), "cb_basic"
         if name == "concept_list":
-            data = self.pages("ths_index", exchange="A")
+            data = self.pages("ths_index")
             return normalized(
                 data, {"ts_code": "concept_code", "name": "concept_name", "count": "stock_count"}
             ).assign(fetch_date=self.observed, source="ths_index"), "ths_index"
@@ -372,7 +387,7 @@ class Refresh:
     def cross_section(self, name):
         endpoints = {
             "daily_basic": ("daily_basic", {"float_share": "circulating_shares"}),
-            "call_auction": ("stk_auction", {"vol": "volume"}),
+            "call_auction": ("stk_auction_o", {"vol": "volume", "close": "price"}),
             "st_history": ("stock_st", {"type": "st_type"}),
             "stock_suspend": ("suspend_d", {}),
             "chip_distribution": ("cyq_perf", {}),
@@ -393,7 +408,7 @@ class Refresh:
         ranges = {
             "institutional_research": (
                 "stk_surv",
-                {"surv_date": "survey_date", "fund_visitors": "institution", "rece_place": "summary"},
+                {"surv_date": "survey_date", "fund_visitors": "institution", "rece_mode": "survey_mode"},
             ),
             "shareholder_changes": (
                 "stk_holdertrade",
@@ -409,7 +424,6 @@ class Refresh:
                 {"report_date": "pub_date", "org_name": "broker", "report_title": "title"},
             ),
             "stock_announcement": ("anns_d", {"ann_date": "announce_date"}),
-            "currency_exchange_rate": ("fx_daily", {"bid_close": "usd_cny"}),
             "bond_yield": (
                 "us_tycr",
                 {"y2": "yield_us_2y", "y5": "yield_us_5y", "y10": "yield_us_10y", "y30": "yield_us_30y"},
@@ -417,19 +431,24 @@ class Refresh:
         }
         if name in ranges:
             api, mapping = ranges[name]
-            params = dict(self.window)
-            if name == "currency_exchange_rate":
-                params["ts_code"] = "USDCNY.FXCM"
-            return normalized(self.pages(api, **params), mapping), api
+            raw = self.pages(api, **self.window)
+            return normalized(raw, mapping), api
         api, mapping = endpoints[name]
-        raw = self.batches(api)
+        if name == "option_daily":
+            raw = concat([self.batches(api, exchange=ex) for ex in ("SSE", "SZSE")])
+        else:
+            raw = self.batches(api)
         if raw.empty:
             return raw, api
         f = normalized(raw, mapping)
+        if name == "daily_basic":
+            for col in ("turnover_rate", "turnover_rate_f"):
+                if col in f:
+                    f[col] = f[col] / 100
         if name == "option_daily":
             f = f.rename(columns={"symbol": "ts_code"})
         if name == "call_auction":
-            f["time"] = "09:25:00"
+            f["time"] = "09:30:00"
         if name == "st_history":
             f["is_st"] = True
         return f, api
@@ -437,12 +456,18 @@ class Refresh:
 
 def update(source, end, mode, observed, call=None, budget=720):
     if call is None:
-        call = TushareProvider(timeout=10, min_interval_sec=0.34, max_retries=2)._call
+        call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
     start = time.monotonic()
-    fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], call)
+
+    def bounded(*args, **kwargs):
+        if time.monotonic() - start > budget:
+            raise TimeoutError("supplement budget")
+        return call(*args, **kwargs)
+
+    fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], bounded)
     names = list(DAILY)
     if mode != "daily":
-        names = list(dict.fromkeys([*sorted(LEGACY), *DAILY, *VIEWS, *EXTRA]))
+        names = list(dict.fromkeys([*sorted(LEGACY), *DAILY, *VIEWS, *STATEMENTS, *EXTRA, *OTHER, *OPTIONAL]))
     result = {}
     for name in names:
         if time.monotonic() - start > budget:
@@ -452,12 +477,45 @@ def update(source, end, mode, observed, call=None, budget=720):
         try:
             frame, origin = fetch.inputs(name)
             report = append(source, name, frame, origin)
+            if name in (
+                "bond_yield",
+                "stock_minute",
+                "index_minute",
+                "option_daily",
+                "concept_member",
+                "theme_stock",
+            ):
+                report["scope"] = {
+                    "bond_yield": "US Treasury",
+                    "stock_minute": "latest SSE 50",
+                    "index_minute": "tracked indices",
+                    "option_daily": "SSE and SZSE",
+                    "concept_member": "rotating 40 boards",
+                    "theme_stock": "rotating 40 boards",
+                }[name]
             if origin == "calendar_not_due":
                 report["state"] = "not_due"
             result[name] = {**report, "source": origin}
             print("Supplement", name, result[name], flush=True)
         except Exception as exc:
             # Never include SDK exception text: upstream error messages may contain credentials.
-            result[name] = {"state": "failed", "error": type(exc).__name__}
-            print(f"::warning::{name} refresh failed ({type(exc).__name__}), kept history", flush=True)
+            kind = type(exc).__name__
+            if any(term in str(exc) for term in ("没有访问", "权限", "无权")):
+                kind = "permission"
+            elif "频率" in str(exc) or "每分钟" in str(exc):
+                kind = "rate_limit"
+            elif type(exc) is ValueError and str(exc) in (
+                "missing key columns",
+                "missing observation",
+                "null key",
+                "pagination ignored",
+                "page budget",
+                "ignored date",
+                "partial weights",
+                "missing index",
+                "partial listing",
+            ):
+                kind = str(exc)
+            result[name] = {"state": "failed", "error": kind}
+            print(f"::warning::{name} refresh failed ({kind}), kept history", flush=True)
     return result
