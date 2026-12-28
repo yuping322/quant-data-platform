@@ -99,9 +99,36 @@ class CanonicalStore:
 
     @staticmethod
     def is_complete(version_dir: str | Path) -> bool:
-        """A version directory counts as published only once it is fully written."""
+        """A version directory counts as published only once it is fully written and self-consistent."""
         base = Path(version_dir)
-        return all((base / name).exists() for name in _REQUIRED_FILES)
+        for name in _REQUIRED_FILES:
+            fp = base / name
+            try:
+                if not fp.is_file() or fp.stat().st_size <= 0:
+                    return False
+            except OSError:
+                return False
+        try:
+            committed = (base / COMMIT_MARKER).read_text(encoding="utf-8").strip()
+            if not committed:
+                return False
+            if base.name.startswith("version=v_"):
+                suffix = base.name[len("version=v_"):]
+                if (
+                    len(suffix) == 24
+                    and all(ch in "0123456789abcdef" for ch in suffix)
+                    and suffix != committed[:24]
+                ):
+                    return False
+            prov = json.loads((base / "provenance.json").read_text(encoding="utf-8"))
+            if not isinstance(prov, dict):
+                return False
+            prov_checksum = prov.get("checksum")
+            if prov_checksum is not None and str(prov_checksum).strip() != committed:
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+        return True
 
     def version_dir(self, dataset: str, partition_value: str, version_id: str) -> Path:
         return (
@@ -191,9 +218,6 @@ class CanonicalStore:
             write_text_atomic(temp / COMMIT_MARKER, checksum)
 
             final.parent.mkdir(parents=True, exist_ok=True)
-            # A previous crash can leave a partial directory here.  It is not a
-            # published version (no commit marker), so replacing it is safe and
-            # is the only way a retry can heal the partition.
             if self.is_complete(final):
                 return {
                     "version_id": version_id,
@@ -203,12 +227,11 @@ class CanonicalStore:
                     "checksum": checksum,
                     "materialization_id": materialization_id,
                 }
-            if final.exists():
-                shutil.rmtree(final, ignore_errors=True)
             try:
                 os.replace(temp, final)
             except OSError:
-                # Cross-device or a racing writer that published first.
+                # Either a racing writer committed `final` first, or a previous
+                # crash left an incomplete directory at `final`, or cross-device.
                 if self.is_complete(final):
                     return {
                         "version_id": version_id,
@@ -218,13 +241,46 @@ class CanonicalStore:
                         "checksum": checksum,
                         "materialization_id": materialization_id,
                     }
-                shutil.copytree(
-                    temp,
-                    final,
-                    dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns(COMMIT_MARKER),
-                )
-                write_text_atomic(final / COMMIT_MARKER, checksum)
+                # Atomically move aside an incomplete crashed directory without
+                # ever deleting a directory that raced to completion.
+                stale_dir = final.parent / f".stale-{version_id}-{uuid.uuid4().hex[:8]}"
+                moved_stale = False
+                if final.exists() and not self.is_complete(final):
+                    try:
+                        os.replace(final, stale_dir)
+                        moved_stale = True
+                    except OSError:
+                        if self.is_complete(final):
+                            return {
+                                "version_id": version_id,
+                                "path": str(final),
+                                "rel_path": self.to_relative_path(final),
+                                "data_path": str(final / "data.parquet"),
+                                "checksum": checksum,
+                                "materialization_id": materialization_id,
+                            }
+                try:
+                    os.replace(temp, final)
+                except OSError:
+                    if self.is_complete(final):
+                        return {
+                            "version_id": version_id,
+                            "path": str(final),
+                            "rel_path": self.to_relative_path(final),
+                            "data_path": str(final / "data.parquet"),
+                            "checksum": checksum,
+                            "materialization_id": materialization_id,
+                        }
+                    shutil.copytree(
+                        temp,
+                        final,
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(COMMIT_MARKER),
+                    )
+                    write_text_atomic(final / COMMIT_MARKER, checksum)
+                finally:
+                    if moved_stale and stale_dir.exists():
+                        shutil.rmtree(stale_dir, ignore_errors=True)
             temp = None  # type: ignore[assignment]
         finally:
             if temp is not None and Path(temp).exists():
@@ -254,6 +310,9 @@ class CanonicalStore:
             version_dir = self.resolve_path(path)
             data_file = version_dir / "data.parquet" if version_dir.is_dir() else version_dir
             if not data_file.exists() or (version_dir.is_dir() and not self.is_complete(version_dir)):
+                logger.warning(
+                    "Skipping unreadable canonical partition %s: incomplete commit", version_dir
+                )
                 missing.append(str(version_dir))
                 continue
             try:
@@ -276,10 +335,16 @@ class CanonicalStore:
         return ReadResult(frame=frame, missing=tuple(missing))
 
     def verify(self, version_dir: str | Path) -> None:
-        """Raise when a directory the catalog points at is not a published version."""
+        """Raise when a directory the catalog points at is not a valid committed version."""
         resolved = self.resolve_path(version_dir)
         if not self.is_complete(resolved):
             raise IncompleteVersionError(f"{resolved} is not a committed version directory")
+        committed = (resolved / COMMIT_MARKER).read_text(encoding="utf-8").strip()
+        actual = self._checksum(resolved / "data.parquet")
+        if actual != committed:
+            raise IncompleteVersionError(
+                f"{resolved} checksum mismatch: data.parquet={actual} != _COMMITTED={committed}"
+            )
 
     def gc_staging(self) -> list[str]:
         """Remove staging directories left behind by crashed writers."""

@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pandas as pd
 
 from qdata.catalog import Catalog, is_temporal_partition
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.storage import CanonicalStore, normalize_root_path
+from qdata.time_utils import _is_int_yyyymmdd
 from qdata.transforms import apply_adjustment, as_of, factor_anchor
 
 from .coverage import CoverageResolver, missing_fields, missing_instruments
@@ -50,6 +53,15 @@ _INSTRUMENT_COLUMNS = (
     "code",
     "ts_code",
     "ticker",
+)
+
+# Deterministic tie-breaker columns for same-day multi-version PIT rows.
+_PIT_TIE_BREAKER_COLUMNS = (
+    "published_at",
+    "f_ann_date",
+    "update_flag",
+    "observed_at",
+    "committed_at",
 )
 
 # Warnings that mean the caller did not get what they asked for.  These
@@ -140,8 +152,13 @@ class DataClient:
                 ),
             )
 
-        # Prune before reading: YYYY-MM-DD, YYYY-MM, and YYYY partitions have trusted chronological order.
-        prunable = bool(contract.partition_spec) and all(is_temporal_partition(v) for v in all_values)
+        # Prune before reading only when temporal partitions match the business_time_field
+        # (so cross-year/cross-partition restatements keyed by disclosure date are never pruned).
+        prunable = (
+            bool(contract.partition_spec)
+            and contract.partition_spec == contract.time_semantics.business_time_field
+            and all(is_temporal_partition(v) for v in all_values)
+        )
         partitions = self.catalog.snapshot_partitions(
             sid,
             query.dataset,
@@ -164,7 +181,7 @@ class DataClient:
             )
         raw_frame = read.frame
         observed_dates = self._observed_dates(raw_frame, query, contract)
-        frame = self._apply_query(raw_frame, query, contract)
+        frame, instrument_frame = self._apply_query_with_coverage(raw_frame, query, contract)
 
         adjustment_algorithm = None
         if query.adjustment != "none":
@@ -179,7 +196,7 @@ class DataClient:
             sid=sid, query=query, contract=contract, frame=frame,
             present=[p["partition_value"] for p in partitions],
             requested_columns=requested_columns, unreadable=len(read.missing),
-            instrument_frame=ordered_frame,
+            instrument_frame=instrument_frame,
             observed_dates=observed_dates,
         )
         if coverage.method == "unverified" and (query.start is not None or query.end is not None):
@@ -207,13 +224,20 @@ class DataClient:
     # --------------------------------------------------------------- internals
 
     def _read_columns(self, requested: list[str], query: DataQuery, contract: Any) -> tuple[str, ...] | None:
-        """Columns to pull from Parquet: the projection plus everything we filter on."""
+        """Columns to pull from Parquet: the projection plus everything we filter/PIT-sort on."""
         if not query.columns:
             return None
         needed = set(requested)
         needed |= {c.field for c in query.filters}
         needed |= set(_INSTRUMENT_COLUMNS)
-        for attr in ("business_time_field", "available_at_field", "published_at_field"):
+        needed |= set(_PIT_TIE_BREAKER_COLUMNS)
+        for attr in (
+            "business_time_field",
+            "available_at_field",
+            "published_at_field",
+            "observed_at_field",
+            "committed_at_field",
+        ):
             value = getattr(contract.time_semantics, attr, None)
             if value:
                 needed.add(value)
@@ -224,27 +248,113 @@ class DataClient:
         return tuple(sorted(needed & set(contract.field_names)))
 
     def _apply_query(self, frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
+        out, _ = self._apply_query_with_coverage(frame, query, contract)
+        return out
+
+    def _apply_query_with_coverage(
+        self, frame: pd.DataFrame, query: DataQuery, contract: Any
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Execute query predicates in provably PIT-safe order.
+
+        Safe predicate pushdown invariant:
+        When PIT version selection (deduplication by ``business_key``) is active,
+        a predicate commutes with ``as_of(business_key, available_at, knowledge_time)``
+        if and only if it depends exclusively on columns in ``business_key`` (which
+        excludes ``available_at`` and all business metric columns).
+
+        Execution order:
+        1. Validate ``available_at`` column presence (fail closed before filters can empty).
+        2. Safe key-only pushdown (instruments / business_time / filters strictly in business_key).
+        3. PIT version selection (``_apply_pit``).
+        4. Remaining scope filters (non-key instruments / business_time).
+        5. Capture ``instrument_frame`` for coverage (before business value filters & limit).
+        6. Remaining business filters (``query.filters`` not in business_key).
+        """
         out = frame
         if out.empty:
-            return out
-        if query.instruments:
-            out = self._filter_instruments(out, query.instruments)
-        time_field = contract.time_semantics.business_time_field
-        if time_field and time_field in out.columns:
-            from qdata.transforms.pit import _normalize_pit_timestamps
+            return out, out
 
-            if query.start is not None:
-                values, start_ts = _normalize_pit_timestamps(out[time_field], query.start)
-                out = out.loc[values >= start_ts]
-            if query.end is not None and not out.empty:
-                values, end_ts = _normalize_pit_timestamps(out[time_field], query.end)
-                out = out.loc[values <= end_ts]
-        for condition in query.filters:
-            if condition.field not in out.columns:
+        available = contract.time_semantics.available_at_field
+        pit_active = query.knowledge_time is not None and bool(available)
+        if pit_active and available not in out.columns:
+            # The contract promises PIT but the partition does not carry the
+            # field; answering anyway would be a silent leak.
+            raise InvalidQueryError(
+                f"{query.dataset} requires {available!r} for point-in-time reads but the "
+                "published partitions do not contain it"
+            )
+
+        pit_dedup = pit_active and not query.all_revisions
+        business_key = [k for k in contract.business_key if k in out.columns and k != available]
+        pushdown_keys = set(business_key) if pit_dedup else set(out.columns)
+
+        time_field = contract.time_semantics.business_time_field
+        inst_candidates = [c for c in _INSTRUMENT_COLUMNS if c in out.columns]
+        push_instruments = bool(
+            query.instruments and inst_candidates and set(inst_candidates).issubset(pushdown_keys)
+        )
+        push_time = bool(
+            time_field
+            and time_field in out.columns
+            and (query.start is not None or query.end is not None)
+            and time_field in pushdown_keys
+        )
+
+        pre_pit_filters = [c for c in query.filters if c.field in pushdown_keys]
+        post_pit_filters = [c for c in query.filters if c.field not in pushdown_keys]
+
+        # 1. Provably safe key-only pushdown before PIT selection.
+        if push_instruments:
+            out = self._filter_instruments(out, query.instruments)
+        if push_time and not out.empty:
+            out = self._filter_business_time(out, time_field, query.start, query.end)
+        for condition in pre_pit_filters:
+            if out.empty or condition.field not in out.columns:
                 continue
             out = out.loc[_mask(out[condition.field], condition.op, condition.value)]
-        out = self._apply_pit(out, query, contract)
-        return out.reset_index(drop=True)
+
+        # 2. Point-in-time version selection (or as-of revision cutoff when all_revisions=True).
+        if not out.empty:
+            out = self._apply_pit(out, query, contract)
+
+        # 3. Any scope filters that were not provably safe to push before PIT.
+        if query.instruments and not push_instruments and not out.empty:
+            out = self._filter_instruments(out, query.instruments)
+        if (
+            time_field
+            and time_field in out.columns
+            and (query.start is not None or query.end is not None)
+            and not push_time
+            and not out.empty
+        ):
+            out = self._filter_business_time(out, time_field, query.start, query.end)
+
+        # Snapshot instrument presence before business value filters and limit so
+        # valid instruments excluded by value predicates or limit are not misreported as missing.
+        instrument_frame = out
+
+        # 4. Business value filters (e.g. net_profit > 95) strictly AFTER PIT selection.
+        for condition in post_pit_filters:
+            if out.empty or condition.field not in out.columns:
+                continue
+            out = out.loc[_mask(out[condition.field], condition.op, condition.value)]
+
+        return out.reset_index(drop=True), instrument_frame
+
+    @staticmethod
+    def _filter_business_time(
+        frame: pd.DataFrame, time_field: str, start: Any, end: Any
+    ) -> pd.DataFrame:
+        from qdata.transforms.pit import _normalize_pit_timestamps
+
+        out = frame
+        if start is not None and not out.empty:
+            values, start_ts = _normalize_pit_timestamps(out[time_field], start)
+            out = out.loc[(values >= start_ts).fillna(False)]
+        if end is not None and not out.empty:
+            values, end_ts = _normalize_pit_timestamps(out[time_field], end)
+            out = out.loc[(values <= end_ts).fillna(False)]
+        return out
 
     def _apply_pit(self, frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
         available = contract.time_semantics.available_at_field
@@ -257,9 +367,26 @@ class DataClient:
                 f"{query.dataset} requires {available!r} for point-in-time reads but the "
                 "published partitions do not contain it"
             )
+        if query.all_revisions:
+            # Caller explicitly asked for all revisions known as of knowledge_time.
+            return as_of(frame, query.knowledge_time, available_at=available, business_key=())
         # Keep the latest revision known at knowledge_time, one row per business key.
         business_key = [k for k in contract.business_key if k in frame.columns and k != available]
-        return as_of(frame, query.knowledge_time, available_at=available, business_key=business_key)
+        tie_breakers: list[str] = []
+        for attr in ("published_at_field", "observed_at_field", "committed_at_field"):
+            col = getattr(contract.time_semantics, attr, None)
+            if col and col != available and col not in tie_breakers:
+                tie_breakers.append(col)
+        for col in _PIT_TIE_BREAKER_COLUMNS:
+            if col != available and col not in tie_breakers:
+                tie_breakers.append(col)
+        return as_of(
+            frame,
+            query.knowledge_time,
+            available_at=available,
+            business_key=business_key,
+            tie_breakers=tie_breakers,
+        )
 
     def _filter_instruments(self, frame: pd.DataFrame, instruments: tuple[str, ...]) -> pd.DataFrame:
         candidates = [c for c in _INSTRUMENT_COLUMNS if c in frame.columns]
@@ -369,6 +496,8 @@ class DataClient:
         from qdata.transforms.pit import _parse_pit_series
 
         parsed = _parse_pit_series(frame[time_field]).dropna()
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_convert("Asia/Shanghai")
         return tuple(sorted({ts.strftime("%Y-%m-%d") for ts in parsed}))
 
     def _coverage_report(
@@ -502,9 +631,21 @@ def _mask(series: pd.Series, op: str, value: Any) -> pd.Series:
 
 
 def _day(value: Any) -> str:
-    if isinstance(value, int) and not isinstance(value, bool) and 19000101 <= value <= 21991231:
-        return f"{value // 10000:04d}-{(value // 100) % 100:02d}-{value % 100:02d}"
-    return pd.Timestamp(value).strftime("%Y-%m-%d")
+    if isinstance(value, bool):
+        raise ValueError(f"invalid date value: {value!r}")
+    if isinstance(value, (int, np.integer, float, np.floating)):
+        if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+            raise ValueError(f"invalid date value: {value!r}")
+        if _is_int_yyyymmdd(value):
+            iv = int(float(value))
+            return f"{iv // 10000:04d}-{(iv // 100) % 100:02d}-{iv % 100:02d}"
+        raise ValueError(f"invalid date value: {value!r}")
+    ts = pd.Timestamp(value)
+    if pd.isna(ts):
+        raise ValueError(f"invalid date value: {value!r}")
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Shanghai")
+    return ts.strftime("%Y-%m-%d")
 
 
 def open_client(

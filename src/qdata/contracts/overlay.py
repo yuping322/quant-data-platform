@@ -268,6 +268,7 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
 RESTATABLE = frozenset(
     {
         "financial_income", "financial_balance", "financial_cashflow", "finance_indicators",
+        "income_detailed", "balance_detailed", "cashflow_detailed",
         "fina_indicator", "performance_forecast", "analyst_forecast", "analyst_report",
         "stock_valuation", "stock_pledge_detail",
     }

@@ -39,7 +39,7 @@ from qdata.providers import (
 )
 from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
 from qdata.storage import CanonicalStore, normalize_root_path
-from qdata.time_utils import utc_now
+from qdata.time_utils import parse_datetime_series, utc_now
 
 from .materializer import Materializer
 from .plan import IngestionPlan, IngestionStatus, IngestionTask
@@ -104,7 +104,7 @@ def _bucket_value(day: str, granularity: str) -> str:
 def _extract_day_set(frame: pd.DataFrame | None, col: str | None) -> set[str]:
     if frame is None or frame.empty or not col or col not in frame.columns:
         return set()
-    parsed = pd.to_datetime(frame[col], errors="coerce").dropna()
+    parsed = parse_datetime_series(frame[col], errors="coerce").dropna()
     return {ts.strftime("%Y-%m-%d") for ts in parsed}
 
 
@@ -441,38 +441,21 @@ class IngestionService:
             date_fields = {f.name for f in contract.fields if f.dtype == "date"}
             prev_aligned = previous.copy()
             new_aligned = new_data.copy()
+            datetime_fields = {f.name for f in contract.fields if f.dtype == "datetime"}
             for col in contract.storage_key:
+                if col in datetime_fields:
+                    continue
                 if col in date_fields or col == "date" or col.endswith("_date"):
                     if col in prev_aligned.columns:
-                        s_prev = prev_aligned[col]
-                        if pd.api.types.is_integer_dtype(s_prev) or pd.api.types.is_float_dtype(s_prev):
-                            non_na = s_prev.dropna()
-                            if (
-                                not non_na.empty
-                                and (non_na % 1 == 0).all()
-                                and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-                            ):
-                                s_prev = s_prev.map(
-                                    lambda v: f"{int(v)}" if pd.notna(v) else None
-                                ).astype("string")
-                        prev_aligned[col] = pd.to_datetime(
-                            s_prev, errors="coerce"
-                        ).dt.strftime("%Y-%m-%d")
+                        parsed_prev = parse_datetime_series(prev_aligned[col], errors="coerce")
+                        has_time = (parsed_prev.dropna().dt.time != pd.Timestamp("00:00:00").time()).any()
+                        if not has_time:
+                            prev_aligned[col] = parsed_prev.dt.strftime("%Y-%m-%d")
                     if col in new_aligned.columns:
-                        s_new = new_aligned[col]
-                        if pd.api.types.is_integer_dtype(s_new) or pd.api.types.is_float_dtype(s_new):
-                            non_na = s_new.dropna()
-                            if (
-                                not non_na.empty
-                                and (non_na % 1 == 0).all()
-                                and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-                            ):
-                                s_new = s_new.map(
-                                    lambda v: f"{int(v)}" if pd.notna(v) else None
-                                ).astype("string")
-                        new_aligned[col] = pd.to_datetime(
-                            s_new, errors="coerce"
-                        ).dt.strftime("%Y-%m-%d")
+                        parsed_new = parse_datetime_series(new_aligned[col], errors="coerce")
+                        has_time = (parsed_new.dropna().dt.time != pd.Timestamp("00:00:00").time()).any()
+                        if not has_time:
+                            new_aligned[col] = parsed_new.dt.strftime("%Y-%m-%d")
             combined = pd.concat([prev_aligned, new_aligned], ignore_index=True)
             key = [k for k in contract.storage_key if k in combined.columns]
             if key:

@@ -15,6 +15,7 @@ from typing import Any, Literal
 import pandas as pd
 
 from qdata.catalog import is_date_partition, is_temporal_partition
+from qdata.time_utils import parse_datetime_series
 
 CoverageMethod = Literal["calendar", "boundary", "unverified", "not_partitioned"]
 
@@ -58,7 +59,7 @@ class CoverageResolver:
                 if "fetch_date" in frame.columns and frame["fetch_date"].notna().any():
                     # Keep only the most recent observation of the calendar without
                     # letting null values stringify to "None"/"nan" and outrank dates.
-                    fetch_dt = pd.to_datetime(frame["fetch_date"], errors="coerce")
+                    fetch_dt = parse_datetime_series(frame["fetch_date"], errors="coerce")
                     if fetch_dt.notna().any():
                         latest_dt = fetch_dt.max()
                         frame = frame.loc[fetch_dt == latest_dt]
@@ -68,7 +69,7 @@ class CoverageResolver:
                         frame = frame.loc[non_null & (frame["fetch_date"].astype(str) == latest_str)]
                 if "is_trading_day" in frame.columns:
                     frame = frame.loc[frame["is_trading_day"].astype("boolean").fillna(False)]
-                days = pd.to_datetime(frame["date"], errors="coerce").dropna()
+                days = parse_datetime_series(frame["date"], errors="coerce").dropna()
                 result = tuple(sorted({d.strftime("%Y-%m-%d") for d in days}))
         self._calendar_cache[snapshot_id] = result
         return result
@@ -88,15 +89,27 @@ class CoverageResolver:
         if not contract.partition_spec:
             return PartitionCoverage("not_partitioned", present=present_sorted)
 
-        date_partitioned = all(is_date_partition(p) for p in present_sorted) and bool(present_sorted)
-        coarse_partitioned = (
-            not date_partitioned
-            and bool(present_sorted)
-            and all(is_temporal_partition(p) for p in present_sorted)
-        )
         if start is None and end is None:
             # Without a requested range there is nothing to be missing.
             return PartitionCoverage("not_partitioned", present=present_sorted)
+
+        # When zero partitions matched the requested range, still check against
+        # the trading calendar so missing published trading days are reported as
+        # PARTIAL rather than silently returning EMPTY.
+        if not present_sorted:
+            calendar = self.trading_days(snapshot_id) if dataset != CALENDAR_DATASET else None
+            if calendar:
+                lo = _as_day(start) if start is not None else calendar[0]
+                hi = _as_day(end) if end is not None else calendar[-1]
+                expected = tuple(d for d in calendar if lo <= d <= hi)
+                return PartitionCoverage("calendar", expected, (), expected)
+            return PartitionCoverage("unverified", present=())
+
+        date_partitioned = all(is_date_partition(p) for p in present_sorted)
+        coarse_partitioned = (
+            not date_partitioned
+            and all(is_temporal_partition(p) for p in present_sorted)
+        )
         if not date_partitioned and not coarse_partitioned:
             return PartitionCoverage("unverified", present=present_sorted)
 
@@ -186,7 +199,10 @@ def missing_fields(frame: pd.DataFrame, requested: tuple[str, ...]) -> tuple[str
 def _as_day(value: Any) -> str:
     if isinstance(value, int) and not isinstance(value, bool) and 19000101 <= value <= 21991231:
         return f"{value // 10000:04d}-{(value // 100) % 100:02d}-{value % 100:02d}"
-    return pd.Timestamp(value).strftime("%Y-%m-%d")
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Shanghai")
+    return ts.strftime("%Y-%m-%d")
 
 
 __all__ = [

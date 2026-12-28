@@ -10,22 +10,17 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from qdata.time_utils import parse_datetime_series
+
 DEFAULT_FIELDS = ("open", "high", "low", "close", "pre_close")
 
 
 def _to_datetime_safe(series: pd.Series) -> pd.Series:
     """Parse date-like Series safely, treating integer/float YYYYMMDD as dates."""
-    raw = series
-    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
-        non_na = raw.dropna()
-        if (
-            not non_na.empty
-            and (non_na % 1 == 0).all()
-            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-        ):
-            raw = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
-            return pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
-    return pd.to_datetime(raw, errors="coerce")
+    dt = parse_datetime_series(series, errors="coerce")
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+    return dt
 
 
 def factor_anchor(factors: pd.DataFrame, mode: str, *, date_col: str = "date") -> str | None:
@@ -85,13 +80,14 @@ def apply_adjustment(
     f = factors[[key, date_col, factor_col]].copy()
     f[date_col] = _to_datetime_safe(f[date_col])
     raw_factor = pd.to_numeric(f[factor_col], errors="coerce").astype("float64")
-    raw_factor = raw_factor.where(np.isfinite(raw_factor))
+    raw_factor = raw_factor.where(np.isfinite(raw_factor) & (raw_factor > 0))
     f[tmp_factor_col] = raw_factor
     f = (
         f[[key, date_col, tmp_factor_col]]
-        .dropna(subset=[date_col])
+        .dropna(subset=[date_col, tmp_factor_col])
         .drop_duplicates([key, date_col], keep="last")
-        .sort_values([key, date_col])
+        .sort_values([date_col, key], kind="mergesort")
+        .reset_index(drop=True)
     )
 
     out = prices.copy()
@@ -99,18 +95,46 @@ def apply_adjustment(
     out[tmp_order_col] = range(len(out))
     out[date_col] = _to_datetime_safe(out[date_col])
 
-    merged = out.merge(f, on=[key, date_col], how="left")
-    # Sort chronologically by (key, date_col) before ffill/bfill so unsorted
-    # caller frames still inherit factors in true time order, then restore order.
-    merged = merged.sort_values([key, date_col, tmp_order_col], kind="mergesort")
-    # Fill strictly within each instrument group; chaining .bfill() directly on the
-    # Series returned by groupby().ffill() would leak factors across instruments.
-    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].ffill()
-    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].bfill()
-    merged = merged.sort_values(tmp_order_col, kind="mergesort").reset_index(drop=True)
+    # Causal backward as-of join against the full factor history so a missing
+    # factor at the start of a query window inherits the prior factor on or
+    # before date_col instead of leaking a future post-split factor backward.
+    valid_dates = out[date_col].notna()
+    left_valid = out.loc[valid_dates].sort_values([date_col, key, tmp_order_col], kind="mergesort")
+    left_invalid = out.loc[~valid_dates].copy()
+    left_invalid[tmp_factor_col] = np.nan
+
+    if not left_valid.empty and not f.empty:
+        # Ensure matching datetime resolution (ns) for merge_asof across pandas 2/3.
+        left_valid = left_valid.copy()
+        left_valid[date_col] = left_valid[date_col].astype("datetime64[ns]")
+        f_join = f.copy()
+        f_join[date_col] = f_join[date_col].astype("datetime64[ns]")
+        merged_valid = pd.merge_asof(
+            left_valid,
+            f_join,
+            on=date_col,
+            by=key,
+            direction="backward",
+        )
+        # Only when an instrument has no factor on or before date_col in the
+        # entire snapshot (pre-history rows), fall back to its earliest known factor.
+        if merged_valid[tmp_factor_col].isna().any():
+            earliest_map = f_join.groupby(key, dropna=False)[tmp_factor_col].first()
+            merged_valid[tmp_factor_col] = merged_valid[tmp_factor_col].fillna(
+                merged_valid[key].map(earliest_map)
+            )
+    else:
+        merged_valid = left_valid.copy()
+        merged_valid[tmp_factor_col] = np.nan
+
+    merged = (
+        pd.concat([merged_valid, left_invalid], ignore_index=True)
+        .sort_values(tmp_order_col, kind="mergesort")
+        .reset_index(drop=True)
+    )
 
     anchor_ts = pd.Timestamp(anchor)
-    f_pos = f.loc[(f[tmp_factor_col] > 0) & np.isfinite(f[tmp_factor_col])].sort_values(date_col)
+    f_pos = f.sort_values(date_col, kind="mergesort")
     if mode == "qfq":
         # Prefer each instrument's last positive factor on or before anchor_ts so
         # suspended/delisted stocks still adjust continuously instead of getting ratio=1.0.

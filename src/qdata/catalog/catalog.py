@@ -400,10 +400,21 @@ class Catalog:
                 "path": self._store_path(part["path"]),
             }
         stored_parts = [merged[k] for k in sorted(merged)]
+        manifest_payload = {
+            "snapshot_id": sid,
+            "created_at": now_utc.isoformat(),
+            "status": "COMMITTED",
+            "partitions": stored_parts,
+            "metadata": metadata or {},
+        }
+        # Manifest-First write order: immutable manifest first, rebuildable DuckDB index second,
+        # atomic CURRENT pointer strictly LAST.
+        _write_text_atomic(self.snapshots_dir / f"{sid}.json", _json(manifest_payload))
+        self._manifest_cache[sid] = manifest_payload
         with self.write() as c:
             c.execute(
-                "INSERT INTO snapshots VALUES (?, current_timestamp, 'COMMITTED', ?)",
-                [sid, _json(metadata or {})],
+                "INSERT INTO snapshots VALUES (?, ?, 'COMMITTED', ?)",
+                [sid, now_utc, _json(metadata or {})],
             )
             for p in stored_parts:
                 c.execute(
@@ -416,15 +427,6 @@ class Catalog:
                     " WHERE singleton=TRUE",
                     [sid],
                 )
-        manifest_payload = {
-            "snapshot_id": sid,
-            "created_at": now_utc.isoformat(),
-            "status": "COMMITTED",
-            "partitions": stored_parts,
-            "metadata": metadata or {},
-        }
-        _write_text_atomic(self.snapshots_dir / f"{sid}.json", _json(manifest_payload))
-        self._manifest_cache[sid] = manifest_payload
         if publish:
             _write_text_atomic(self.current_pointer, f"{sid}\n")
         return sid
@@ -441,6 +443,10 @@ class Catalog:
         _write_text_atomic(self.current_pointer, f"{snapshot_id}\n")
 
     def current_snapshot(self) -> str | None:
+        # Manifest-First authority: when snapshots/CURRENT exists, it is the single
+        # source of truth regardless of whether DuckDB is present or stale.
+        if self.current_pointer.exists():
+            return self._current_from_pointer()
         if self.read_only and not self._can_use_duckdb():
             return self._current_from_pointer()
         rows = self._rows("SELECT snapshot_id FROM current_snapshot WHERE singleton=TRUE")
@@ -515,10 +521,8 @@ class Catalog:
         Supports ``YYYY-MM-DD``, ``YYYY-MM``, and ``YYYY`` partitions; non-temporal
         partitions (e.g. ``"all"``) are always returned whole.
         """
-        if self.read_only and not self._can_use_duckdb():
-            manifest = self._read_manifest(snapshot_id)
-            if not manifest:
-                return []
+        manifest = self._read_manifest(snapshot_id)
+        if manifest is not None:
             parts = []
             for p in manifest.get("partitions") or ():
                 if dataset and p["dataset"] != dataset:
@@ -538,6 +542,8 @@ class Catalog:
                 )
             parts.sort(key=lambda r: (r["dataset"], r["partition_value"]))
             return parts
+        if self.read_only and not self._can_use_duckdb():
+            return []
 
         sql = "SELECT dataset, partition_value, version_id, path FROM snapshot_partitions WHERE snapshot_id=?"
         params: list[Any] = [snapshot_id]
@@ -564,23 +570,10 @@ class Catalog:
         return out
 
     def snapshot_partition_values(self, snapshot_id: str, dataset: str) -> list[str]:
-        if self.read_only and not self._can_use_duckdb():
-            return [str(p["partition_value"]) for p in self.snapshot_partitions(snapshot_id, dataset)]
-        rows = self._rows(
-            "SELECT partition_value FROM snapshot_partitions WHERE snapshot_id=? AND dataset=?"
-            " ORDER BY partition_value",
-            [snapshot_id, dataset],
-        )
-        return [str(r[0]) for r in rows]
+        return [str(p["partition_value"]) for p in self.snapshot_partitions(snapshot_id, dataset)]
 
     def snapshot_datasets(self, snapshot_id: str) -> list[str]:
-        if self.read_only and not self._can_use_duckdb():
-            return sorted({str(p["dataset"]) for p in self.snapshot_partitions(snapshot_id)})
-        rows = self._rows(
-            "SELECT DISTINCT dataset FROM snapshot_partitions WHERE snapshot_id=? ORDER BY dataset",
-            [snapshot_id],
-        )
-        return [str(r[0]) for r in rows]
+        return sorted({str(p["dataset"]) for p in self.snapshot_partitions(snapshot_id)})
 
     def rebuild_from_snapshots(self) -> dict[str, Any]:
         """Rebuild ``qdata.duckdb`` purely from committed JSON manifests under ``snapshots/``."""
@@ -592,6 +585,16 @@ class Catalog:
         part_count = 0
         current = self._current_from_pointer()
         with self.batch():
+            with self.write() as c:
+                c.execute("DELETE FROM snapshot_partitions")
+                c.execute("DELETE FROM snapshots")
+                c.execute("DELETE FROM canonical_partitions")
+                c.execute("DELETE FROM canonical_versions")
+                c.execute(
+                    "UPDATE current_snapshot SET snapshot_id=NULL, updated_at=current_timestamp"
+                    " WHERE singleton=TRUE"
+                )
+            self._manifest_cache.clear()
             for contract in DEFAULT_CONTRACTS.list():
                 self.register_contract(contract)
             if self.snapshots_dir.is_dir():
@@ -602,12 +605,25 @@ class Catalog:
                     sid = str(payload.get("snapshot_id") or path.stem)
                     meta = payload.get("metadata") or {}
                     status = str(payload.get("status") or "COMMITTED")
+                    created_at_raw = payload.get("created_at")
+                    created_at: Any = None
+                    if created_at_raw:
+                        try:
+                            created_at = datetime.fromisoformat(str(created_at_raw))
+                        except ValueError:
+                            created_at = None
                     parts = payload.get("partitions") or []
                     with self.write() as c:
-                        c.execute(
-                            "INSERT OR REPLACE INTO snapshots VALUES (?, current_timestamp, ?, ?)",
-                            [sid, status, _json(meta)],
-                        )
+                        if created_at is not None:
+                            c.execute(
+                                "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?)",
+                                [sid, created_at, status, _json(meta)],
+                            )
+                        else:
+                            c.execute(
+                                "INSERT OR REPLACE INTO snapshots VALUES (?, current_timestamp, ?, ?)",
+                                [sid, status, _json(meta)],
+                            )
                         for p in parts:
                             stored_path = self._store_path(p["path"])
                             c.execute(

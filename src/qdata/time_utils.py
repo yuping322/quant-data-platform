@@ -49,6 +49,16 @@ def _format_yyyymmdd(value: object) -> object:
     return value
 
 
+def _sanitize_object_value(value: object) -> object:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer, float, np.floating)):
+        if _is_int_yyyymmdd(value):
+            return _format_yyyymmdd(value)
+        return None
+    return value
+
+
 def parse_datetime_series(
     values: pd.Series | Any,
     *,
@@ -60,6 +70,7 @@ def parse_datetime_series(
 
     Handles:
     - integer / float YYYYMMDD (e.g. ``20250102``, ``20250102.0``)
+    - mixed valid/invalid numeric values (invalid numbers become NaT, never 1970 epoch ns)
     - mixed object columns containing ints/floats/strings/dates
     - heterogeneous string formats via ``format="mixed"`` fallback
     """
@@ -77,21 +88,30 @@ def parse_datetime_series(
     if pd.api.types.is_integer_dtype(ser) or pd.api.types.is_float_dtype(ser):
         non_na = ser.dropna()
         if non_na.empty:
-            return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
-        if all(_is_int_yyyymmdd(v) for v in non_na):
-            formatted = ser.map(lambda v: _format_yyyymmdd(v) if pd.notna(v) else None)
-            return pd.to_datetime(formatted, format="%Y-%m-%d", errors=errors, utc=utc)
-        # Do not silently treat arbitrary floats/ints (e.g. 3.14) as 1970 epoch nanoseconds.
-        if errors == "raise":
+            dtype = "datetime64[ns, UTC]" if utc else "datetime64[ns]"
+            return pd.Series(pd.NaT, index=ser.index, dtype=dtype)
+        has_invalid = any(not _is_int_yyyymmdd(v) for v in non_na)
+        if has_invalid and errors == "raise":
             raise ValueError(f"Unparseable numeric date values detected in series {ser.name!r}")
-        return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
+        formatted = ser.map(lambda v: _format_yyyymmdd(v) if _is_int_yyyymmdd(v) else None)
+        return pd.to_datetime(formatted, format="%Y-%m-%d", errors=errors, utc=utc)
 
     if ser.dtype == object or pd.api.types.is_string_dtype(ser):
         non_na = ser.dropna()
         if non_na.empty:
-            return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
-        if any(_is_int_yyyymmdd(v) for v in non_na):
-            normalized = ser.map(_format_yyyymmdd)
+            dtype = "datetime64[ns, UTC]" if utc else "datetime64[ns]"
+            return pd.Series(pd.NaT, index=ser.index, dtype=dtype)
+        has_numeric = any(
+            isinstance(v, (bool, int, np.integer, float, np.floating)) for v in non_na
+        )
+        if has_numeric:
+            if errors == "raise" and any(
+                isinstance(v, (bool, int, np.integer, float, np.floating))
+                and not _is_int_yyyymmdd(v)
+                for v in non_na
+            ):
+                raise ValueError(f"Unparseable numeric date values detected in series {ser.name!r}")
+            normalized = ser.map(_sanitize_object_value)
             return pd.to_datetime(normalized, format="mixed", errors=errors, utc=utc)
         try:
             return pd.to_datetime(ser, format="mixed", errors=errors, utc=utc)
