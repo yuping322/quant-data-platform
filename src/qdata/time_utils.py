@@ -110,7 +110,11 @@ def parse_date_series(values: pd.Series | Any, *, errors: str = "coerce") -> pd.
 def parse_iso_date_series(values: pd.Series | Any, *, errors: str = "coerce") -> pd.Series:
     """Parse values into YYYY-MM-DD strings (preserving missing values as None)."""
     dt = parse_datetime_series(values, errors=errors)
-    return dt.map(lambda v: v.strftime("%Y-%m-%d") if pd.notna(v) else None)
+    return pd.Series(
+        [v.strftime("%Y-%m-%d") if pd.notna(v) else None for v in dt],
+        index=dt.index,
+        dtype=object,
+    )
 
 
 def _assert_finite_json(value: Any, path: str = "$") -> None:
