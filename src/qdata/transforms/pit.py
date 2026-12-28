@@ -4,12 +4,39 @@ from __future__ import annotations
 import pandas as pd
 
 
+def _parse_pit_series(series: pd.Series) -> pd.Series:
+    raw = series
+    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
+        non_na = raw.dropna()
+        if (
+            not non_na.empty
+            and (non_na % 1 == 0).all()
+            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+        ):
+            str_ser = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
+            return pd.to_datetime(str_ser, format="%Y%m%d", errors="coerce")
+    return pd.to_datetime(raw, errors="coerce")
+
+
+def _parse_knowledge_time(knowledge_time: object) -> pd.Timestamp:
+    if (
+        isinstance(knowledge_time, int)
+        and not isinstance(knowledge_time, bool)
+        and 19000101 <= knowledge_time <= 21991231
+    ):
+        return pd.to_datetime(str(knowledge_time), format="%Y%m%d")
+    kt = pd.Timestamp(knowledge_time)  # type: ignore[arg-type]
+    if pd.isna(kt):
+        raise ValueError(f"invalid knowledge_time: {knowledge_time!r}")
+    return kt
+
+
 def _normalize_pit_timestamps(
     series: pd.Series, knowledge_time
 ) -> tuple[pd.Series, pd.Timestamp]:
     """Align tz-naive / tz-aware timestamps for safe point-in-time comparison."""
-    avail = pd.to_datetime(series, errors="coerce")
-    kt = pd.Timestamp(knowledge_time)
+    avail = _parse_pit_series(series)
+    kt = _parse_knowledge_time(knowledge_time)
     avail_tz = getattr(avail.dt, "tz", None)
     if avail_tz is not None and kt.tzinfo is not None:
         avail = avail.dt.tz_convert("UTC")

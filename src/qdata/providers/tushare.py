@@ -230,7 +230,17 @@ def _fmt_ts_date(value: Any) -> str | None:
 
 
 def _iso_date_series(series: pd.Series) -> pd.Series:
-    return pd.to_datetime(series, errors="coerce").dt.strftime("%Y-%m-%d")
+    raw = series
+    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
+        non_na = raw.dropna()
+        if (
+            not non_na.empty
+            and (non_na % 1 == 0).all()
+            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+        ):
+            str_ser = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
+            return pd.to_datetime(str_ser, format="%Y%m%d", errors="coerce").dt.strftime("%Y-%m-%d")
+    return pd.to_datetime(raw, errors="coerce").dt.strftime("%Y-%m-%d")
 
 
 def _num(frame: pd.DataFrame, col: str) -> pd.Series:

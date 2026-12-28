@@ -195,12 +195,14 @@ class TushareHTTPClient:
         api_url: str = TUSHARE_API_URL,
         timeout: float = 30.0,
         pause: float = 0.25,
+        max_retries: int = 3,
         http_post: Callable[[str, dict[str, Any]], tuple[int, bytes]] | None = None,
     ) -> None:
         self.token = (token or os.environ.get("TUSHARE_TOKEN", "")).strip()
         self.api_url = api_url
         self.timeout = timeout
         self.pause = pause
+        self.max_retries = max(1, int(max_retries))
         self._http_post = http_post
 
     def query(
@@ -221,16 +223,7 @@ class TushareHTTPClient:
             _, content = self._http_post(self.api_url, payload)
             body = json.loads(content.decode("utf-8"))
         else:
-            resp = requests.post(
-                self.api_url,
-                json=payload,
-                headers={"User-Agent": DEFAULT_USER_AGENT},
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            body = resp.json()
-            if self.pause > 0:
-                time.sleep(self.pause)
+            body = self._post_with_retry(payload)
 
         code = body.get("code", 0)
         if code != 0:
@@ -239,6 +232,38 @@ class TushareHTTPClient:
         cols = data.get("fields") or []
         items = data.get("items") or []
         return pd.DataFrame(items, columns=cols)
+
+    def _post_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = requests.post(
+                    self.api_url,
+                    json=payload,
+                    headers={"User-Agent": DEFAULT_USER_AGENT},
+                    timeout=self.timeout,
+                )
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    time.sleep(max(self.pause, 0.25) * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                body: dict[str, Any] = resp.json()
+                if self.pause > 0:
+                    time.sleep(self.pause)
+                return body
+            except requests.RequestException as exc:
+                if (
+                    isinstance(exc, requests.HTTPError)
+                    and exc.response is not None
+                    and exc.response.status_code not in (429, 500, 502, 503, 504)
+                ):
+                    raise
+                last_exc = exc
+                if attempt + 1 >= self.max_retries:
+                    raise
+                time.sleep(max(self.pause, 0.25) * (attempt + 1))
+        assert last_exc is not None  # pragma: no cover
+        raise last_exc  # pragma: no cover
 
 
 def _fmt_ts_date(val: date | Any | None) -> str:
@@ -394,11 +419,12 @@ class TushareETFProvider(Provider):
             out = out.merge(px, on=["etf_code", "date"], how="left")
             out["close"] = out["_px_close"]
             out = out.drop(columns=["_px_close"])
-        out["premium_rate"] = np.where(
-            (out["unit_nav"] > 0) & out["close"].notna(),
-            out["close"] / out["unit_nav"] - 1.0,
-            np.nan,
-        )
+        nav_vals = pd.to_numeric(out["unit_nav"], errors="coerce").to_numpy(dtype=float)
+        close_vals = pd.to_numeric(out["close"], errors="coerce").to_numpy(dtype=float)
+        valid_prem = np.isfinite(nav_vals) & np.isfinite(close_vals) & (nav_vals > 0)
+        prem_arr = np.full(len(out), np.nan, dtype=float)
+        prem_arr[valid_prem] = close_vals[valid_prem] / nav_vals[valid_prem] - 1.0
+        out["premium_rate"] = prem_arr
         out["_source"] = TUSHARE_ETF_NAV_PREMIUM_BINDING.source_id
         return (
             out[["etf_code", "date", "unit_nav", "accum_nav", "close", "premium_rate", "ann_date", "_source"]]
@@ -423,9 +449,11 @@ class TushareETFProvider(Provider):
         if not basics_frames:
             return pd.DataFrame()
         basics = pd.concat(basics_frames, ignore_index=True)
+        names = basics["name"] if "name" in basics.columns else [""] * len(basics)
+        exchanges = basics["exchange"] if "exchange" in basics.columns else [""] * len(basics)
         basics["underlying_code"] = [
             match_option_underlying(n, e)
-            for n, e in zip(basics.get("name", ""), basics.get("exchange", ""), strict=False)
+            for n, e in zip(names, exchanges, strict=False)
         ]
         basics = basics.dropna(subset=["underlying_code"])
         if basics.empty:
@@ -583,7 +611,12 @@ class TushareETFProvider(Provider):
             frames.append(df)
         if not frames:
             return pd.DataFrame()
-        return pd.concat(frames, ignore_index=True).sort_values(["date", "etf_code"]).reset_index(drop=True)
+        return (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["etf_code", "date"], keep="last")
+            .sort_values(["date", "etf_code"])
+            .reset_index(drop=True)
+        )
 
     def _fetch_bond_yield(self, start_s: str, end_s: str) -> pd.DataFrame:
         us = self._client.query("us_tycr", params={"start_date": start_s, "end_date": end_s})
@@ -643,7 +676,12 @@ class TushareETFProvider(Provider):
             frames.append(df)
         if not frames:
             return pd.DataFrame()
-        return pd.concat(frames, ignore_index=True).sort_values(["date", "index_code"]).reset_index(drop=True)
+        return (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["index_code", "date"], keep="last")
+            .sort_values(["date", "index_code"])
+            .reset_index(drop=True)
+        )
 
 
 __all__ = [

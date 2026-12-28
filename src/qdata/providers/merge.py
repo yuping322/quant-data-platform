@@ -118,12 +118,21 @@ def _differs(left: pd.Series, right: pd.Series, tolerance: float) -> pd.Series:
     if not both.any():
         return pd.Series(False, index=left.index)
     if pd.api.types.is_numeric_dtype(left) and pd.api.types.is_numeric_dtype(right):
-        lhs = pd.to_numeric(left, errors="coerce")
-        rhs = pd.to_numeric(right, errors="coerce")
-        scale = np.maximum(np.abs(lhs.to_numpy(dtype=float)), np.abs(rhs.to_numpy(dtype=float)))
-        scale = np.where(scale == 0, 1.0, scale)
-        delta = np.abs(lhs.to_numpy(dtype=float) - rhs.to_numpy(dtype=float)) / scale
-        return pd.Series(delta > tolerance, index=left.index) & both
+        lhs_arr = pd.to_numeric(left, errors="coerce").to_numpy(dtype=float)
+        rhs_arr = pd.to_numeric(right, errors="coerce").to_numpy(dtype=float)
+        both_arr = both.to_numpy(dtype=bool)
+        both_finite = both_arr & np.isfinite(lhs_arr) & np.isfinite(rhs_arr)
+        diff_arr = np.zeros(len(lhs_arr), dtype=bool)
+        if both_finite.any():
+            a = lhs_arr[both_finite]
+            b = rhs_arr[both_finite]
+            scale = np.maximum(np.abs(a), np.abs(b))
+            scale = np.where(scale == 0.0, 1.0, scale)
+            diff_arr[both_finite] = (np.abs(a - b) / scale) > tolerance
+        non_finite_pair = both_arr & ~both_finite
+        if non_finite_pair.any():
+            diff_arr[non_finite_pair] = lhs_arr[non_finite_pair] != rhs_arr[non_finite_pair]
+        return pd.Series(diff_arr, index=left.index)
     return (left.astype(str) != right.astype(str)) & both
 
 

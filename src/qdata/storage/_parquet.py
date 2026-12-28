@@ -17,6 +17,44 @@ logger = logging.getLogger(__name__)
 _CONFLICT_COPY_RE = re.compile(r"(\s\(\d+\)|conflicted copy)", re.IGNORECASE)
 
 
+def _parse_date_series_safe(series: pd.Series) -> pd.Series:
+    """Parse date Series safely without treating YYYYMMDD integers as epoch nanoseconds."""
+    if pd.api.types.is_integer_dtype(series) or pd.api.types.is_float_dtype(series):
+        non_na = series.dropna()
+        if (
+            not non_na.empty
+            and (non_na % 1 == 0).all()
+            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+        ):
+            str_ser = series.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
+            return pd.to_datetime(str_ser, format="%Y%m%d", errors="coerce")
+    elif series.dtype == object:
+        has_int_ymd = any(
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and pd.notna(v)
+            and float(v).is_integer()
+            and 19000101 <= int(v) <= 21991231
+            for v in series.dropna()
+        )
+        if has_int_ymd:
+            def _fmt_ymd(v: object) -> object:
+                if (
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and pd.notna(v)
+                    and float(v).is_integer()
+                    and 19000101 <= int(v) <= 21991231
+                ):
+                    iv = int(v)
+                    return f"{iv // 10000:04d}-{(iv // 100) % 100:02d}-{iv % 100:02d}"
+                return v
+
+            normalized = series.map(_fmt_ymd)
+            return pd.to_datetime(normalized, errors="coerce")
+    return pd.to_datetime(series, errors="coerce")
+
+
 def _schema_to_arrow_type(type_str: str | None, col_name: str | None = None) -> pa.DataType:
     """Map canonical qdata schema type string (or ``*_date`` heuristic) to a concrete PyArrow type."""
     if not type_str:
@@ -79,7 +117,7 @@ def write_atomic_parquet(
                             or col_name.endswith("_date")
                         )
                         if is_date_like:
-                            parsed = pd.to_datetime(ser, errors="coerce")
+                            parsed = _parse_date_series_safe(ser)
                             if parsed.notna().sum() >= non_null.shape[0]:
                                 sanitized[col_name] = parsed
                                 continue
@@ -133,7 +171,7 @@ def write_atomic_parquet(
                         or pa.types.is_integer(col_type)
                     ):
                         raw_series = table.column(col_idx).to_pandas()
-                        parsed = pd.to_datetime(raw_series, errors="coerce")
+                        parsed = _parse_date_series_safe(raw_series)
                         if parsed.notna().any() or raw_series.isna().all():
                             date_arr = pa.array(parsed.dt.date, type=pa.date32())
                             table = table.set_column(

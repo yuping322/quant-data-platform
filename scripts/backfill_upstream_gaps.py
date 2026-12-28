@@ -523,9 +523,11 @@ def main(argv: list[str] | None = None) -> int:
             f"elapsed={res.get('elapsed_s', 0):4.1f}s"
         )
 
+    from qdata.storage._io import write_text_atomic
+
     report_path = args.root / "staging" / "_logs" / f"backfill_{args.end}.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_text_atomic(report_path, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
 
     failed = [r for r in results if r["status"] == "failed"]
     return 1 if results and len(failed) == len(results) else 0

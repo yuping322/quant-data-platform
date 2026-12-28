@@ -262,8 +262,11 @@ def check_frame_value_sanity(
                 tmp = tmp.sort_values([code_col, "date"], kind="mergesort")
                 prev_c = tmp.groupby(code_col, sort=False)["_c"].shift(1)
                 valid = (prev_c > 0) & (tmp["_pc"] > 0) & np.isfinite(prev_c) & np.isfinite(tmp["_pc"])
-                rel_gap = (tmp["_pc"] - prev_c).abs() / prev_c
-                n_gaps = int((valid & (rel_gap > 0.01)).sum())
+                if valid.any():
+                    rel_gap = (tmp.loc[valid, "_pc"] - prev_c.loc[valid]).abs() / prev_c.loc[valid]
+                    n_gaps = int((rel_gap > 0.01).sum())
+                else:
+                    n_gaps = 0
                 if n_gaps > 0:
                     issues.append(
                         ValueRuleIssue(

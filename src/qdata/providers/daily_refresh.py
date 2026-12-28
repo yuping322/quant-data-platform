@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import Any, TypeVar
 
 import pandas as pd
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -20,9 +24,10 @@ class TushareDailySource:
     _sw_members_cache: pd.DataFrame | None = field(default=None, init=False, repr=False)
     _sse_opt_basic_cache: pd.DataFrame | None = field(default=None, init=False, repr=False)
 
-    def _call_with_retry(self, fn):
+    def _call_with_retry(self, fn: Callable[[], _T]) -> _T:
         last_exc: Exception | None = None
-        for attempt in range(max(1, int(self.max_retries))):
+        attempts = max(1, int(self.max_retries))
+        for attempt in range(attempts):
             try:
                 return fn()
             except OSError as exc:
@@ -31,9 +36,10 @@ class TushareDailySource:
                 status = getattr(response, "status_code", None)
                 if status is not None and status != 429 and status < 500:
                     raise
-                if attempt + 1 >= max(1, int(self.max_retries)):
+                if attempt + 1 >= attempts:
                     raise
                 time.sleep(self.retry_delay_seconds * (attempt + 1))
+        assert last_exc is not None  # pragma: no cover
         raise last_exc  # pragma: no cover
 
     def _load_sw_members(self) -> pd.DataFrame:
@@ -47,7 +53,7 @@ class TushareDailySource:
         for row in classes.loc[classes["level"].eq("L1")].itertuples(index=False):
             for is_new in ("Y", "N"):
                 members = self._call_with_retry(
-                    lambda l1=row.index_code, flag=is_new: self.pro.index_member_all(l1_code=l1, is_new=flag)
+                    partial(self.pro.index_member_all, l1_code=row.index_code, is_new=is_new)
                 )
                 if members is not None and not members.empty:
                     frames.append(members)
@@ -71,7 +77,7 @@ class TushareDailySource:
             return self._sse_opt_basic_cache
         out = basic[["ts_code", "call_put", "opt_code"]].copy()
         out["option_symbol"] = (
-            out["opt_code"].astype(str).str.replace("OP", "", regex=False).str.split(".").str[0]
+            out["opt_code"].fillna("").astype(str).str.replace("OP", "", regex=False).str.split(".").str[0]
         )
         self._sse_opt_basic_cache = out.drop_duplicates("ts_code", keep="last")
         return self._sse_opt_basic_cache
@@ -84,12 +90,17 @@ class TushareDailySource:
             if members.empty:
                 return pd.DataFrame()
             finish = members["_out_dt"].fillna(target)
-            active = members.loc[(members["_in_dt"] <= target) & (finish >= target)].drop(
-                columns=["_in_dt", "_out_dt"], errors="ignore"
-            )
+            active = members.loc[(members["_in_dt"] <= target) & (finish >= target)]
             if active.empty:
                 return pd.DataFrame()
-            result = active.drop_duplicates("ts_code", keep="last").copy()
+            # Sort deterministically by in_date (and out_date with open-ended last)
+            # before deduplicating so industry transitions pick the latest assignment.
+            ordered = active.sort_values(
+                ["_in_dt", "_out_dt"],
+                kind="mergesort",
+                na_position="last",
+            ).drop(columns=["_in_dt", "_out_dt"], errors="ignore")
+            result = ordered.drop_duplicates("ts_code", keep="last").copy()
             result["trade_date"] = target
             return result
         if dataset_id == "option_pcr":
@@ -161,19 +172,27 @@ class AksharePCRSource:
         return pd.DataFrame(
             {
                 "trade_date": pd.Timestamp(trade_date),
-                "option_symbol": raw.get("合约标的代码", pd.Series("", index=raw.index)).astype(str),
-                "option_name": raw.get("合约标的名称", pd.Series("", index=raw.index)).astype(str),
+                "option_symbol": raw.get("合约标的代码", pd.Series("", index=raw.index))
+                .fillna("")
+                .astype(str),
+                "option_name": raw.get("合约标的名称", pd.Series("", index=raw.index))
+                .fillna("")
+                .astype(str),
                 "pcr_volume": pd.to_numeric(
-                    raw.get("认沽/认购", pd.Series(index=raw.index)), errors="coerce"
+                    raw.get("认沽/认购", pd.Series(index=raw.index, dtype="float64")),
+                    errors="coerce",
                 ),
                 "call_volume": pd.to_numeric(
-                    raw.get("认购成交量", pd.Series(index=raw.index)), errors="coerce"
+                    raw.get("认购成交量", pd.Series(index=raw.index, dtype="float64")),
+                    errors="coerce",
                 ),
                 "put_volume": pd.to_numeric(
-                    raw.get("认沽成交量", pd.Series(index=raw.index)), errors="coerce"
+                    raw.get("认沽成交量", pd.Series(index=raw.index, dtype="float64")),
+                    errors="coerce",
                 ),
                 "total_volume": pd.to_numeric(
-                    raw.get("总成交量", pd.Series(index=raw.index)), errors="coerce"
+                    raw.get("总成交量", pd.Series(index=raw.index, dtype="float64")),
+                    errors="coerce",
                 ),
             }
         )

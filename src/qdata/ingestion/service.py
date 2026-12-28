@@ -444,15 +444,31 @@ class IngestionService:
                 if col in date_fields or col == "date" or col.endswith("_date"):
                     if col in prev_aligned.columns:
                         s_prev = prev_aligned[col]
-                        if pd.api.types.is_integer_dtype(s_prev):
-                            s_prev = s_prev.astype("string")
+                        if pd.api.types.is_integer_dtype(s_prev) or pd.api.types.is_float_dtype(s_prev):
+                            non_na = s_prev.dropna()
+                            if (
+                                not non_na.empty
+                                and (non_na % 1 == 0).all()
+                                and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+                            ):
+                                s_prev = s_prev.map(
+                                    lambda v: f"{int(v)}" if pd.notna(v) else None
+                                ).astype("string")
                         prev_aligned[col] = pd.to_datetime(
                             s_prev, errors="coerce"
                         ).dt.strftime("%Y-%m-%d")
                     if col in new_aligned.columns:
                         s_new = new_aligned[col]
-                        if pd.api.types.is_integer_dtype(s_new):
-                            s_new = s_new.astype("string")
+                        if pd.api.types.is_integer_dtype(s_new) or pd.api.types.is_float_dtype(s_new):
+                            non_na = s_new.dropna()
+                            if (
+                                not non_na.empty
+                                and (non_na % 1 == 0).all()
+                                and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+                            ):
+                                s_new = s_new.map(
+                                    lambda v: f"{int(v)}" if pd.notna(v) else None
+                                ).astype("string")
                         new_aligned[col] = pd.to_datetime(
                             s_new, errors="coerce"
                         ).dt.strftime("%Y-%m-%d")

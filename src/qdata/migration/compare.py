@@ -6,6 +6,7 @@ an explicit list of rows that exist on one side only.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,8 @@ import pandas as pd
 from qdata.api import DataQuery, open_client
 from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS
+
+logger = logging.getLogger(__name__)
 
 # Columns that describe how a row was produced rather than what it says.
 _NON_COMPARABLE = {"_source"}
@@ -94,7 +97,8 @@ def read_legacy(legacy_root: str | Path, dataset: str) -> pd.DataFrame:
     for path in candidates:
         try:
             frames.append(pd.read_parquet(path))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping unreadable legacy parquet %s: %s", path, exc)
             continue
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
@@ -146,7 +150,7 @@ def _normalize(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
         if "date" in key:
             out[key] = pd.to_datetime(out[key], errors="coerce").dt.strftime("%Y-%m-%d")
         else:
-            out[key] = out[key].astype(str)
+            out[key] = out[key].map(lambda v: None if pd.isna(v) else str(v))
     return out.drop_duplicates(keys, keep="last")
 
 
@@ -156,9 +160,18 @@ def _mismatch(lhs: pd.Series, rhs: pd.Series, tolerance: float) -> pd.Series:
     if pd.api.types.is_numeric_dtype(lhs) and pd.api.types.is_numeric_dtype(rhs):
         a = pd.to_numeric(lhs, errors="coerce").to_numpy(dtype=float)
         b = pd.to_numeric(rhs, errors="coerce").to_numpy(dtype=float)
-        scale = np.maximum(np.abs(a), np.abs(b))
-        scale = np.where(scale == 0, 1.0, scale)
-        differs = pd.Series(np.abs(a - b) / scale > tolerance, index=lhs.index)
+        both_finite = np.isfinite(a) & np.isfinite(b)
+        diff_arr = np.zeros(len(a), dtype=bool)
+        if both_finite.any():
+            af = a[both_finite]
+            bf = b[both_finite]
+            scale = np.maximum(np.abs(af), np.abs(bf))
+            scale = np.where(scale == 0.0, 1.0, scale)
+            diff_arr[both_finite] = (np.abs(af - bf) / scale) > tolerance
+        non_finite = ~both_finite
+        if non_finite.any():
+            diff_arr[non_finite] = a[non_finite] != b[non_finite]
+        differs = pd.Series(diff_arr, index=lhs.index)
     else:
         differs = lhs.astype(str) != rhs.astype(str)
     return (differs & ~both_null & ~one_null) | one_null

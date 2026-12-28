@@ -56,9 +56,16 @@ class CoverageResolver:
             frame = read.frame
             if not frame.empty and "date" in frame.columns:
                 if "fetch_date" in frame.columns and frame["fetch_date"].notna().any():
-                    # Keep only the most recent observation of the calendar.
-                    latest = frame["fetch_date"].astype(str).max()
-                    frame = frame.loc[frame["fetch_date"].astype(str) == latest]
+                    # Keep only the most recent observation of the calendar without
+                    # letting null values stringify to "None"/"nan" and outrank dates.
+                    fetch_dt = pd.to_datetime(frame["fetch_date"], errors="coerce")
+                    if fetch_dt.notna().any():
+                        latest_dt = fetch_dt.max()
+                        frame = frame.loc[fetch_dt == latest_dt]
+                    else:
+                        non_null = frame["fetch_date"].notna()
+                        latest_str = frame.loc[non_null, "fetch_date"].astype(str).max()
+                        frame = frame.loc[non_null & (frame["fetch_date"].astype(str) == latest_str)]
                 if "is_trading_day" in frame.columns:
                     frame = frame.loc[frame["is_trading_day"].astype("boolean").fillna(False)]
                 days = pd.to_datetime(frame["date"], errors="coerce").dropna()
@@ -177,6 +184,8 @@ def missing_fields(frame: pd.DataFrame, requested: tuple[str, ...]) -> tuple[str
 
 
 def _as_day(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and 19000101 <= value <= 21991231:
+        return f"{value // 10000:04d}-{(value // 100) % 100:02d}-{value % 100:02d}"
     return pd.Timestamp(value).strftime("%Y-%m-%d")
 
 

@@ -143,8 +143,8 @@ class CanonicalStore:
         )
         materialization_id = hashlib.sha256(payload.encode()).hexdigest()
 
-        staging_parent = self.staging if self.staging.exists() else None
-        temp = Path(tempfile.mkdtemp(prefix="version-", dir=staging_parent))
+        self.staging.mkdir(parents=True, exist_ok=True)
+        temp = Path(tempfile.mkdtemp(prefix="version-", dir=self.staging))
         try:
             data_path = temp / "data.parquet"
             write_atomic_parquet(self.normalize(data), data_path, compression="zstd")
@@ -165,7 +165,8 @@ class CanonicalStore:
 
             if field_state is not None:
                 write_atomic_parquet(field_state, temp / "field_state.parquet", compression="zstd")
-            (temp / "provenance.json").write_text(
+            write_text_atomic(
+                temp / "provenance.json",
                 json.dumps(
                     {
                         "dataset": dataset,
@@ -184,10 +185,9 @@ class CanonicalStore:
                     sort_keys=True,
                     ensure_ascii=False,
                 ),
-                encoding="utf-8",
             )
             # Written last: everything above is on disk by the time it appears.
-            (temp / COMMIT_MARKER).write_text(checksum, encoding="utf-8")
+            write_text_atomic(temp / COMMIT_MARKER, checksum)
 
             final.parent.mkdir(parents=True, exist_ok=True)
             # A previous crash can leave a partial directory here.  It is not a

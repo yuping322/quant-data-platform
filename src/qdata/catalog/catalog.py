@@ -36,6 +36,11 @@ def _write_text_atomic(path: Path, text: str) -> None:
     write_text_atomic(path, text)
 
 
+def _is_safe_snapshot_id(snapshot_id: str) -> bool:
+    sid = str(snapshot_id).strip()
+    return bool(sid) and "/" not in sid and "\\" not in sid and ".." not in sid and sid not in {".", ".."}
+
+
 def is_date_partition(value: str) -> bool:
     """Only ``YYYY-MM-DD`` partitions represent a single calendar day."""
     return bool(_DATE_PARTITION.match(str(value)))
@@ -152,6 +157,8 @@ class Catalog:
         return self._duckdb_usable
 
     def _read_manifest(self, snapshot_id: str) -> dict[str, Any] | None:
+        if not _is_safe_snapshot_id(snapshot_id):
+            return None
         if snapshot_id in self._manifest_cache:
             return self._manifest_cache[snapshot_id]
         path = self.snapshots_dir / f"{snapshot_id}.json"
@@ -174,7 +181,7 @@ class Catalog:
             except OSError as exc:
                 logger.warning("Failed to read CURRENT snapshot pointer %s: %s", self.current_pointer, exc)
                 sid = ""
-            if sid and (self.snapshots_dir / f"{sid}.json").is_file():
+            if _is_safe_snapshot_id(sid) and (self.snapshots_dir / f"{sid}.json").is_file():
                 return sid
         if self.snapshots_dir.is_dir():
             candidates = sorted(
@@ -441,15 +448,21 @@ class Catalog:
         return sid or self._current_from_pointer()
 
     def resolve_snapshot(self, snapshot_id: str = "latest") -> str | None:
-        return self.current_snapshot() if snapshot_id == "latest" else snapshot_id
+        sid = str(snapshot_id).strip()
+        if not sid:
+            return None
+        return self.current_snapshot() if sid == "latest" else sid
 
     def snapshot_exists(self, snapshot_id: str) -> bool:
+        if not _is_safe_snapshot_id(snapshot_id):
+            return False
         if self.read_only and not self._can_use_duckdb():
             return (self.snapshots_dir / f"{snapshot_id}.json").is_file()
         rows = self._rows("SELECT count(*) FROM snapshots WHERE snapshot_id=?", [snapshot_id])
         return bool(rows and rows[0][0]) or (self.snapshots_dir / f"{snapshot_id}.json").is_file()
 
     def list_snapshots(self, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(0, int(limit))
         if self.read_only and not self._can_use_duckdb():
             current = self.current_snapshot()
             entries: list[dict[str, Any]] = []

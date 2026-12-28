@@ -158,6 +158,8 @@ def migrate_legacy(
     # For coarse granularity, accumulate frames per (dataset, bucket) so multiple
     # files belonging to the same year/month coalesce into one immutable version.
     bucket_frames: dict[tuple[str, str], list[tuple[Path, pd.DataFrame]]] = {}
+    candidate_hashes: dict[Path, tuple[str, str]] = {}
+    rejected_paths: set[Path] = set()
     snapshot_parts: list[dict[str, str]] = []
 
     for path in files:
@@ -196,7 +198,7 @@ def migrate_legacy(
         if not known:
             report.quarantine.append(f"{path}: no column matches contract {dataset}")
             continue
-        frame = frame[known]
+        frame = frame[known].copy()
         if path_partition and (
             part_col not in frame.columns or frame[part_col].isna().all()
         ):
@@ -212,6 +214,7 @@ def migrate_legacy(
         for value, group in groups:
             if pd.isna(value):
                 report.quarantine.append(f"{path}: null partition value")
+                rejected_paths.add(path)
                 continue
             day_str = (
                 pd.Timestamp(value).strftime("%Y-%m-%d") if hasattr(value, "to_pydatetime") else str(value)
@@ -223,7 +226,7 @@ def migrate_legacy(
             )
             bucket_frames.setdefault((dataset, partition), []).append((path, group))
         if incremental:
-            new_state[rel_key] = file_hash
+            candidate_hashes[path] = (rel_key, file_hash)
 
     for (dataset, partition), pieces in sorted(bucket_frames.items()):
         contract = registry.get(dataset)
@@ -266,6 +269,8 @@ def migrate_legacy(
         )
         if not gate.passed or not shape.passed:
             entry["rejected"] = entry.get("rejected", 0) + 1
+            for src_path, _ in pieces:
+                rejected_paths.add(src_path)
             report.quarantine.append(
                 f"{first_path}:{partition}: {'; '.join(gate.reasons + shape.reasons)}"
             )
@@ -317,6 +322,9 @@ def migrate_legacy(
             inherit_from=catalog.current_snapshot(),
         )
     if incremental and not dry_run:
+        for src_path, (rel_key, file_hash) in candidate_hashes.items():
+            if src_path not in rejected_paths:
+                new_state[rel_key] = file_hash
         _save_state_atomic(state_path, new_state)
     return report
 

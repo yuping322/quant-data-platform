@@ -230,7 +230,8 @@ def expand_monthly_valuation_to_daily(
     sub_val = val_df.copy()
     if "index_code" in sub_val.columns:
         sub_val = sub_val[sub_val["index_code"] == index_code]
-    sub_val[date_col] = pd.to_datetime(sub_val[date_col])
+    sub_val[date_col] = pd.to_datetime(sub_val[date_col], errors="coerce")
+    sub_val[pe_col] = pd.to_numeric(sub_val[pe_col], errors="coerce")
     sub_val = sub_val.dropna(subset=[date_col, pe_col]).sort_values(date_col)
     if sub_val.empty:
         return val_df.copy()
@@ -238,7 +239,8 @@ def expand_monthly_valuation_to_daily(
     sub_px = price_df[price_df[px_code_col] == proxy_code].copy()
     if sub_px.empty:
         return val_df.copy()
-    sub_px[px_date_col] = pd.to_datetime(sub_px[px_date_col])
+    sub_px[px_date_col] = pd.to_datetime(sub_px[px_date_col], errors="coerce")
+    sub_px["close"] = pd.to_numeric(sub_px["close"], errors="coerce")
     sub_px = sub_px.dropna(subset=[px_date_col, "close"]).sort_values(px_date_col)
     sub_px = sub_px.drop_duplicates(subset=[px_date_col], keep="last")
 
@@ -265,12 +267,16 @@ def expand_monthly_valuation_to_daily(
         on="obs_date",
         direction="backward",
     ).dropna(subset=["obs_close"])
-    px_at_obs["implied_eps"] = np.where(
-        px_at_obs[pe_col] > 0, px_at_obs["obs_close"] / px_at_obs[pe_col], np.nan
-    )
+    pe_vals = px_at_obs[pe_col].to_numpy(dtype=float)
+    close_vals = px_at_obs["obs_close"].to_numpy(dtype=float)
+    valid_pe = np.isfinite(pe_vals) & np.isfinite(close_vals) & (pe_vals > 0) & (close_vals > 0)
+    implied_eps = np.full(len(px_at_obs), np.nan, dtype=float)
+    implied_eps[valid_pe] = close_vals[valid_pe] / pe_vals[valid_pe]
+    px_at_obs["implied_eps"] = implied_eps
     merged = merged.merge(px_at_obs[["obs_date", "implied_eps"]], on="obs_date", how="left")
     merged = merged.dropna(subset=["implied_eps"])
-    merged = merged[merged["implied_eps"] > 0]
+    eps_arr = merged["implied_eps"].to_numpy(dtype=float)
+    merged = merged[np.isfinite(eps_arr) & (eps_arr > 0)]
     if merged.empty:
         return val_df.copy()
 

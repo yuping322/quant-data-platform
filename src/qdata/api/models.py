@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -63,13 +63,15 @@ class DataQuery:
             raise ValueError(f"Unsupported adjustment: {self.adjustment}")
         if self.limit is not None and self.limit < 0:
             raise ValueError("limit must be >= 0")
-        if (
-            self.start is not None
-            and self.end is not None
-            and _as_datetime(self.start).replace(tzinfo=None)
-            > _as_datetime(self.end).replace(tzinfo=None)
-        ):
-            raise ValueError("start must not be after end")
+        if self.start is not None and self.end is not None:
+            start_dt = _as_datetime(self.start)
+            end_dt = _as_datetime(self.end)
+            if start_dt.tzinfo is not None and end_dt.tzinfo is not None:
+                is_after = start_dt.astimezone(timezone.utc) > end_dt.astimezone(timezone.utc)
+            else:
+                is_after = start_dt.replace(tzinfo=None) > end_dt.replace(tzinfo=None)
+            if is_after:
+                raise ValueError("start must not be after end")
 
 
 @dataclass(frozen=True)
@@ -204,7 +206,12 @@ def _as_datetime(value: date | datetime | str) -> datetime:
         return value
     if isinstance(value, date):
         return datetime.combine(value, datetime.min.time())
-    return datetime.fromisoformat(value)
+    text = str(value).strip()
+    if len(text) == 8 and text.isdigit():
+        return datetime(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
 
 
 __all__ = [

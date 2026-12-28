@@ -38,7 +38,19 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 # Columns that may carry an instrument identifier, most canonical first.
-_INSTRUMENT_COLUMNS = ("instrument_id", "symbol", "code", "ts_code", "ticker")
+_INSTRUMENT_COLUMNS = (
+    "instrument_id",
+    "symbol",
+    "etf_code",
+    "index_code",
+    "fund_code",
+    "underlying_code",
+    "bond_code",
+    "lof_code",
+    "code",
+    "ts_code",
+    "ticker",
+)
 
 # Warnings that mean the caller did not get what they asked for.  These
 # downgrade the status; COVERAGE_UNVERIFIED does not, because "we could not
@@ -87,6 +99,9 @@ class DataClient:
         for condition in query.filters:
             if condition.field not in contract.field_names:
                 raise UnknownFieldError(f"Unknown filter field: {condition.field}")
+        for field_name in query.order_by:
+            if field_name not in contract.field_names:
+                raise UnknownFieldError(f"Unknown order_by field: {field_name}")
 
         pit = contract.time_semantics
         if query.knowledge_time is not None and pit.pit_policy == "not_applicable":
@@ -256,7 +271,7 @@ class DataClient:
         wanted_upper = {w.upper() for w in wanted}
         mask = pd.Series(False, index=frame.index)
         for col in candidates:
-            mask |= frame[col].astype(str).str.upper().isin(wanted_upper)
+            mask |= frame[col].notna() & frame[col].astype(str).str.upper().isin(wanted_upper)
         return frame.loc[mask]
 
     def _resolve_aliases(self, instruments: tuple[str, ...]) -> set[str]:
@@ -335,7 +350,7 @@ class DataClient:
     @staticmethod
     def _order_and_limit(frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
         order = (
-            list(query.order_by)
+            [c for c in query.order_by if c in frame.columns]
             if query.order_by
             else [k for k in contract.storage_key if k in frame.columns]
         )
@@ -351,7 +366,9 @@ class DataClient:
         time_field = contract.time_semantics.business_time_field
         if frame.empty or not time_field or time_field not in frame.columns:
             return ()
-        parsed = pd.to_datetime(frame[time_field], errors="coerce").dropna()
+        from qdata.transforms.pit import _parse_pit_series
+
+        parsed = _parse_pit_series(frame[time_field]).dropna()
         return tuple(sorted({ts.strftime("%Y-%m-%d") for ts in parsed}))
 
     def _coverage_report(
@@ -459,30 +476,34 @@ class DataClient:
 
     @property
     def reference(self) -> DataClient._Domain:
-        return self._Domain(self, {"calendar": "trading_calendar", "instruments": "stock_list"})
+        return self._Domain(self, {"calendar": "trading_calendar", "instruments": "stock_info"})
 
 
 def _mask(series: pd.Series, op: str, value: Any) -> pd.Series:
     if op == "eq":
-        return series == value
-    if op == "ne":
-        return series != value
-    if op == "lt":
-        return series < value
-    if op == "lte":
-        return series <= value
-    if op == "gt":
-        return series > value
-    if op == "gte":
-        return series >= value
-    if op == "in":
-        return series.isin(list(value))
-    if op == "between":
-        return series.between(value[0], value[1])
-    return series.isna() if value in (None, True) else series.notna()
+        mask = series == value
+    elif op == "ne":
+        mask = series != value
+    elif op == "lt":
+        mask = series < value
+    elif op == "lte":
+        mask = series <= value
+    elif op == "gt":
+        mask = series > value
+    elif op == "gte":
+        mask = series >= value
+    elif op == "in":
+        mask = series.isin(list(value))
+    elif op == "between":
+        mask = series.between(value[0], value[1])
+    else:
+        mask = series.isna() if value in (None, True) else series.notna()
+    return mask.fillna(False).astype(bool)
 
 
 def _day(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and 19000101 <= value <= 21991231:
+        return f"{value // 10000:04d}-{(value // 100) % 100:02d}-{value % 100:02d}"
     return pd.Timestamp(value).strftime("%Y-%m-%d")
 
 

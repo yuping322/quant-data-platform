@@ -7,8 +7,10 @@ Consolidates transitional data scripts into ``quant-data-platform`` while produc
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -105,6 +107,22 @@ def _write_text_atomic(text: str, target: Path) -> None:
     from qdata.storage._io import write_text_atomic
 
     write_text_atomic(target, text)
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy a file atomically via same-directory temp file + fsync + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _conservative_t1_open_known_at(dates: pd.Series) -> pd.Series:
@@ -246,7 +264,9 @@ def verify_etf_bundle_manifest(
     }
 
 
-def _parse_date(val: str | date) -> date:
+def _parse_date(val: str | date | datetime) -> date:
+    if isinstance(val, datetime):
+        return val.date()
     if isinstance(val, date):
         return val
     s = str(val).strip()
@@ -562,7 +582,9 @@ def _merge_preserving_known_at(
         new_c = new_c.merge(
             prior.rename(columns={"known_at": "_prior_known_at"}), on=keys, how="left"
         )
-        new_c["known_at"] = new_c["_prior_known_at"].combine_first(new_c["known_at"])
+        has_prior = new_c["_prior_known_at"].notna()
+        if has_prior.any():
+            new_c["known_at"] = new_c["_prior_known_at"].where(has_prior, new_c["known_at"])
         new_c = new_c.drop(columns=["_prior_known_at"])
     merged = pd.concat([old_c, new_c], ignore_index=True)
     return merged.drop_duplicates(subset=keys, keep="last").sort_values(keys).reset_index(drop=True)
@@ -639,7 +661,7 @@ def update_etf_pit_bundle(
         prev_pq = prev_dir / f"{stem}.parquet"
         dest_pq = dest_dir / f"{stem}.parquet"
         if prev_pq.exists() and not dest_pq.exists():
-            shutil.copy2(prev_pq, dest_pq)
+            _copy_file_atomic(prev_pq, dest_pq)
 
     if not skip_nav:
         nav_resp = em.fetch(
@@ -720,7 +742,12 @@ def sync_macro_datasets_to_bundle(
                 }
             ).dropna(subset=["trade_date"])
             out_by["known_at"] = _conservative_t1_open_known_at(out_by["trade_date"])
-            _write_parquet_atomic(out_by, root / "macro_bond_yield.parquet")
+            by_path = root / "macro_bond_yield.parquet"
+            if by_path.exists():
+                out_by = _merge_preserving_known_at(
+                    pd.read_parquet(by_path), out_by, keys=["trade_date"]
+                )
+            _write_parquet_atomic(out_by, by_path)
             written["macro_bond_yield"] = len(out_by)
 
         iv_resp = prov.fetch(
@@ -746,7 +773,12 @@ def sync_macro_datasets_to_bundle(
                 )
                 out_iv = expanded
             out_iv["known_at"] = _conservative_t1_open_known_at(out_iv["trade_date"])
-            _write_parquet_atomic(out_iv, root / "index_valuation.parquet")
+            iv_path = root / "index_valuation.parquet"
+            if iv_path.exists():
+                out_iv = _merge_preserving_known_at(
+                    pd.read_parquet(iv_path), out_iv, keys=["trade_date", "index_code"]
+                )
+            _write_parquet_atomic(out_iv, iv_path)
             written["index_valuation"] = len(out_iv)
 
     if not skip_fx:
@@ -766,7 +798,12 @@ def sync_macro_datasets_to_bundle(
                 }
             ).dropna(subset=["trade_date", "usdcny"])
             out_fx["known_at"] = _conservative_t1_open_known_at(out_fx["trade_date"])
-            _write_parquet_atomic(out_fx, root / "macro_fx_usdcny.parquet")
+            fx_path = root / "macro_fx_usdcny.parquet"
+            if fx_path.exists():
+                out_fx = _merge_preserving_known_at(
+                    pd.read_parquet(fx_path), out_fx, keys=["trade_date"]
+                )
+            _write_parquet_atomic(out_fx, fx_path)
             written["macro_fx_usdcny"] = len(out_fx)
 
     if refresh_manifest and (root / "etf_market_daily.parquet").exists():
@@ -825,7 +862,12 @@ def sync_orthogonal_datasets_to_bundle(
                 }
             )
             out_sf["known_at"] = _conservative_t1_open_known_at(out_sf["trade_date"])
-            _write_parquet_atomic(out_sf, root / "etf_share_flow.parquet")
+            sf_path = root / "etf_share_flow.parquet"
+            if sf_path.exists():
+                out_sf = _merge_preserving_known_at(
+                    pd.read_parquet(sf_path), out_sf, keys=["trade_date", "security_code"]
+                )
+            _write_parquet_atomic(out_sf, sf_path)
             written["etf_share_flow"] = len(out_sf)
 
         np_resp = prov.fetch(
@@ -851,7 +893,12 @@ def sync_orthogonal_datasets_to_bundle(
                 }
             )
             out_np["known_at"] = _conservative_t1_open_known_at(out_np["ann_date"])
-            _write_parquet_atomic(out_np, root / "etf_nav_premium.parquet")
+            np_path = root / "etf_nav_premium.parquet"
+            if np_path.exists():
+                out_np = _merge_preserving_known_at(
+                    pd.read_parquet(np_path), out_np, keys=["trade_date", "security_code"]
+                )
+            _write_parquet_atomic(out_np, np_path)
             written["etf_nav_premium"] = len(out_np)
 
     if not skip_options:
@@ -870,7 +917,17 @@ def sync_orthogonal_datasets_to_bundle(
             if "_source" in out_opt.columns:
                 out_opt = out_opt.drop(columns=["_source"])
             out_opt["known_at"] = _conservative_t1_open_known_at(out_opt["trade_date"])
-            _write_parquet_atomic(out_opt, root / "etf_option_iv_surface.parquet")
+            opt_path = root / "etf_option_iv_surface.parquet"
+            if opt_path.exists():
+                opt_keys = (
+                    ["trade_date", "underlying_code"]
+                    if "underlying_code" in out_opt.columns
+                    else ["trade_date"]
+                )
+                out_opt = _merge_preserving_known_at(
+                    pd.read_parquet(opt_path), out_opt, keys=opt_keys
+                )
+            _write_parquet_atomic(out_opt, opt_path)
             written["etf_option_iv_surface"] = len(out_opt)
 
     if include_macro:
@@ -885,7 +942,12 @@ def sync_orthogonal_datasets_to_bundle(
                 }
             ).dropna(subset=["trade_date"])
             out_by["known_at"] = _conservative_t1_open_known_at(out_by["trade_date"])
-            _write_parquet_atomic(out_by, root / "macro_bond_yield.parquet")
+            by_path = root / "macro_bond_yield.parquet"
+            if by_path.exists():
+                out_by = _merge_preserving_known_at(
+                    pd.read_parquet(by_path), out_by, keys=["trade_date"]
+                )
+            _write_parquet_atomic(out_by, by_path)
             written["macro_bond_yield"] = len(out_by)
 
         iv_resp = prov.fetch(
@@ -906,7 +968,12 @@ def sync_orthogonal_datasets_to_bundle(
                 }
             ).dropna(subset=["trade_date", "pe_ttm"])
             out_iv["known_at"] = _conservative_t1_open_known_at(out_iv["trade_date"])
-            _write_parquet_atomic(out_iv, root / "index_valuation.parquet")
+            iv_path = root / "index_valuation.parquet"
+            if iv_path.exists():
+                out_iv = _merge_preserving_known_at(
+                    pd.read_parquet(iv_path), out_iv, keys=["trade_date", "index_code"]
+                )
+            _write_parquet_atomic(out_iv, iv_path)
             written["index_valuation"] = len(out_iv)
 
     if refresh_manifest and (root / "etf_market_daily.parquet").exists():

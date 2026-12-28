@@ -98,12 +98,20 @@ class RawArtifactStore:
 
     def gc(self, *, catalog: Any = None, now: datetime | None = None, retention_days: int = 90) -> list[str]:
         """Remove unreferenced ordinary artifacts older than the retention window."""
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        ref_now = now or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        else:
+            ref_now = ref_now.astimezone(timezone.utc)
+        cutoff = ref_now - timedelta(days=retention_days)
         removed: list[str] = []
         for manifest_path in self.root.glob("source=*/dataset=*/request_id=*/attempt=*.manifest.json"):
             try:
                 payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-                observed = datetime.fromisoformat(payload["observed_at"])
+                raw_observed = str(payload["observed_at"]).strip()
+                if raw_observed.endswith(("Z", "z")):
+                    raw_observed = raw_observed[:-1] + "+00:00"
+                observed = datetime.fromisoformat(raw_observed)
                 if observed.tzinfo is None:
                     observed = observed.replace(tzinfo=timezone.utc)
                 if observed >= cutoff:

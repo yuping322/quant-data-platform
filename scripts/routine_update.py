@@ -31,6 +31,8 @@ from zoneinfo import ZoneInfo
 
 import pyarrow.parquet as pq
 
+from qdata.storage._io import write_text_atomic
+
 logger = logging.getLogger("qdata.routine_update")
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -206,6 +208,8 @@ def refresh_manifest(
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(updated, fh, ensure_ascii=False, indent=2)
                 fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_name, manifest_path)
         except Exception:
             if os.path.exists(tmp_name):
@@ -520,7 +524,7 @@ def main(argv: list[str] | None = None, *, pro_api: Any | None = None) -> int:
 
     if args.report_json:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)
-        args.report_json.write_text(rendered + "\n", encoding="utf-8")
+        write_text_atomic(args.report_json, rendered + "\n")
 
     return exit_code
 

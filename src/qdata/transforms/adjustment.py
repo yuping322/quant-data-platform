@@ -7,16 +7,32 @@ backtest irreproducible for no good reason.
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 DEFAULT_FIELDS = ("open", "high", "low", "close", "pre_close")
+
+
+def _to_datetime_safe(series: pd.Series) -> pd.Series:
+    """Parse date-like Series safely, treating integer/float YYYYMMDD as dates."""
+    raw = series
+    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
+        non_na = raw.dropna()
+        if (
+            not non_na.empty
+            and (non_na % 1 == 0).all()
+            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+        ):
+            raw = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
+            return pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
+    return pd.to_datetime(raw, errors="coerce")
 
 
 def factor_anchor(factors: pd.DataFrame, mode: str, *, date_col: str = "date") -> str | None:
     """The snapshot-wide anchor date for an adjustment mode."""
     if factors.empty or date_col not in factors.columns:
         return None
-    dates = pd.to_datetime(factors[date_col], errors="coerce").dropna()
+    dates = _to_datetime_safe(factors[date_col]).dropna()
     if dates.empty:
         return None
     anchor = dates.max() if mode == "qfq" else dates.min()
@@ -48,7 +64,7 @@ def apply_adjustment(
     key = next(
         (
             c
-            for c in (instrument_col, "symbol", "code", "ts_code")
+            for c in (instrument_col, "symbol", "etf_code", "code", "ts_code")
             if c in prices.columns and c in factors.columns
         ),
         None,
@@ -67,8 +83,10 @@ def apply_adjustment(
     tmp_order_col = "__qdata_orig_order__"
 
     f = factors[[key, date_col, factor_col]].copy()
-    f[date_col] = pd.to_datetime(f[date_col], errors="coerce")
-    f[tmp_factor_col] = pd.to_numeric(f[factor_col], errors="coerce")
+    f[date_col] = _to_datetime_safe(f[date_col])
+    raw_factor = pd.to_numeric(f[factor_col], errors="coerce").astype("float64")
+    raw_factor = raw_factor.where(np.isfinite(raw_factor))
+    f[tmp_factor_col] = raw_factor
     f = (
         f[[key, date_col, tmp_factor_col]]
         .dropna(subset=[date_col])
@@ -79,7 +97,7 @@ def apply_adjustment(
     out = prices.copy()
     original_dates = out[date_col].to_numpy()
     out[tmp_order_col] = range(len(out))
-    out[date_col] = pd.to_datetime(out[date_col], errors="coerce")
+    out[date_col] = _to_datetime_safe(out[date_col])
 
     merged = out.merge(f, on=[key, date_col], how="left")
     # Sort chronologically by (key, date_col) before ffill/bfill so unsorted
@@ -92,22 +110,29 @@ def apply_adjustment(
     merged = merged.sort_values(tmp_order_col, kind="mergesort").reset_index(drop=True)
 
     anchor_ts = pd.Timestamp(anchor)
-    f_pos = f.loc[f[tmp_factor_col] > 0].sort_values(date_col)
+    f_pos = f.loc[(f[tmp_factor_col] > 0) & np.isfinite(f[tmp_factor_col])].sort_values(date_col)
     if mode == "qfq":
         # Prefer each instrument's last positive factor on or before anchor_ts so
         # suspended/delisted stocks still adjust continuously instead of getting ratio=1.0.
         on_or_before = f_pos.loc[f_pos[date_col] <= anchor_ts].groupby(key)[tmp_factor_col].last()
         fallback = f_pos.groupby(key)[tmp_factor_col].first()
-        anchor_map = on_or_before.combine_first(fallback).to_dict()
+        anchor_map = {**fallback.to_dict(), **on_or_before.to_dict()}
     else:
         on_or_after = f_pos.loc[f_pos[date_col] >= anchor_ts].groupby(key)[tmp_factor_col].first()
         fallback = f_pos.groupby(key)[tmp_factor_col].last()
-        anchor_map = on_or_after.combine_first(fallback).to_dict()
-    anchor_series = merged[key].map(anchor_map)
-    anchor_series = anchor_series.where(anchor_series > 0)
-    ratio = (merged[tmp_factor_col] / anchor_series).where(
-        (merged[tmp_factor_col] > 0) & (anchor_series > 0)
-    ).fillna(1.0)
+        anchor_map = {**fallback.to_dict(), **on_or_after.to_dict()}
+    anchor_series = pd.to_numeric(merged[key].map(anchor_map), errors="coerce").astype("float64")
+    factor_vals = merged[tmp_factor_col].to_numpy(dtype=float)
+    anchor_vals = anchor_series.to_numpy(dtype=float)
+    valid = (
+        np.isfinite(factor_vals)
+        & np.isfinite(anchor_vals)
+        & (factor_vals > 0)
+        & (anchor_vals > 0)
+    )
+    ratio_arr = np.ones(len(merged), dtype=float)
+    ratio_arr[valid] = factor_vals[valid] / anchor_vals[valid]
+    ratio = pd.Series(ratio_arr, index=merged.index)
 
     for col in fields:
         if col in merged.columns:

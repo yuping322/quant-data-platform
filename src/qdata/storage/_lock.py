@@ -49,8 +49,11 @@ class FileLock:
                     import msvcrt
 
                     try:
-                        self._lock_file = open(self.lock_path, "w")  # noqa: SIM115
+                        self._lock_file = open(self.lock_path, "a+")  # noqa: SIM115
+                        self._lock_file.seek(0)
                         msvcrt.locking(self._lock_file.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                        self._lock_file.seek(0)
+                        self._lock_file.truncate(0)
                         self._lock_file.write(str(os.getpid()))
                         self._lock_file.flush()
                         return True
@@ -67,8 +70,10 @@ class FileLock:
                     import fcntl
 
                     try:
-                        self._lock_file = open(self.lock_path, "w")  # noqa: SIM115
+                        self._lock_file = open(self.lock_path, "a+")  # noqa: SIM115
                         fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self._lock_file.seek(0)
+                        self._lock_file.truncate(0)
                         self._lock_file.write(str(os.getpid()))
                         self._lock_file.flush()
                         return True

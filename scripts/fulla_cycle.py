@@ -18,6 +18,7 @@ from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers import ProviderRequest, TushareProvider
 from qdata.quality.rules import check_frame_value_sanity, check_primary_key_duplicates
+from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_coverage, fulla_sessions, fulla_snapshot, fulla_supplement
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS, refresh_manifest
@@ -125,7 +126,7 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
             stamp = hashlib.sha256(pd.util.hash_pandas_object(pending, index=False).values.tobytes())
             target = review / f"{stamp.hexdigest()}.parquet"
             if not target.exists():
-                pending.to_parquet(target, index=False)
+                write_atomic_parquet(pending, target)
         if not fresh.empty:
             if (pd.to_datetime(fresh.pub_date).dt.date > through).any():
                 raise ValueError("Future disclosure")
@@ -208,7 +209,7 @@ def main() -> None:
     args = parser.parse_args()
     result = run(args.root, args.mode, args.date or None, args.promote)
     text = json.dumps(result, indent=2, ensure_ascii=False)
-    Path(os.environ["REPORT_JSON"]).write_text(text + "\n", encoding="utf-8")
+    write_text_atomic(Path(os.environ["REPORT_JSON"]), text + "\n")
     print(text)
 
 
