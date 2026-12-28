@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
+import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -22,7 +21,10 @@ import pandas as pd
 from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.storage import CanonicalStore
+from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
+
+logger = logging.getLogger(__name__)
 
 STATE_FILENAME = ".export_state.json"
 
@@ -62,17 +64,7 @@ def _version_fingerprint(parts: list[dict[str, Any]]) -> str:
 
 
 def _save_state_atomic(path: Path, state: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".export_state_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, sort_keys=True, indent=2)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    write_text_atomic(path, json.dumps(state, sort_keys=True, indent=2) + "\n")
 
 
 def export_legacy_view(
@@ -103,7 +95,8 @@ def export_legacy_view(
             loaded = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 state = {str(k): str(v) for k, v in loaded.items()}
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to load export state %s; resetting state: %s", state_path, exc)
             state = {}
 
     target_datasets = list(datasets) if datasets else catalog.snapshot_datasets(sid)

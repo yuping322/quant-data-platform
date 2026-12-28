@@ -85,7 +85,10 @@ def apply_adjustment(
     # Sort chronologically by (key, date_col) before ffill/bfill so unsorted
     # caller frames still inherit factors in true time order, then restore order.
     merged = merged.sort_values([key, date_col, tmp_order_col], kind="mergesort")
-    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].ffill().bfill()
+    # Fill strictly within each instrument group; chaining .bfill() directly on the
+    # Series returned by groupby().ffill() would leak factors across instruments.
+    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].ffill()
+    merged[tmp_factor_col] = merged.groupby(key, dropna=False)[tmp_factor_col].bfill()
     merged = merged.sort_values(tmp_order_col, kind="mergesort").reset_index(drop=True)
 
     anchor_ts = pd.Timestamp(anchor)

@@ -1,15 +1,19 @@
 """Append-only raw artifact capture with redacted manifests."""
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from qdata.storage._io import write_gzip_atomic, write_text_atomic
+
+logger = logging.getLogger(__name__)
 
 _SECRET_KEYS = {
     "token", "access_token", "api_key", "apikey",
@@ -59,8 +63,7 @@ class RawArtifactStore:
                 if isinstance(response, bytes)
                 else json.dumps(response, default=str).encode("utf-8")
             )
-            with gzip.open(payload, "wb") as fh:
-                fh.write(raw)
+            write_gzip_atomic(payload, raw)
             row_count = None
             schema = "bytes"
         digest = hashlib.sha256(payload.read_bytes()).hexdigest()
@@ -87,8 +90,9 @@ class RawArtifactStore:
             "observed_at": observed_at,
             "error": error,
         }
-        (base / f"attempt={attempt_id}.manifest.json").write_text(
-            json.dumps(manifest, default=str, sort_keys=True), encoding="utf-8"
+        write_text_atomic(
+            base / f"attempt={attempt_id}.manifest.json",
+            json.dumps(manifest, default=str, sort_keys=True),
         )
         return manifest
 
@@ -115,7 +119,8 @@ class RawArtifactStore:
                     if path.exists():
                         path.unlink()
                         removed.append(str(path))
-            except (OSError, KeyError, ValueError, TypeError):
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                logger.warning("Skipping raw artifact manifest %s during gc: %s", manifest_path, exc)
                 continue
         return removed
 

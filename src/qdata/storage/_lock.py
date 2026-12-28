@@ -54,6 +54,11 @@ class FileLock:
                         self._lock_file.write(str(os.getpid()))
                         self._lock_file.flush()
                         return True
+                    except PermissionError:
+                        if self._lock_file:
+                            self._lock_file.close()
+                        self._lock_file = None
+                        raise
                     except OSError:
                         if self._lock_file:
                             self._lock_file.close()
@@ -67,10 +72,20 @@ class FileLock:
                         self._lock_file.write(str(os.getpid()))
                         self._lock_file.flush()
                         return True
+                    except PermissionError:
+                        if self._lock_file:
+                            self._lock_file.close()
+                        self._lock_file = None
+                        raise
                     except OSError:
                         if self._lock_file:
                             self._lock_file.close()
                         self._lock_file = None
+            except PermissionError:
+                if self._lock_file:
+                    self._lock_file.close()
+                    self._lock_file = None
+                raise
             except OSError:
                 if self._lock_file:
                     self._lock_file.close()

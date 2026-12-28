@@ -7,7 +7,6 @@ Consolidates transitional data scripts into ``quant-data-platform`` while produc
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import shutil
 from datetime import date, datetime, timezone
@@ -97,17 +96,15 @@ def _date_bound(frame: pd.DataFrame, *, minimum: bool) -> str | None:
 
 
 def _write_parquet_atomic(df: pd.DataFrame, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    df.to_parquet(tmp, index=False)
-    os.replace(tmp, target)
+    from qdata.storage._parquet import write_atomic_parquet
+
+    write_atomic_parquet(df, target)
 
 
 def _write_text_atomic(text: str, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, target)
+    from qdata.storage._io import write_text_atomic
+
+    write_text_atomic(target, text)
 
 
 def _conservative_t1_open_known_at(dates: pd.Series) -> pd.Series:

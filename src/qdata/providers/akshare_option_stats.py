@@ -8,12 +8,15 @@ preserve the read-path zero-provider-SDK invariant.
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
 
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
+
+logger = logging.getLogger(__name__)
 
 
 def _ak() -> Any:
@@ -81,7 +84,11 @@ class AkShareOptionStatsProvider:
             if c not in {"date", "underlying_code", "underlying_name"}:
                 out[c] = pd.to_numeric(out[c], errors="coerce")
         if "underlying_code" in out.columns:
-            out["underlying_code"] = out["underlying_code"].astype(str).str.strip()
+            out["underlying_code"] = out["underlying_code"].map(
+                lambda v: None
+                if v is None or pd.isna(v) or not str(v).strip()
+                else str(v).strip()
+            )
         out["_source"] = "akshare.option_daily_stats_sse"
         return out.reset_index(drop=True)
 
@@ -113,6 +120,7 @@ class AkShareOptionStatsProvider:
                 if raw is not None and not raw.empty:
                     frames.append(self._normalize_day(raw, trade_date))
             except Exception as exc:
+                logger.warning("option_daily_stats_sse failed for %s: %s", trade_date, exc)
                 failed_dates[trade_date] = f"{type(exc).__name__}: {exc}"
         meta: dict[str, Any] = {
             "dataset": "option_stats",

@@ -15,6 +15,7 @@ cloud-synced stores (e.g. Google Drive / rclone).
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -37,11 +38,13 @@ from qdata.providers import (
     merge_sources,
 )
 from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
-from qdata.storage import CanonicalStore
+from qdata.storage import CanonicalStore, normalize_root_path
 
 from .materializer import Materializer
 from .plan import IngestionPlan, IngestionStatus, IngestionTask
 from .raw import RawArtifactStore
+
+logger = logging.getLogger(__name__)
 
 Granularity = Literal["day", "month", "year"]
 
@@ -113,7 +116,7 @@ class IngestionService:
         providers: ProviderRegistry | None = None,
         catalog: Catalog | None = None,
     ):
-        self.root = Path(root)
+        self.root = normalize_root_path(root)
         self.contracts = contracts or DEFAULT_CONTRACTS
         self.providers = providers or ProviderRegistry()
         self.catalog = catalog or Catalog(self.root)
@@ -241,9 +244,15 @@ class IngestionService:
         lo, hi = pd.Timestamp(start), pd.Timestamp(end)
         calendar = self._trading_days()
         if calendar and contract.name != CALENDAR_DATASET:
+            cal_lo, cal_hi = pd.Timestamp(calendar[0]), pd.Timestamp(calendar[-1])
             days = [d for d in calendar if lo <= pd.Timestamp(d) <= hi]
             if days:
                 return days
+            # When the requested range lies inside the published calendar span and
+            # has zero trading days (weekends / holidays), return an empty plan so
+            # incremental runs stay idempotent instead of failing on non-trading days.
+            if lo >= cal_lo and hi <= cal_hi:
+                return []
         return [d.strftime("%Y-%m-%d") for d in pd.date_range(lo, hi, freq="D")]
 
     def _trading_days(self) -> tuple[str, ...]:
@@ -359,6 +368,7 @@ class IngestionService:
                 previous=self._previous_frame(task.dataset, partition),
             )
         except Exception as exc:  # a task failure must never abort the run
+            logger.exception("Ingestion task %s (%s/%s) failed", task.task_id, task.dataset, partition)
             outcome.status = IngestionStatus.FAILED
             outcome.error = f"{type(exc).__name__}: {exc}"
             self.catalog.record_task(
@@ -427,7 +437,26 @@ class IngestionService:
         previous = self._previous_frame(task.dataset, bucket)
         combined = new_data
         if previous is not None and not previous.empty:
-            combined = pd.concat([previous, new_data], ignore_index=True)
+            date_fields = {f.name for f in contract.fields if f.dtype == "date"}
+            prev_aligned = previous.copy()
+            new_aligned = new_data.copy()
+            for col in contract.storage_key:
+                if col in date_fields or col == "date" or col.endswith("_date"):
+                    if col in prev_aligned.columns:
+                        s_prev = prev_aligned[col]
+                        if pd.api.types.is_integer_dtype(s_prev):
+                            s_prev = s_prev.astype("string")
+                        prev_aligned[col] = pd.to_datetime(
+                            s_prev, errors="coerce"
+                        ).dt.strftime("%Y-%m-%d")
+                    if col in new_aligned.columns:
+                        s_new = new_aligned[col]
+                        if pd.api.types.is_integer_dtype(s_new):
+                            s_new = s_new.astype("string")
+                        new_aligned[col] = pd.to_datetime(
+                            s_new, errors="coerce"
+                        ).dt.strftime("%Y-%m-%d")
+            combined = pd.concat([prev_aligned, new_aligned], ignore_index=True)
             key = [k for k in contract.storage_key if k in combined.columns]
             if key:
                 combined = combined.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
@@ -584,6 +613,13 @@ class IngestionService:
             try:
                 response = provider.fetch(request)
             except Exception as exc:
+                logger.warning(
+                    "Provider %s failed for %s/%s: %s",
+                    binding.source_id,
+                    task.dataset,
+                    task.partition_value,
+                    exc,
+                )
                 self.catalog.record_attempt(
                     attempt_id=attempt_id,
                     task_id=task.task_id,
@@ -711,9 +747,55 @@ def normalize_response(data: Any, binding: ProviderBinding, contract: Any) -> pd
     if frame.empty:
         return frame
     if binding.field_map:
-        frame = frame.rename(columns={k: v for k, v in binding.field_map.items() if k in frame.columns})
+        rename_map: dict[str, str] = {}
+        drop_aliases: list[str] = []
+        mapped_dst_source: dict[str, str] = {}
+        for src_col, dst_col in binding.field_map.items():
+            if src_col not in frame.columns or src_col == dst_col:
+                continue
+            if dst_col in frame.columns:
+                frame = frame.copy()
+                frame[dst_col] = frame[dst_col].where(frame[dst_col].notna(), frame[src_col])
+                drop_aliases.append(src_col)
+            elif dst_col in mapped_dst_source:
+                frame = frame.copy()
+                target_col = mapped_dst_source[dst_col]
+                frame[target_col] = frame[target_col].where(
+                    frame[target_col].notna(), frame[src_col]
+                )
+                drop_aliases.append(src_col)
+            else:
+                rename_map[src_col] = dst_col
+                mapped_dst_source[dst_col] = src_col
+        if drop_aliases:
+            frame = frame.drop(columns=drop_aliases)
+        if rename_map:
+            frame = frame.rename(columns=rename_map)
     known = [c for c in frame.columns if c in set(contract.field_names)]
-    return frame[known].copy() if known else frame.iloc[0:0]
+    if not known:
+        return frame.iloc[0:0]
+    out = frame[known].copy()
+    dtype_by_name = {f.name: f.dtype for f in contract.fields}
+    for col in known:
+        expected = dtype_by_name.get(col)
+        if expected == "date":
+            raw_col = out[col]
+            if pd.api.types.is_integer_dtype(raw_col) or pd.api.types.is_float_dtype(raw_col):
+                non_na = raw_col.dropna()
+                if (
+                    not non_na.empty
+                    and (non_na % 1 == 0).all()
+                    and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+                ):
+                    raw_col = raw_col.map(
+                        lambda v: f"{int(v)}" if pd.notna(v) else None
+                    ).astype("string")
+            parsed = pd.to_datetime(raw_col, errors="coerce")
+            if parsed.notna().any() or out[col].isna().all():
+                out[col] = parsed.dt.strftime("%Y-%m-%d")
+        elif expected in ("float", "float64", "double"):
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+    return out
 
 
 def open_ingestion(root: str | Path, **kwargs: Any) -> IngestionService:

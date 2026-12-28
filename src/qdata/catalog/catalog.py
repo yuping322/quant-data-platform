@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
-import tempfile
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,9 +14,12 @@ from typing import Any
 
 import duckdb
 
+from qdata.storage._io import normalize_root_path, write_text_atomic
 from qdata.storage._lock import FileLock
 
 from .schema import CATALOG_DDL
+
+logger = logging.getLogger(__name__)
 
 _DATE_PARTITION = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH_PARTITION = re.compile(r"^\d{4}-\d{2}$")
@@ -31,20 +33,7 @@ def _json(value: Any) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}_",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    write_text_atomic(path, text)
 
 
 def is_date_partition(value: str) -> bool:
@@ -89,7 +78,7 @@ def _partition_in_range(
 
 class Catalog:
     def __init__(self, root: str | Path, *, read_only: bool = False):
-        self.root = Path(root)
+        self.root = normalize_root_path(root)
         self.read_only = read_only
         self.catalog_dir = self.root / "catalog"
         self.path = self.catalog_dir / "qdata.duckdb"
@@ -157,7 +146,8 @@ class Catalog:
             conn.execute("SELECT 1").fetchone()
             conn.close()
             self._duckdb_usable = True
-        except (duckdb.Error, OSError):
+        except (duckdb.Error, OSError) as exc:
+            logger.warning("DuckDB catalog unavailable at %s; falling back to manifests: %s", self.path, exc)
             self._duckdb_usable = False
         return self._duckdb_usable
 
@@ -169,7 +159,8 @@ class Catalog:
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to parse snapshot manifest %s: %s", path, exc)
             return None
         if not isinstance(payload, dict):
             return None
@@ -180,7 +171,8 @@ class Catalog:
         if self.current_pointer.is_file():
             try:
                 sid = self.current_pointer.read_text(encoding="utf-8").strip()
-            except OSError:
+            except OSError as exc:
+                logger.warning("Failed to read CURRENT snapshot pointer %s: %s", self.current_pointer, exc)
                 sid = ""
             if sid and (self.snapshots_dir / f"{sid}.json").is_file():
                 return sid
@@ -620,8 +612,10 @@ class Catalog:
                                     checksum = str(prov.get("checksum") or "")
                                     mat_id = str(prov.get("materialization_id") or "")
                                     cver = str(prov.get("contract_version") or "1.0.0")
-                                except (OSError, ValueError):
-                                    pass
+                                except (OSError, ValueError) as exc:
+                                    logger.warning(
+                                        "Failed to read provenance metadata at %s: %s", prov_path, exc
+                                    )
                             c.execute(
                                 "INSERT OR REPLACE INTO canonical_versions"
                                 " VALUES (?, ?, ?, ?, ?, ?, ?, current_timestamp, ?)",

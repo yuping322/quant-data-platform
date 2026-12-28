@@ -13,7 +13,6 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
 # Exit codes are part of the interface: a scheduler distinguishes "the data has
@@ -481,14 +480,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from qdata.storage._io import normalize_root_path
+
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.root = Path(args.root)
     try:
+        args.root = normalize_root_path(args.root)
         return int(args.func(args))
     except KeyboardInterrupt:
         return EXIT_FAILED
-    except (FileNotFoundError, KeyError, ValueError) as exc:
+    except PermissionError as exc:
+        print(f"PermissionError: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except (FileNotFoundError, KeyError, NotADirectoryError, ValueError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_USAGE
 

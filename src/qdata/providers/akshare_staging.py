@@ -257,13 +257,12 @@ def is_trading_day(trade_date: str, lake_root: Path) -> bool:
 
 def atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
     """Atomically write DataFrame as ZSTD Parquet, coercing mixed object columns safely."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.tmp")
+    from qdata.storage._parquet import write_atomic_parquet
+
     out = df.copy()
     for col in out.select_dtypes(include=["object"]).columns:
         out[col] = out[col].astype("string")
-    out.to_parquet(tmp, index=False, compression="zstd")
-    tmp.replace(target)
+    write_atomic_parquet(out, target, compression="zstd")
 
 
 def run_task(
@@ -326,6 +325,14 @@ def run_task(
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             last_tb = traceback.format_exc(limit=3)
+            logger.warning(
+                "Staging task %s (%s) attempt %d/%d failed: %s",
+                task.name,
+                trade_date,
+                attempt,
+                retries,
+                last_err,
+            )
             if attempt < retries:
                 time.sleep(retry_base_sleep * attempt + random.uniform(0.2, 0.8))
 
@@ -396,11 +403,10 @@ def update_staging_manifest(
         },
         "tables": tables,
     }
+    from qdata.storage._io import write_text_atomic
+
     manifest_path = snap_root / "_staging_manifest.json"
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = manifest_path.with_name("._staging_manifest.json.tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(manifest_path)
+    write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return manifest
 
 

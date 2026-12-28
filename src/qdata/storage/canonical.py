@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -20,7 +21,10 @@ from typing import Any
 
 import pandas as pd
 
+from ._io import write_text_atomic
 from ._parquet import write_atomic_parquet
+
+logger = logging.getLogger(__name__)
 
 # A version directory is only trustworthy when this file is present; it is
 # written last inside the staging directory, before the directory is renamed
@@ -213,7 +217,13 @@ class CanonicalStore:
                         "checksum": checksum,
                         "materialization_id": materialization_id,
                     }
-                shutil.copytree(temp, final, dirs_exist_ok=True)
+                shutil.copytree(
+                    temp,
+                    final,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(COMMIT_MARKER),
+                )
+                write_text_atomic(final / COMMIT_MARKER, checksum)
             temp = None  # type: ignore[assignment]
         finally:
             if temp is not None and Path(temp).exists():
@@ -259,6 +269,7 @@ class CanonicalStore:
                 else:
                     frames.append(pd.read_parquet(data_file))
             except Exception as exc:  # corrupt payload is a gap, not a crash
+                logger.warning("Skipping unreadable canonical partition %s: %s", version_dir, exc)
                 missing.append(f"{version_dir}: {exc}")
         frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         return ReadResult(frame=frame, missing=tuple(missing))

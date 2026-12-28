@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -23,7 +22,10 @@ from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.ingestion import Materializer
 from qdata.providers import FieldState, default_bindings
 from qdata.quality import QualityLedger, contract_gate, dataset_gate
+from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import is_valid_parquet_file
+
+logger = logging.getLogger(__name__)
 
 LEGACY_SOURCE_ID = "legacy.parquet.import"
 MIGRATION_STATE_FILENAME = ".migration_state.json"
@@ -95,17 +97,7 @@ def _file_sha256(path: Path) -> str:
 
 
 def _save_state_atomic(path: Path, state: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".migration_state_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, sort_keys=True, indent=2)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    write_text_atomic(path, json.dumps(state, sort_keys=True, indent=2) + "\n")
 
 
 def migrate_legacy(
@@ -158,7 +150,8 @@ def migrate_legacy(
             loaded = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 prev_state = {str(k): str(v) for k, v in loaded.items()}
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to load migration state %s; resetting state: %s", state_path, exc)
             prev_state = {}
     new_state = dict(prev_state)
 

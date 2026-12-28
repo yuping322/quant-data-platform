@@ -57,6 +57,7 @@ def write_atomic_parquet(
     4. Schema-aware ``timestamp``/``string``/``int`` -> ``date32`` coercion for ``"date"`` columns.
     """
     target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(
         f"{target_path.suffix}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     )
@@ -141,12 +142,15 @@ def write_atomic_parquet(
                                 date_arr,
                             )
 
-        pq.write_table(
-            table,
-            str(tmp_path),
-            compression=compression,
-            row_group_size=row_group_size,
-        )
+        with open(tmp_path, "wb") as fh:
+            pq.write_table(
+                table,
+                fh,
+                compression=compression,
+                row_group_size=row_group_size,
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(target_path))
     except OSError as exc:
         if tmp_path.exists():

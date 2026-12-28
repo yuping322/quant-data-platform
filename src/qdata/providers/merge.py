@@ -9,6 +9,7 @@ marked partial.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
@@ -61,6 +62,56 @@ def _rank(binding: ProviderBinding) -> tuple[int, int, str]:
     return (ROLE_ORDER.get(binding.role, 99), binding.priority, binding.source_id)
 
 
+def _is_date_like_series(series: pd.Series, col_name: str) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    non_null = series.dropna()
+    if non_null.empty:
+        return col_name == "date" or col_name.endswith("_date")
+    sample = non_null.iloc[0]
+    return isinstance(sample, (date, datetime, pd.Timestamp))
+
+
+def _normalize_pk_column(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series.dt.strftime("%Y-%m-%d")
+    raw = series
+    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
+        non_na = raw.dropna()
+        if (
+            not non_na.empty
+            and (non_na % 1 == 0).all()
+            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
+        ):
+            raw = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
+    parsed = pd.to_datetime(raw, errors="coerce")
+    if parsed.notna().sum() == series.notna().sum() and series.notna().any():
+        return parsed.dt.strftime("%Y-%m-%d")
+    return series.map(
+        lambda v: v.strftime("%Y-%m-%d")
+        if isinstance(v, (date, datetime, pd.Timestamp))
+        else v
+    )
+
+
+def _align_primary_key_dtypes(
+    usable: list[tuple[ProviderBinding, pd.DataFrame]],
+    primary_key: tuple[str, ...],
+) -> list[tuple[ProviderBinding, pd.DataFrame]]:
+    date_keys = {
+        k for k in primary_key if any(_is_date_like_series(f[k], k) for _, f in usable)
+    }
+    if not date_keys:
+        return usable
+    aligned: list[tuple[ProviderBinding, pd.DataFrame]] = []
+    for binding, frame in usable:
+        copy = frame.copy()
+        for k in date_keys:
+            copy[k] = _normalize_pk_column(copy[k])
+        aligned.append((binding, copy))
+    return aligned
+
+
 def _differs(left: pd.Series, right: pd.Series, tolerance: float) -> pd.Series:
     """Element-wise disagreement, tolerant for floats and exact otherwise."""
     both = left.notna() & right.notna()
@@ -97,6 +148,8 @@ def merge_sources(
         # Without the primary key there is no way to align rows; publishing the
         # first frame blind would invent an identity the source never asserted.
         return MergeResult(pd.DataFrame(), _empty_state(primary_key), [], partial=True)
+
+    usable = _align_primary_key_dtypes(usable, primary_key)
 
     duplicates: dict[str, int] = {}
     for b, f in usable:

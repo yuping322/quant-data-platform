@@ -11,6 +11,7 @@ Carries exact ``NOTICE_DATE -> pub_date`` for strict point-in-time queries.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Callable, Sequence
 from datetime import date
@@ -28,6 +29,8 @@ from ._free_utils import (
     statutory_pub_date,
 )
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
+
+logger = logging.getLogger(__name__)
 
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 
@@ -532,12 +535,14 @@ class EastMoneyMarketProvider(Provider):
         id_col = "index_code" if is_index else "etf_code"
         source_id = EM_INDEX_DAILY_BINDING.source_id if is_index else EM_ETF_HIST_BINDING.source_id
         rows: list[dict[str, Any]] = []
+        failed: dict[str, str] = {}
         last_status: int | None = None
 
         for sym in request.instruments:
             canonical, secid = _to_eastmoney_secid(sym)
             if not is_valid_secucode(canonical):
-                return ProviderResponse(error=f"Invalid EastMoney symbol: {sym!r}")
+                failed[sym] = f"Invalid EastMoney symbol: {sym!r}"
+                continue
             params = {
                 "secid": secid,
                 "klt": "101",
@@ -552,28 +557,48 @@ class EastMoneyMarketProvider(Provider):
                 last_status = status
                 payload = json.loads(content.decode("utf-8", errors="ignore"))
                 parsed = parse_eastmoney_kline_payload(payload, canonical, id_col=id_col, source_id=source_id)
-                if not is_index and adjust == "raw_with_adj_factor" and parsed:
-                    hfq_params = {**params, "fqt": "2"}
-                    _, hfq_content = self._get(EM_KLINE_URL, hfq_params)
-                    hfq_payload = json.loads(hfq_content.decode("utf-8", errors="ignore"))
-                    hfq_map = {
-                        r["date"]: r["close"]
-                        for r in parse_eastmoney_kline_payload(
-                            hfq_payload, canonical, id_col=id_col, source_id=source_id
-                        )
-                    }
+                if not is_index and parsed:
+                    hfq_map: dict[date, float] = {}
+                    if adjust == "raw_with_adj_factor":
+                        hfq_params = {**params, "fqt": "2"}
+                        _, hfq_content = self._get(EM_KLINE_URL, hfq_params)
+                        hfq_payload = json.loads(hfq_content.decode("utf-8", errors="ignore"))
+                        hfq_map = {
+                            r["date"]: r["close"]
+                            for r in parse_eastmoney_kline_payload(
+                                hfq_payload, canonical, id_col=id_col, source_id=source_id
+                            )
+                        }
                     for r in parsed:
                         hc = hfq_map.get(r["date"])
-                        if hc is not None and r["close"] and r["close"] > 0:
+                        if (
+                            adjust == "raw_with_adj_factor"
+                            and hc is not None
+                            and r["close"]
+                            and r["close"] > 0
+                        ):
                             r["adj_factor"] = round(hc / r["close"], 8)
+                        else:
+                            r["adj_factor"] = 1.0
                 rows.extend(parsed)
             except Exception as exc:
-                return ProviderResponse(error=f"eastmoney kline failed for {sym}: {exc}")
+                logger.warning("EastMoney kline failed for %s: %s", sym, exc)
+                failed[sym] = str(exc)
 
+        meta: dict[str, Any] = {"endpoint": "push2his_kline", "count": len(rows)}
+        if failed:
+            meta["failed_instruments"] = failed
+            if not rows and len(failed) == len(request.instruments):
+                first_sym, first_err = next(iter(failed.items()))
+                return ProviderResponse(
+                    data=pd.DataFrame(),
+                    error=f"eastmoney kline failed for {first_sym}: {first_err}",
+                    metadata=meta,
+                )
         return ProviderResponse(
             data=pd.DataFrame(rows),
             status_code=last_status or 200,
-            metadata={"endpoint": "push2his_kline", "count": len(rows)},
+            metadata=meta,
         )
 
     def _fetch_fund_nav(self, request: ProviderRequest) -> ProviderResponse:

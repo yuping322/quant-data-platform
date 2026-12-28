@@ -457,6 +457,9 @@ class SinaF10Provider(Provider):
                             "low": lo,
                             "close": c,
                             "pre_close": None,
+                            "change": None,
+                            "change_pct": None,
+                            "amplitude": None,
                             "volume": _sf(bar.get("volume")),
                             "adjust": "none",
                             "_source": SINA_DAILY_BINDING.source_id,
@@ -473,8 +476,16 @@ class SinaF10Provider(Provider):
                     error=f"sina kline failed for {first_sym}: {first_err}",
                     metadata=meta,
                 )
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            for col in (
+                "open", "high", "low", "close", "pre_close",
+                "change", "change_pct", "amplitude", "volume",
+            ):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         return ProviderResponse(
-            data=pd.DataFrame(rows),
+            data=df,
             raw=b"\n".join(raw_chunks),
             status_code=last_status or 200,
             metadata=meta,

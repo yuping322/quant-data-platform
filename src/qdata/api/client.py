@@ -8,7 +8,7 @@ than smoothed over.
 from __future__ import annotations
 
 import json
-import os
+import logging
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,7 +17,7 @@ import pandas as pd
 
 from qdata.catalog import Catalog, is_temporal_partition
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
-from qdata.storage import CanonicalStore
+from qdata.storage import CanonicalStore, normalize_root_path
 from qdata.transforms import apply_adjustment, as_of, factor_anchor
 
 from .coverage import CoverageResolver, missing_fields, missing_instruments
@@ -35,6 +35,8 @@ from .models import (
     UnknownFieldError,
 )
 
+logger = logging.getLogger(__name__)
+
 # Columns that may carry an instrument identifier, most canonical first.
 _INSTRUMENT_COLUMNS = ("instrument_id", "symbol", "code", "ts_code", "ticker")
 
@@ -51,7 +53,7 @@ class DataClient:
         snapshot: str = "latest",
         contracts: ContractRegistry | None = None,
     ):
-        self.root = Path(root)
+        self.root = normalize_root_path(root)
         self.default_snapshot = snapshot
         self.contracts = contracts or DEFAULT_CONTRACTS
         self.catalog = Catalog(self.root, read_only=True)
@@ -263,7 +265,8 @@ class DataClient:
 
         try:
             master = InstrumentMaster.attach(self.catalog)
-        except (FileNotFoundError, RuntimeError):
+        except (FileNotFoundError, RuntimeError) as exc:
+            logger.debug("InstrumentMaster unavailable for alias resolution: %s", exc)
             return set()
         resolved: set[str] = set()
         for alias in instruments:
@@ -396,7 +399,8 @@ class DataClient:
             try:
                 resolved = self.store.resolve_path(part["path"])
                 payload = json.loads((resolved / "provenance.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("Failed to read provenance.json for partition %s: %s", part.get("path"), exc)
                 continue
             found |= {str(x) for x in payload.get("source_ids", [])}
             if payload.get("source_id"):
@@ -487,16 +491,7 @@ def open_client(
     snapshot: str = "latest",
     **kwargs: Any,
 ) -> DataClient:
-    resolved = (
-        root
-        if root is not None
-        else (
-            os.environ.get("QDATA_ROOT", "").strip()
-            or os.environ.get("QDATA_MARKET_DATA_DIR", "").strip()
-        )
-    )
-    if not resolved:
-        raise ValueError("root is required unless QDATA_ROOT or QDATA_MARKET_DATA_DIR is set")
+    resolved = normalize_root_path(root, allow_env=True)
     return DataClient(resolved, snapshot=snapshot, **kwargs)
 
 

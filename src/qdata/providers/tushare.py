@@ -237,6 +237,17 @@ def _num(frame: pd.DataFrame, col: str) -> pd.Series:
     return pd.to_numeric(frame[col], errors="coerce")
 
 
+def _safe_str_series(series: pd.Series) -> pd.Series:
+    """Convert non-null values to stripped strings while preserving missing values as None."""
+    def _clean(val: Any) -> str | None:
+        if val is None or pd.isna(val):
+            return None
+        text = str(val).strip()
+        return None if not text or text.lower() in {"none", "nan", "nat"} else text
+
+    return series.map(_clean)
+
+
 def _resolve_token(explicit: str | None = None) -> str:
     for candidate in (
         explicit,
@@ -313,8 +324,16 @@ def _normalize_stk_limit(df: pd.DataFrame) -> pd.DataFrame:
         {
             "symbol": df["ts_code"].astype(str),
             "date": _iso_date_series(df["trade_date"]),
-            "limit_up_price": _num(df, "up_limit") if "up_limit" in df.columns else pd.NA,
-            "limit_down_price": _num(df, "down_limit") if "down_limit" in df.columns else pd.NA,
+            "limit_up_price": (
+                _num(df, "up_limit")
+                if "up_limit" in df.columns
+                else pd.Series(float("nan"), index=df.index, dtype="float64")
+            ),
+            "limit_down_price": (
+                _num(df, "down_limit")
+                if "down_limit" in df.columns
+                else pd.Series(float("nan"), index=df.index, dtype="float64")
+            ),
         }
     )
 
@@ -386,7 +405,7 @@ def _normalize_dragon_tiger(df: pd.DataFrame) -> pd.DataFrame:
     out["date"] = _iso_date_series(df["trade_date"])
     out["symbol"] = df["ts_code"].astype(str)
     if "reason" in df.columns:
-        out["reason"] = df["reason"].astype(str)
+        out["reason"] = _safe_str_series(df["reason"])
     for src, dst in (
         ("l_buy", "buy_amount"),
         ("l_sell", "sell_amount"),
@@ -409,9 +428,9 @@ def _normalize_block_trade(df: pd.DataFrame) -> pd.DataFrame:
     if "amount" in df.columns:
         out["amount"] = _num(df, "amount") * 10_000.0  # 万元 -> 元
     if "buyer" in df.columns:
-        out["buyer_broker"] = df["buyer"].astype(str)
+        out["buyer_broker"] = _safe_str_series(df["buyer"])
     if "seller" in df.columns:
-        out["seller_broker"] = df["seller"].astype(str)
+        out["seller_broker"] = _safe_str_series(df["seller"])
     out["rank"] = out.groupby(["date", "symbol"]).cumcount() + 1
     return out
 
@@ -448,7 +467,7 @@ def _normalize_stock_info(df: pd.DataFrame, fetch_date: str) -> pd.DataFrame:
     out["symbol"] = df["ts_code"].astype(str)
     for col in ("name", "industry"):
         if col in df.columns:
-            out[col] = df[col].astype(str)
+            out[col] = _safe_str_series(df[col])
     for col in ("list_date", "delist_date"):
         if col in df.columns:
             out[col] = _iso_date_series(df[col])
@@ -459,15 +478,14 @@ def _normalize_stock_info(df: pd.DataFrame, fetch_date: str) -> pd.DataFrame:
 def _pub_date_series(df: pd.DataFrame) -> pd.Series:
     """Resolve strict PIT disclosure date from ``f_ann_date`` falling back to ``ann_date``."""
     if "f_ann_date" in df.columns and "ann_date" in df.columns:
-        has_f_ann = df["f_ann_date"].notna() & (df["f_ann_date"].astype(str) != "")
-        raw = df["f_ann_date"].where(has_f_ann, df["ann_date"])
-    elif "f_ann_date" in df.columns:
-        raw = df["f_ann_date"]
-    elif "ann_date" in df.columns:
-        raw = df["ann_date"]
-    else:
-        return pd.Series(pd.NA, index=df.index)
-    return _iso_date_series(raw)
+        f_iso = _iso_date_series(df["f_ann_date"])
+        a_iso = _iso_date_series(df["ann_date"])
+        return f_iso.where(f_iso.notna(), a_iso)
+    if "f_ann_date" in df.columns:
+        return _iso_date_series(df["f_ann_date"])
+    if "ann_date" in df.columns:
+        return _iso_date_series(df["ann_date"])
+    return pd.Series(pd.NA, index=df.index)
 
 
 def _normalize_financial_income(df: pd.DataFrame) -> pd.DataFrame:
@@ -475,7 +493,9 @@ def _normalize_financial_income(df: pd.DataFrame) -> pd.DataFrame:
     out["symbol"] = df["ts_code"].astype(str)
     out["report_date"] = _iso_date_series(df["end_date"])
     out["pub_date"] = _pub_date_series(df)
-    out["report_type"] = df["report_type"].astype(str) if "report_type" in df.columns else "1"
+    out["report_type"] = (
+        _safe_str_series(df["report_type"]).fillna("1") if "report_type" in df.columns else "1"
+    )
     mapping = {
         "revenue": "operating_revenue",
         "total_revenue": "total_revenue",
@@ -514,7 +534,9 @@ def _normalize_financial_balance(df: pd.DataFrame) -> pd.DataFrame:
     out["symbol"] = df["ts_code"].astype(str)
     out["report_date"] = _iso_date_series(df["end_date"])
     out["pub_date"] = _pub_date_series(df)
-    out["report_type"] = df["report_type"].astype(str) if "report_type" in df.columns else "1"
+    out["report_type"] = (
+        _safe_str_series(df["report_type"]).fillna("1") if "report_type" in df.columns else "1"
+    )
     mapping = {
         "total_assets": "total_assets",
         "total_cur_assets": "total_current_assets",
@@ -555,7 +577,9 @@ def _normalize_financial_cashflow(df: pd.DataFrame) -> pd.DataFrame:
     out["symbol"] = df["ts_code"].astype(str)
     out["report_date"] = _iso_date_series(df["end_date"])
     out["pub_date"] = _pub_date_series(df)
-    out["report_type"] = df["report_type"].astype(str) if "report_type" in df.columns else "1"
+    out["report_type"] = (
+        _safe_str_series(df["report_type"]).fillna("1") if "report_type" in df.columns else "1"
+    )
     mapping = {
         "n_cashflow_act": "operating_cf",
         "n_cashflow_inv_act": "investing_cf",
@@ -591,8 +615,8 @@ def _normalize_fina_indicator(df: pd.DataFrame) -> pd.DataFrame:
         if col in df.columns:
             dst = "inventory_turnover" if col == "inv_turnover" else col
             out[dst] = _num(df, col)
-    if "q_netprofit_yoy" in df.columns and "netprofit_cut_yoy" not in out.columns:
-        out["netprofit_cut_yoy"] = _num(df, "dt_netprofit_yoy") if "dt_netprofit_yoy" in df.columns else pd.NA
+    if "dt_netprofit_yoy" in df.columns and "netprofit_cut_yoy" not in out.columns:
+        out["netprofit_cut_yoy"] = _num(df, "dt_netprofit_yoy")
     return out
 
 
