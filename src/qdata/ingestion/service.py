@@ -20,7 +20,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,6 +39,7 @@ from qdata.providers import (
 )
 from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
 from qdata.storage import CanonicalStore, normalize_root_path
+from qdata.time_utils import utc_now
 
 from .materializer import Materializer
 from .plan import IngestionPlan, IngestionStatus, IngestionTask
@@ -150,7 +151,7 @@ class IngestionService:
         partition_granularity: Granularity | None = None,
     ) -> IngestionPlan:
         """Expand datasets and a date range into ingestion tasks."""
-        rid = run_id or f"run_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        rid = run_id or f"run_{utc_now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
         current = self.catalog.current_snapshot()
         tasks: list[IngestionTask] = []
         for name in datasets:

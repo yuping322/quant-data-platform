@@ -19,9 +19,37 @@ from qdata.contracts.market_rules import (
     MIN_VALID_DATE_STR,
     VOLUME_MIN_SHARES,
 )
+from qdata.time_utils import parse_datetime_series, shanghai_today
 
 OHLCV_TABLES: frozenset[str] = frozenset(
-    {"stock_daily", "index_daily", "etf_hist", "industry_daily"}
+    {
+        "stock_daily",
+        "stock_weekly",
+        "stock_monthly",
+        "stock_minute",
+        "index_daily",
+        "index_weekly",
+        "index_monthly",
+        "index_minute",
+        "index_spot",
+        "etf_hist",
+        "industry_daily",
+        "commodity_futures_daily",
+        "convert_bond_hist",
+        "option_daily",
+    }
+)
+FINANCIAL_PIT_TABLES: frozenset[str] = frozenset(
+    {
+        "financial_income",
+        "financial_balance",
+        "financial_cashflow",
+        "fina_indicator",
+        "income_detailed",
+        "balance_detailed",
+        "cashflow_detailed",
+        "finance_indicators",
+    }
 )
 # Tables whose `close` is denominated in RMB/share (index/industry `close` is in index points).
 SHARE_PRICED_OHLCV_TABLES: frozenset[str] = frozenset({"stock_daily", "etf_hist"})
@@ -324,6 +352,94 @@ def check_frame_value_sanity(
                     )
                 )
 
+    # 3b. adj_factor table sanity (must be strictly positive and finite)
+    if table == "adj_factor" and "adj_factor" in df.columns:
+        af = pd.to_numeric(df["adj_factor"], errors="coerce")
+        bad_af_inf = int(np.isinf(af.to_numpy(dtype=float, na_value=np.nan)).sum())
+        if bad_af_inf > 0:
+            issues.append(
+                ValueRuleIssue(
+                    code="infinite_adj_factor",
+                    severity="critical",
+                    detail=f"Non-finite (+/-inf) adj_factor on {bad_af_inf} rows",
+                    affected_rows=bad_af_inf,
+                    column="adj_factor",
+                )
+            )
+        bad_af_nonpos = int((af <= 0).sum())
+        if bad_af_nonpos > 0:
+            issues.append(
+                ValueRuleIssue(
+                    code="non_positive_adj_factor",
+                    severity="critical",
+                    detail=f"Non-positive adj_factor on {bad_af_nonpos} rows",
+                    affected_rows=bad_af_nonpos,
+                    column="adj_factor",
+                )
+            )
+
+    # 4. Financial PIT date integrity (pub_date/ann_date non-null and >= report_date)
+    if table in FINANCIAL_PIT_TABLES:
+        pub_col = (
+            "pub_date"
+            if "pub_date" in df.columns
+            else ("ann_date" if "ann_date" in df.columns else None)
+        )
+        if pub_col is not None:
+            pub_dt = parse_datetime_series(df[pub_col], errors="coerce")
+            n_null_pub = int(pub_dt.isna().sum())
+            if n_null_pub > 0:
+                issues.append(
+                    ValueRuleIssue(
+                        code="financial_null_pub_date",
+                        severity="critical",
+                        detail=(
+                            f"PIT violation on {table!r}: {pub_col} is null/unparseable "
+                            f"on {n_null_pub} rows"
+                        ),
+                        affected_rows=n_null_pub,
+                        column=pub_col,
+                    )
+                )
+            if "report_date" in df.columns:
+                rep_dt = parse_datetime_series(df["report_date"], errors="coerce")
+                bad_pit = int((pub_dt.notna() & rep_dt.notna() & (pub_dt < rep_dt)).sum())
+                if bad_pit > 0:
+                    issues.append(
+                        ValueRuleIssue(
+                            code="financial_pub_before_report_date",
+                            severity="critical",
+                            detail=(
+                                f"PIT violation on {table!r}: {pub_col} < report_date "
+                                f"on {bad_pit} rows"
+                            ),
+                            affected_rows=bad_pit,
+                            column=pub_col,
+                        )
+                    )
+
+    # 5. Global non-finite (+/-inf) guard across all numeric float columns
+    already_inf_cols = {
+        vi.column for vi in issues if vi.column and vi.code.startswith("infinite_")
+    }
+    for col in df.columns:
+        if col in already_inf_cols:
+            continue
+        ser = df[col]
+        if pd.api.types.is_float_dtype(ser):
+            arr = ser.to_numpy(dtype=float, na_value=np.nan)
+            bad_inf = int(np.isinf(arr).sum())
+            if bad_inf > 0:
+                issues.append(
+                    ValueRuleIssue(
+                        code=f"infinite_{col}",
+                        severity="critical",
+                        detail=f"Non-finite (+/-inf) value in column {col!r} on {bad_inf} rows",
+                        affected_rows=bad_inf,
+                        column=col,
+                    )
+                )
+
     return issues
 
 
@@ -412,12 +528,12 @@ def check_date_bounds(
     """Detect future (> tomorrow) or ancient (< 1990-01-01) dates on a DataFrame."""
     if df.empty or date_col not in df.columns:
         return []
-    dates = pd.to_datetime(df[date_col], errors="coerce")
+    dates = parse_datetime_series(df[date_col], errors="coerce")
     if dates.isna().all():
         return []
     issues: list[ValueRuleIssue] = []
     min_date = pd.Timestamp(MIN_VALID_DATE_STR)
-    tomorrow = pd.Timestamp.now().normalize() + pd.Timedelta(days=1)
+    tomorrow = pd.Timestamp(shanghai_today()) + pd.Timedelta(days=1)
     n_future = int((dates > tomorrow).sum())
     n_ancient = int((dates < min_date).sum())
     if n_future > 0:
@@ -503,7 +619,7 @@ def compute_etf_hfq_adj_factor(
         {
             "_orig_idx": np.arange(len(df)),
             "_code": df[code_col].to_numpy(),
-            "_date": pd.to_datetime(df[date_col], errors="coerce"),
+            "_date": parse_datetime_series(df[date_col], errors="coerce"),
             "_c": pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float),
             "_pc": pd.to_numeric(df["pre_close"], errors="coerce").to_numpy(dtype=float),
         }
@@ -544,6 +660,7 @@ def evaluate_frame(
 
 __all__ = [
     "CRITICAL_NON_ALL_NULL_COLS",
+    "FINANCIAL_PIT_TABLES",
     "OHLCV_TABLES",
     "SHARE_PRICED_OHLCV_TABLES",
     "ValueRuleIssue",

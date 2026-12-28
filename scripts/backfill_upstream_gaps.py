@@ -527,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report_path = args.root / "staging" / "_logs" / f"backfill_{args.end}.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(report_path, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+    write_text_atomic(report_path, json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
     failed = [r for r in results if r["status"] == "failed"]
     return 1 if results and len(failed) == len(results) else 0

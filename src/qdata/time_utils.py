@@ -1,0 +1,155 @@
+"""Canonical timezone, date/datetime parsing, and strict JSON utilities for qdata."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_now() -> datetime:
+    """Return timezone-aware current datetime in Asia/Shanghai."""
+    return datetime.now(SHANGHAI_TZ)
+
+
+def shanghai_today() -> date:
+    """Return current calendar date in Asia/Shanghai."""
+    return shanghai_now().date()
+
+
+def utc_now() -> datetime:
+    """Return timezone-aware current datetime in UTC."""
+    return datetime.now(timezone.utc)
+
+
+def _is_int_yyyymmdd(value: object) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        return 19000101 <= iv <= 21991231
+    if isinstance(value, (float, np.floating)):
+        fv = float(value)
+        return math.isfinite(fv) and fv.is_integer() and 19000101 <= int(fv) <= 21991231
+    return False
+
+
+def _format_yyyymmdd(value: object) -> object:
+    if _is_int_yyyymmdd(value):
+        iv = int(float(value))  # type: ignore[arg-type]
+        return f"{iv // 10000:04d}-{(iv // 100) % 100:02d}-{iv % 100:02d}"
+    return value
+
+
+def parse_datetime_series(
+    values: pd.Series | Any,
+    *,
+    format: str | None = None,
+    errors: str = "coerce",
+    utc: bool = False,
+) -> pd.Series:
+    """Safely parse date/datetime series without treating YYYYMMDD numbers as epoch ns.
+
+    Handles:
+    - integer / float YYYYMMDD (e.g. ``20250102``, ``20250102.0``)
+    - mixed object columns containing ints/floats/strings/dates
+    - heterogeneous string formats via ``format="mixed"`` fallback
+    """
+    ser = values if isinstance(values, pd.Series) else pd.Series(values)
+
+    if ser.empty:
+        return pd.to_datetime(ser, errors=errors, utc=utc)
+
+    if pd.api.types.is_datetime64_any_dtype(ser):
+        return pd.to_datetime(ser, errors=errors, utc=utc)
+
+    if format is not None:
+        return pd.to_datetime(ser, format=format, errors=errors, utc=utc)
+
+    if pd.api.types.is_integer_dtype(ser) or pd.api.types.is_float_dtype(ser):
+        non_na = ser.dropna()
+        if non_na.empty:
+            return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
+        if all(_is_int_yyyymmdd(v) for v in non_na):
+            formatted = ser.map(lambda v: _format_yyyymmdd(v) if pd.notna(v) else None)
+            return pd.to_datetime(formatted, format="%Y-%m-%d", errors=errors, utc=utc)
+        # Do not silently treat arbitrary floats/ints (e.g. 3.14) as 1970 epoch nanoseconds.
+        if errors == "raise":
+            raise ValueError(f"Unparseable numeric date values detected in series {ser.name!r}")
+        return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
+
+    if ser.dtype == object or pd.api.types.is_string_dtype(ser):
+        non_na = ser.dropna()
+        if non_na.empty:
+            return pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
+        if any(_is_int_yyyymmdd(v) for v in non_na):
+            normalized = ser.map(_format_yyyymmdd)
+            return pd.to_datetime(normalized, format="mixed", errors=errors, utc=utc)
+        try:
+            return pd.to_datetime(ser, format="mixed", errors=errors, utc=utc)
+        except (TypeError, ValueError):
+            return pd.to_datetime(ser, errors=errors, utc=utc)
+
+    return pd.to_datetime(ser, errors=errors, utc=utc)
+
+
+def parse_date_series(values: pd.Series | Any, *, errors: str = "coerce") -> pd.Series:
+    """Parse values into a date-normalized datetime64[ns] Series."""
+    dt = parse_datetime_series(values, errors=errors)
+    return dt.dt.normalize() if hasattr(dt, "dt") else dt
+
+
+def parse_iso_date_series(values: pd.Series | Any, *, errors: str = "coerce") -> pd.Series:
+    """Parse values into YYYY-MM-DD strings (preserving missing values as None)."""
+    dt = parse_datetime_series(values, errors=errors)
+    return dt.map(lambda v: v.strftime("%Y-%m-%d") if pd.notna(v) else None)
+
+
+def _assert_finite_json(value: Any, path: str = "$") -> None:
+    if isinstance(value, bool) or value is None:
+        return
+    if isinstance(value, (float, np.floating)):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"Non-finite float value {value!r} at {path} is forbidden in strict JSON")
+        return
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite Decimal value {value!r} at {path} is forbidden in strict JSON")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _assert_finite_json(v, f"{path}.{k}")
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_finite_json(item, f"{path}[{idx}]")
+        return
+
+
+def json_dumps_strict(value: Any, **kwargs: Any) -> str:
+    """Serialize JSON strictly rejecting NaN/Infinity including np.floating and Decimal."""
+    allow_nan = kwargs.pop("allow_nan", False)
+    if allow_nan is not False:
+        raise ValueError("allow_nan=True is forbidden in json_dumps_strict")
+    _assert_finite_json(value)
+    return json.dumps(value, allow_nan=False, **kwargs)
+
+
+__all__ = [
+    "SHANGHAI_TZ",
+    "json_dumps_strict",
+    "parse_date_series",
+    "parse_datetime_series",
+    "parse_iso_date_series",
+    "shanghai_now",
+    "shanghai_today",
+    "utc_now",
+]

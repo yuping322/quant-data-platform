@@ -184,6 +184,7 @@ class CanonicalStore:
                     default=str,
                     sort_keys=True,
                     ensure_ascii=False,
+                    allow_nan=False,
                 ),
             )
             # Written last: everything above is on disk by the time it appears.

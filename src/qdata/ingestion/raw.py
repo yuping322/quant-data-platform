@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,20 +13,49 @@ from typing import Any
 import pandas as pd
 
 from qdata.storage._io import write_gzip_atomic, write_text_atomic
+from qdata.time_utils import json_dumps_strict
 
 logger = logging.getLogger(__name__)
 
 _SECRET_KEYS = {
-    "token", "access_token", "api_key", "apikey",
-    "password", "cookie", "authorization", "headers",
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "x-api-key",
+    "password",
+    "passphrase",
+    "secret",
+    "client_secret",
+    "private_key",
+    "tushare_token",
+    "qdata_tushare_token",
+    "analysis_tushare_token",
+    "cookie",
+    "authorization",
+    "headers",
+    "session_id",
 }
+
+_INLINE_SECRET_RE = re.compile(
+    r"""(?i)(token|access_token|api_key|apikey|password|secret|client_secret|tushare_token)(\s*[=:]\s*)([^\s&;,'"]+)"""
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]+=*)")
+
+
+def redact_text(text: str) -> str:
+    redacted = _BEARER_RE.sub(r"\1<redacted>", text)
+    redacted = _INLINE_SECRET_RE.sub(r"\1\2<redacted>", redacted)
+    return redacted
 
 
 def redact(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: "<redacted>" if k.lower() in _SECRET_KEYS else redact(v) for k, v in value.items()}
+        return {k: "<redacted>" if str(k).lower() in _SECRET_KEYS else redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact(v) for v in value]
+    if isinstance(value, str):
+        return redact_text(value)
     return value
 
 
@@ -61,7 +91,7 @@ class RawArtifactStore:
             raw = (
                 response
                 if isinstance(response, bytes)
-                else json.dumps(response, default=str).encode("utf-8")
+                else json_dumps_strict(response, default=str).encode("utf-8")
             )
             write_gzip_atomic(payload, raw)
             row_count = None
@@ -88,11 +118,11 @@ class RawArtifactStore:
             "sdk_version": sdk_version,
             "started_at": observed_at,
             "observed_at": observed_at,
-            "error": error,
+            "error": redact_text(error) if isinstance(error, str) else error,
         }
         write_text_atomic(
             base / f"attempt={attempt_id}.manifest.json",
-            json.dumps(manifest, default=str, sort_keys=True),
+            json_dumps_strict(manifest, default=str, sort_keys=True),
         )
         return manifest
 

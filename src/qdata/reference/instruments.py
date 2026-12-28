@@ -105,7 +105,7 @@ class InstrumentMaster:
             c.execute(
                 "INSERT OR REPLACE INTO instrument_master VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [iid, mic, asset_type, initial_local_code, listing_date, confidence,
-                 json.dumps(metadata or {}, default=str)],
+                 json.dumps(metadata or {}, default=str, allow_nan=False)],
             )
         return iid
 

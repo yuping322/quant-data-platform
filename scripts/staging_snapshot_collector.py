@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         res["ts"] = datetime.now(SH_TZ).isoformat(timespec="seconds")
         results.append(res)
         with log_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(res, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(res, ensure_ascii=False, allow_nan=False) + "\n")
         status_tag = res["status"].upper()
         print(
             f"[{status_tag:14s}] {task.name:22s} "

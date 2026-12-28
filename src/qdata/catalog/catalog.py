@@ -29,7 +29,7 @@ CURRENT_POINTER_NAME = "CURRENT"
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, default=str, ensure_ascii=False, sort_keys=True)
+    return json.dumps(value, default=str, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:

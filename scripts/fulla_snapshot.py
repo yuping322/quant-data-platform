@@ -217,4 +217,4 @@ if __name__ == "__main__":
         snapshot = build(args.root, src)
         if build(args.root, src) != snapshot:
             raise ValueError("Non-idempotent snapshot")
-    print(json.dumps(verify(args.root, src), sort_keys=True), flush=True)
+    print(json.dumps(verify(args.root, src), sort_keys=True, allow_nan=False), flush=True)

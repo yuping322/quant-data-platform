@@ -48,6 +48,11 @@ def contract_gate(
     empty_reason = ["empty frame (0 rows)"] if (frame.empty and not allow_empty) else []
     missing = [c for c in required if c not in frame.columns or frame[c].isna().any()]
     missing_pk = [c for c in (primary_key or ()) if c not in frame.columns]
+    null_pk = (
+        [c for c in (primary_key or ()) if c in frame.columns and frame[c].isna().any()]
+        if primary_key
+        else []
+    )
     duplicate = (
         int(frame.duplicated(list(primary_key)).sum())
         if primary_key and not missing_pk
@@ -63,6 +68,7 @@ def contract_gate(
         empty_reason
         + [f"required field invalid: {c}" for c in missing]
         + [f"missing primary key column: {c}" for c in missing_pk]
+        + [f"null primary key values in column: {c}" for c in null_pk]
         + (["duplicate primary keys"] if duplicate else [])
         + value_reasons
         + [f"source {sid} returned {n} duplicate primary keys" for sid, n in sorted(collapsed.items())]
@@ -74,6 +80,7 @@ def contract_gate(
             "rows": len(frame),
             "duplicate_keys": duplicate,
             "missing_pk_columns": missing_pk,
+            "null_pk_columns": null_pk,
             "source_duplicates": collapsed,
         },
         reasons,

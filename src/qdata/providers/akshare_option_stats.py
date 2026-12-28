@@ -14,6 +14,8 @@ from typing import Any
 
 import pandas as pd
 
+from qdata.time_utils import shanghai_now
+
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -94,7 +96,7 @@ class AkShareOptionStatsProvider:
 
     @staticmethod
     def _resolve_dates(request: ProviderRequest) -> list[str]:
-        today_str = datetime.now().strftime("%Y%m%d")
+        today_str = shanghai_now().strftime("%Y%m%d")
         start_s = _to_yyyymmdd(request.start, "") if request.start is not None else ""
         end_s = _to_yyyymmdd(request.end, "") if request.end is not None else ""
         if start_s and end_s and start_s < end_s:

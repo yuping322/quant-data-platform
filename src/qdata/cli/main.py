@@ -25,7 +25,7 @@ EXIT_USAGE = 4
 
 def _print(payload: Any, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, default=str, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, default=str, ensure_ascii=False, indent=2, allow_nan=False))
         return
     if isinstance(payload, list):
         for item in payload:
@@ -281,7 +281,13 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
             price_basis=args.price_basis,
             skip_nav=args.skip_nav,
         )
-        print(json.dumps({"ok": True, "action": "build", "output": str(out)}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": True, "action": "build", "output": str(out)},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
         return EXIT_OK
     if action == "update":
         out = update_etf_pit_bundle(
@@ -292,7 +298,13 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
             price_basis=args.price_basis,
             skip_nav=args.skip_nav,
         )
-        print(json.dumps({"ok": True, "action": "update", "output": str(out)}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": True, "action": "update", "output": str(out)},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
         return EXIT_OK
     if action == "sync-macro":
         written = sync_macro_datasets_to_bundle(
@@ -306,7 +318,13 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
             refresh_manifest=args.refresh_manifest,
             refresh_manifest_only=args.refresh_manifest_only,
         )
-        print(json.dumps({"ok": True, "action": "sync-macro", "written": written}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": True, "action": "sync-macro", "written": written},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
         return EXIT_OK
     if action == "sync-orthogonal":
         codes = [s.strip() for s in args.codes.split(",") if s.strip()] if args.codes else None
@@ -320,17 +338,27 @@ def cmd_export_etf_bundle(args: argparse.Namespace) -> int:
             max_option_days=args.max_option_days,
             refresh_manifest=args.refresh_manifest,
         )
-        print(json.dumps({"ok": True, "action": "sync-orthogonal", "written": written}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": True, "action": "sync-orthogonal", "written": written},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
         return EXIT_OK
     if action == "build-historical-pit":
         out = build_historical_pit_bundle(args.source, args.output)
         print(
-            json.dumps({"ok": True, "action": "build-historical-pit", "output": str(out)}, ensure_ascii=False)
+            json.dumps(
+                {"ok": True, "action": "build-historical-pit", "output": str(out)},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
         )
         return EXIT_OK
     if action == "verify":
         receipt = verify_etf_bundle_manifest(args.root_dir)
-        print(json.dumps(receipt, ensure_ascii=False))
+        print(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
         return EXIT_OK if receipt.get("ok") else EXIT_FAILED
     return EXIT_USAGE
 

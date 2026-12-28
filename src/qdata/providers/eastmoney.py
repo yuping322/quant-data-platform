@@ -351,7 +351,7 @@ class EastMoneyF10Provider(Provider):
                 )
         return ProviderResponse(
             data=pd.DataFrame(rows),
-            raw=json.dumps(raw_payloads, ensure_ascii=False),
+            raw=json.dumps(raw_payloads, ensure_ascii=False, allow_nan=False),
             status_code=last_status or 200,
             metadata=meta,
         )

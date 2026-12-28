@@ -519,7 +519,7 @@ def main(argv: list[str] | None = None, *, pro_api: Any | None = None) -> int:
     summary["elapsed_sec"] = round(time.time() - started, 2)
     summary["exit_code"] = exit_code
 
-    rendered = json.dumps(summary, ensure_ascii=False, indent=2)
+    rendered = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
     print(rendered)
 
     if args.report_json:

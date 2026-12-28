@@ -64,7 +64,7 @@ def _version_fingerprint(parts: list[dict[str, Any]]) -> str:
 
 
 def _save_state_atomic(path: Path, state: dict[str, str]) -> None:
-    write_text_atomic(path, json.dumps(state, sort_keys=True, indent=2) + "\n")
+    write_text_atomic(path, json.dumps(state, sort_keys=True, indent=2, allow_nan=False) + "\n")
 
 
 def export_legacy_view(

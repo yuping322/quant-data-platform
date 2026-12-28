@@ -208,7 +208,7 @@ def main() -> None:
     parser.add_argument("--promote", action="store_true")
     args = parser.parse_args()
     result = run(args.root, args.mode, args.date or None, args.promote)
-    text = json.dumps(result, indent=2, ensure_ascii=False)
+    text = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
     write_text_atomic(Path(os.environ["REPORT_JSON"]), text + "\n")
     print(text)
 

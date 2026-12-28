@@ -25,6 +25,8 @@ from typing import Any
 
 import pandas as pd
 
+from qdata.time_utils import shanghai_today
+
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -771,7 +773,7 @@ class TushareProvider(Provider):
         # Meta / Reference
         if dataset == "trading_calendar":
             cal_start = str(request.parameters.get("cal_start") or "19900101")
-            cal_end = str(request.parameters.get("cal_end") or f"{date.today().year + 1}1231")
+            cal_end = str(request.parameters.get("cal_end") or f"{shanghai_today().year + 1}1231")
             raw = self._call("trade_cal", exchange="SSE", start_date=cal_start, end_date=cal_end)
             return _normalize_trade_cal(raw, fetch_date) if not raw.empty else raw
         if dataset == "stock_info":
@@ -804,7 +806,7 @@ class TushareProvider(Provider):
 def _iso_date_str(ts_date: str | None) -> str:
     if ts_date and len(ts_date) == 8 and ts_date.isdigit():
         return f"{ts_date[:4]}-{ts_date[4:6]}-{ts_date[6:8]}"
-    return date.today().strftime("%Y-%m-%d")
+    return shanghai_today().strftime("%Y-%m-%d")
 
 
 __all__ = ["DEFAULT_INDEX_CODES", "TUSHARE_BINDINGS", "TushareProvider"]

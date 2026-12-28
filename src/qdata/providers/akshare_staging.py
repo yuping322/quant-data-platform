@@ -406,7 +406,8 @@ def update_staging_manifest(
     from qdata.storage._io import write_text_atomic
 
     manifest_path = snap_root / "_staging_manifest.json"
-    write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False)
+    write_text_atomic(manifest_path, payload + "\n")
     return manifest
 
 

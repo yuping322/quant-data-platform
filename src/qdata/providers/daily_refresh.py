@@ -8,7 +8,10 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, TypeVar
 
+import numpy as np
 import pandas as pd
+
+from qdata.time_utils import parse_datetime_series
 
 _T = TypeVar("_T")
 
@@ -61,8 +64,16 @@ class TushareDailySource:
             self._sw_members_cache = pd.DataFrame()
             return self._sw_members_cache
         combined = pd.concat(frames, ignore_index=True)
-        combined["_in_dt"] = pd.to_datetime(combined.get("in_date"), format="%Y%m%d", errors="coerce")
-        combined["_out_dt"] = pd.to_datetime(combined.get("out_date"), format="%Y%m%d", errors="coerce")
+        combined["_in_dt"] = (
+            parse_datetime_series(combined["in_date"], format="%Y%m%d", errors="coerce")
+            if "in_date" in combined.columns
+            else pd.Series(pd.NaT, index=combined.index, dtype="datetime64[ns]")
+        )
+        combined["_out_dt"] = (
+            parse_datetime_series(combined["out_date"], format="%Y%m%d", errors="coerce")
+            if "out_date" in combined.columns
+            else pd.Series(pd.NaT, index=combined.index, dtype="datetime64[ns]")
+        )
         self._sw_members_cache = combined
         return self._sw_members_cache
 
@@ -115,13 +126,15 @@ class TushareDailySource:
             merged = daily.merge(basic[["ts_code", "call_put", "option_symbol"]], on="ts_code", how="inner")
             if merged.empty:
                 return pd.DataFrame()
-            merged["vol"] = pd.to_numeric(merged["vol"], errors="coerce").fillna(0.0)
+            vol_num = pd.to_numeric(merged["vol"], errors="coerce")
+            vol_num = vol_num.where(np.isfinite(vol_num) & (vol_num >= 0.0), np.nan)
+            merged["vol"] = vol_num.fillna(0.0)
             rows = []
             for sym, grp in merged.groupby("option_symbol", sort=True):
                 call_vol = float(grp.loc[grp["call_put"] == "C", "vol"].sum())
                 put_vol = float(grp.loc[grp["call_put"] == "P", "vol"].sum())
                 total_vol = call_vol + put_vol
-                if total_vol <= 0.0:
+                if not np.isfinite(total_vol) or total_vol <= 0.0:
                     continue
                 rows.append(
                     {

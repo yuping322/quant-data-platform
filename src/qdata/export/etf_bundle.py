@@ -27,6 +27,7 @@ from qdata.providers.macro import (
 from qdata.providers.spi import ProviderRequest
 from qdata.providers.tencent import TencentQuoteProvider
 from qdata.providers.tushare_etf import TushareETFProvider
+from qdata.time_utils import shanghai_today
 
 BUNDLE_SCHEMA_VERSION = "etf_data_bundle_manifest/1.0"
 EXPORTER_RELEASE = "qdata.export.etf_bundle@1.0.0"
@@ -465,7 +466,7 @@ def export_etf_pit_bundle(
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     start_d = _parse_date(start)
-    end_d = _parse_date(end) if end is not None else date.today()
+    end_d = _parse_date(end) if end is not None else shanghai_today()
 
     catalog_entries: list[dict[str, Any]] = []
     if catalog_config is not None and Path(catalog_config).exists():
@@ -828,7 +829,7 @@ def sync_orthogonal_datasets_to_bundle(
     root = Path(bundle_dir)
     root.mkdir(parents=True, exist_ok=True)
     start_d = _parse_date(start_date)
-    end_d = _parse_date(end_date) if end_date is not None else date.today()
+    end_d = _parse_date(end_date) if end_date is not None else shanghai_today()
     prov = tushare_provider or TushareETFProvider(token=token)
 
     target_codes = list(codes or [])
