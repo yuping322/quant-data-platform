@@ -88,13 +88,36 @@ def healthy(lake, now, *, reader=remote):
     )
 
 
+def _page_commit(env):
+    """Only raw historical pages can cross a release. Never execute prior code."""
+    current = env["GITHUB_SHA"]
+    previous = env.get("CHECKPOINT_COMMIT")
+    if not previous:
+        return current
+    if env["TABLES"] != "daily_basic" or not re.fullmatch("[a-f0-9]{40}", previous):
+        raise ValueError("Expected a full main SHA for daily_basic")
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != current:
+        raise ValueError("Wrong checkpoint checkout")
+    subprocess.run(["git", "merge-base", "--is-ancestor", previous, current], check=True)
+    dependencies = [
+        "src",
+        "pyproject.toml",
+        "scripts/fulla-constraints.txt",
+        "scripts/fulla_backfill.py",
+        "scripts/fulla_daily_basic.py",
+        "scripts/fulla_supplement.py",
+        "scripts/fulla_snapshot.py",
+    ]
+    subprocess.run(["git", "diff", "--quiet", previous, current, "--", *dependencies], check=True)
+    return previous
+
+
 def checkpoint_key(env):
     """Only explicit, same-batch restarts can reuse raw data. Never print token-derived keys."""
     batch = env["CHECKPOINT"]
     if not re.fullmatch("[A-Za-z0-9_-]{1,60}", batch):
         raise ValueError("Invalid checkpoint batch name")
     keys = (
-        "GITHUB_SHA",
         "TABLES",
         "START_YEAR",
         "END_YEAR",
@@ -105,7 +128,7 @@ def checkpoint_key(env):
     )
     # A rerun after midnight may have new observations. Pin each origin day.
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    data = json.dumps([day, *[env[k] for k in keys]], allow_nan=False).encode()
+    data = json.dumps([day, _page_commit(env), *[env[k] for k in keys]], allow_nan=False).encode()
     return f"_staging/backfills/{batch}/{hashlib.sha256(data).hexdigest()}"
 
 

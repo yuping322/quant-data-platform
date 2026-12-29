@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -235,3 +236,26 @@ def test_workflows_guard_every_publication_and_share_writer_lock():
             if "actions/upload-artifact" in step.get("uses", ""):
                 assert step["with"]["path"].endswith("_report.json")
     assert len(groups) == 1 and "routine-data-lake-update" in groups.pop()
+
+
+def test_page_reuse_validates_ancestry_and_source_identity(monkeypatch):
+    prior, current = "a" * 40, "b" * 40
+    env = {"GITHUB_SHA": current, "CHECKPOINT_COMMIT": prior, "TABLES": "daily_basic"}
+    calls = []
+    monkeypatch.setattr(subprocess, "check_output", lambda args, text: current + "\n")
+    monkeypatch.setattr(subprocess, "run", lambda args, check: calls.append((args, check)))
+    assert release._page_commit(env) == prior
+    assert calls[0] == (["git", "merge-base", "--is-ancestor", prior, current], True)
+    assert calls[1][0][:6] == ["git", "diff", "--quiet", prior, current, "--"]
+    assert "scripts/fulla_backfill.py" in calls[1][0] and calls[1][1]
+    for params in [{"TABLES": "option_daily"}, {"CHECKPOINT_COMMIT": "HEAD~1"}, {"GITHUB_SHA": prior}]:
+        with pytest.raises(ValueError):
+            release._page_commit({**env, **params})
+
+    def changed(args, check):
+        if args[1] == "diff":
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "run", changed)
+    with pytest.raises(subprocess.CalledProcessError):
+        release._page_commit(env)

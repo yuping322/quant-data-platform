@@ -29,6 +29,9 @@ on:
       checkpoint:
         description: "Optional batch ID. Saves pages to private Drive staging even in dry runs. Reuse same day, inputs and commit."
         type: string
+      checkpoint_commit:
+        description: "Optional full ancestor SHA for same-day daily_basic pages. Requires unchanged provider and conversion."
+        type: string
       max_audit_symbols:
         description: "Optional cap for per-symbol audit_opinion fallback (0 = all symbols)"
         required: false
@@ -55,6 +58,7 @@ jobs:
 
     env:
       CHECKPOINT: ${{ inputs.checkpoint }}
+      CHECKPOINT_COMMIT: ${{ inputs.checkpoint_commit }}
       TABLES: ${{ inputs.tables }}
       START_YEAR: ${{ inputs.start_year }}
       END_YEAR: ${{ inputs.end_year }}
@@ -81,7 +85,14 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Check explicit page reuse request
+        if: inputs.checkpoint_commit != ''
+        run: |
+          test -n "$CHECKPOINT"
+          python3 -m scripts.fulla_release checkpoint >/dev/null
 
       - name: Set up Python
         uses: actions/setup-python@v6
