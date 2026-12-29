@@ -53,7 +53,7 @@ def classify(items):
     held = {
         n
         for n, item in items.items()
-        if item["rows"] and (item.get("error") == "permission" or item["state"] == "unverified")
+        if item["rows"] and (item.get("error") == "permission" or item["state"] in {"unverified", "conflict"})
     }
     while True:
         children = {

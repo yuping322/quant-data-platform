@@ -927,7 +927,13 @@ def update(
             # Never include SDK exception text: upstream error messages may contain credentials.
             kind = error_kind(exc)
             result[name] = {"state": "failed", "error": kind}
-            print(f"::warning::{name} refresh failed ({kind}), kept history", flush=True)
+            import traceback
+
+            trace = traceback.extract_tb(exc.__traceback__)
+            line = next(
+                (f"{x.name}@{x.lineno}" for x in reversed(trace) if "/fulla_" in x.filename), "adapter"
+            )
+            print(f"::warning::{name} refresh failed ({kind}, {line}), kept history", flush=True)
         if name in fetch.fallbacks:
             result[name]["primary_error"] = fetch.fallbacks[name]
     return result

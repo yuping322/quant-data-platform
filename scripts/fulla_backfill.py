@@ -646,25 +646,9 @@ def backfill_pledge(
             parts.append(raw)
     if parts:
         raw_all = _event_rows(parts, date(start_year, 1, 1), end_day)
-        if "pledge_amount" in raw_all.columns:
-            raw_all["pledge_shares"] = pd.to_numeric(raw_all["pledge_amount"], errors="coerce") * 10000
-        if "pledged_amount" in raw_all.columns:
-            raw_all["total_shares_pledged"] = (
-                pd.to_numeric(raw_all["pledged_amount"], errors="coerce") * 10000
-            )
-        if "p_total_ratio" in raw_all.columns:
-            raw_all["pledge_ratio"] = pd.to_numeric(raw_all["p_total_ratio"], errors="coerce") / 100.0
-        if "h_total_ratio" in raw_all.columns:
-            raw_all["total_pledge_ratio"] = pd.to_numeric(raw_all["h_total_ratio"], errors="coerce") / 100.0
-        norm = raw_all.rename(
-            columns={
-                "ts_code": "symbol",
-                "ann_date": "announce_date",
-                "holder_name": "pledgor",
-                "pledgor": "pledgee",
-                "end_date": "release_date",
-            }
-        )
+        from scripts.fulla_optional import normalize_pledge
+
+        norm = normalize_pledge(raw_all)
         norm["_source"] = "pledge_detail"
     else:
         norm = pd.DataFrame()

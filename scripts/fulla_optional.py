@@ -291,25 +291,7 @@ def optional(refresh, name):
         ), "fund_portfolio"
     if name in ("equity_pledge", "stock_pledge_detail"):
         raw = refresh.pages("pledge_detail", **refresh.window)
-        if not raw.empty:
-            raw = raw.copy()
-            if "pledge_amount" in raw.columns:
-                raw["pledge_shares"] = pd.to_numeric(raw["pledge_amount"], errors="coerce") * 10000
-            if "pledged_amount" in raw.columns:
-                raw["total_shares_pledged"] = pd.to_numeric(raw["pledged_amount"], errors="coerce") * 10000
-            if "p_total_ratio" in raw.columns:
-                raw["pledge_ratio"] = pd.to_numeric(raw["p_total_ratio"], errors="coerce") / 100.0
-            if "h_total_ratio" in raw.columns:
-                raw["total_pledge_ratio"] = pd.to_numeric(raw["h_total_ratio"], errors="coerce") / 100.0
-        return raw.rename(
-            columns={
-                "ts_code": "symbol",
-                "ann_date": "announce_date",
-                "holder_name": "pledgor",
-                "pledgor": "pledgee",
-                "end_date": "release_date",
-            }
-        ), "pledge_detail"
+        return normalize_pledge(raw), "pledge_detail"
     raise KeyError(name)
 
 
@@ -343,3 +325,27 @@ def convert_euros(tree, start, end):
             }
         )
     return pd.DataFrame(rows)
+
+
+def normalize_pledge(raw):
+    """End of the planned term and an actual release can both be provided."""
+    if raw.empty:
+        return raw.copy()
+    if raw.columns.duplicated().any():
+        raise ValueError("duplicated pledge columns")
+    frame = raw.copy()
+    for src, dest, scale in (
+        ("pledge_amount", "pledge_shares", 10000),
+        ("pledged_amount", "total_shares_pledged", 10000),
+        ("p_total_ratio", "pledge_ratio", 0.01),
+        ("h_total_ratio", "total_pledge_ratio", 0.01),
+    ):
+        if src in frame:
+            frame[dest] = pd.to_numeric(frame[src], errors="raise") * scale
+    if "release_date" not in frame and "end_date" in frame:
+        frame["release_date"] = frame.end_date
+    if "holder_name" in frame:
+        if "pledgor" in frame and "pledgee" not in frame:
+            frame["pledgee"] = frame.pledgor
+        frame["pledgor"] = frame.holder_name
+    return frame.rename(columns={"ts_code": "symbol", "ann_date": "announce_date"})

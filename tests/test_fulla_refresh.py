@@ -250,3 +250,48 @@ def test_cached_unverified_and_denied_feeds_review_without_same_day_retry():
     }
     health = fulla_status.classify(items)
     assert health["retry"] == ["d", "e"] and set(health["review"]) == set(items)
+
+
+def test_old_audits_with_vendor_date_and_unknown_vintage(tmp_path):
+    name = "audit_opinion"
+    row = {"symbol": ["A"], "report_date": ["2025-12-31"], "opinion_type": ["clean"]}
+    old = seed(tmp_path, name, dict(row, ann_date=["2026-03-01"]))
+    current = pd.DataFrame(dict(row, announce_date=["2026-03-01"]))
+    assert lake.append(tmp_path, name, current, "fina_audit")["added"] == 0
+    pd.DataFrame(row).to_parquet(old, index=False)
+    out = lake.append(tmp_path, name, current, "fina_audit")
+    assert out["added"] == 1 and out["unverified_archive_dates"] == 1 and out["state"] == "conflict"
+
+
+def test_pledge_actual_release_is_distinct_from_end_of_term(tmp_path):
+    from scripts.fulla_optional import normalize_pledge
+
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["A", "B"],
+            "ann_date": "20260201",
+            "end_date": "20270101",
+            "release_date": [None, "20261103"],
+            "holder_name": "Holder",
+            "pledgor": "Bank",
+            "pledge_amount": 2.0,
+            "p_total_ratio": 22,
+        }
+    )
+    frame = normalize_pledge(raw)
+    assert frame.columns.is_unique and pd.isna(frame.release_date.iloc[0])
+    assert frame.pledgee.eq("Bank").all() and frame.pledgor.eq("Holder").all()
+    for name in ["stock_pledge_detail", "equity_pledge"]:
+        assert lake.append(tmp_path, name, frame, "pledge_detail")["added"] == 2
+        assert lake.append(tmp_path, name, frame, "pledge_detail")["added"] == 0
+        assert lake.read(tmp_path, name).release_date.iloc[1] == date(2026, 11, 3)
+
+
+def test_held_dependencies_stay_visible_without_repeating_unchanged_conflicts():
+    report = fulla_status.classify(
+        {
+            "news_raw": {"state": "conflict", "rows": 10},
+            "concept_sentiment": {"state": "blocked", "blocked_by": ["news_raw"], "rows": 14},
+        }
+    )
+    assert not report["retry"] and len(report["review"]) == 2

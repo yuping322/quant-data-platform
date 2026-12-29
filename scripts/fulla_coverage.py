@@ -62,7 +62,28 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         if date_key and pa.types.is_date(schema.field(date_key).type):
             filters = [(date_key, ">=", days.min()), (date_key, "<=", days.max())]
         cols = [c for c in metrics if c in schema.names and c not in identity]
-        old = pd.read_parquet(path, columns=[*identity, *cols], filters=filters)
+        columns = [*identity, *cols]
+        if name == "audit_opinion":
+            # Some historical shards only stored ann_date. Never substitute
+            # report_date or fetch_date when the disclosure date is missing.
+            if "announce_date" not in schema.names:
+                columns.remove("announce_date")
+            if "ann_date" in schema.names and "ann_date" not in columns:
+                columns.append("ann_date")
+        old = pd.read_parquet(path, columns=columns, filters=filters)
+        if name == "audit_opinion" and not old.empty:
+            announced = parse_date_series(old.reindex(columns=["announce_date"]).announce_date)
+            alternate = parse_date_series(old.reindex(columns=["ann_date"]).ann_date)
+            mismatch = announced.notna() & alternate.notna() & announced.ne(alternate)
+            old["announce_date"] = announced.fillna(alternate)
+            invalid = (
+                mismatch | old.announce_date.isna() | old.announce_date.lt(parse_date_series(old.report_date))
+            )
+            if invalid.any():
+                audit["unverified_archive_dates"] = audit.get("unverified_archive_dates", 0) + int(
+                    invalid.sum()
+                )
+                old = old.loc[~invalid]
         if old.empty:
             continue
         if name in SHAREHOLDER_DISCLOSURES:
