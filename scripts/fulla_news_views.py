@@ -170,12 +170,37 @@ def _industries(source: Path, daily: pd.DataFrame) -> pd.DataFrame:
     if daily.empty:
         return pd.DataFrame()
     observations = read(source, "industry")
+    has_pit = "in_date" in observations.columns and observations["in_date"].notna().any()
     rows = []
     for day, stocks in daily.groupby("date"):
-        members = _asof(observations, day)
+        if has_pit:
+            obs = observations.copy()
+            in_dt = pd.to_datetime(obs["in_date"].astype("string"), format="mixed", errors="coerce")
+            out_dt = (
+                pd.to_datetime(obs["out_date"].astype("string"), format="mixed", errors="coerce")
+                if "out_date" in obs.columns
+                else pd.Series(pd.NaT, index=obs.index)
+            )
+            cutoff = pd.Timestamp(day)
+            active = obs.loc[in_dt.le(cutoff) & (out_dt.isna() | out_dt.gt(cutoff))].copy()
+            if active.empty:
+                members = _asof(observations, day)
+            else:
+                active["_in_dt"] = in_dt.loc[active.index]
+                active["_fetch_dt"] = (
+                    pd.to_datetime(active["fetch_date"].astype("string"), format="mixed", errors="coerce")
+                    if "fetch_date" in active.columns
+                    else pd.Series(pd.NaT, index=active.index)
+                )
+                members = (
+                    active.sort_values(["_in_dt", "_fetch_dt"], kind="mergesort")
+                    .drop_duplicates(subset=["symbol"], keep="last")
+                )
+        else:
+            members = _asof(observations, day)
         if members.empty:
             continue
-        members = members[["symbol", "industry_l1"]].dropna().drop_duplicates()
+        members = members[["symbol", "industry_l1"]].dropna().drop_duplicates(subset=["symbol"], keep="last")
         mapped = stocks.merge(members, on="symbol", validate="1:1")
         totals = members.industry_l1.value_counts()
         for industry, group in mapped.groupby("industry_l1"):

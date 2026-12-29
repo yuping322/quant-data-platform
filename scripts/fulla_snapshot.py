@@ -54,7 +54,17 @@ def read_manifest(root: Path, sid: str) -> dict[str, Any]:
     return dict(json.loads((root / "snapshots" / f"{sid}.json").read_text(encoding="utf-8")))
 
 
-def build(root: Path, source: Path, *, minimum: int = 40) -> str:
+def _dataset_of(relpath: str) -> str:
+    return relpath.split("/")[1].removesuffix(".parquet")
+
+
+def build(
+    root: Path,
+    source: Path,
+    *,
+    minimum: int = 40,
+    allow_replace: set[str] | None = None,
+) -> str:
     groups, hashes, counts = inventory(source)
     if len(groups) < minimum:
         raise ValueError("Incomplete FullA archive")
@@ -63,13 +73,16 @@ def build(root: Path, source: Path, *, minimum: int = 40) -> str:
     old = base.get("metadata", {}).get("fulla_files", {})
     if parent and not old:
         raise ValueError("Unexpected parent snapshot format")
-    if any(hashes.get(k) != v for k, v in old.items()):
+    allowed = set(allow_replace) if allow_replace else set()
+    mutated = [k for k, v in old.items() if hashes.get(k) != v]
+    if any(_dataset_of(k) not in allowed for k in mutated):
         raise ValueError("Missing or modified existing FullA files")
     if parent and hashes == old:
         print("Identical inventory, reusing verified snapshot", parent, flush=True)
         return parent
 
-    changed = {k.split("/")[1].removesuffix(".parquet") for k in hashes if k not in old}
+    replaced = {_dataset_of(k) for k in mutated}
+    changed = {_dataset_of(k) for k in hashes if k not in old} | replaced
     service = IngestionService(root)
     service.register_contracts()
     db = duckdb.connect()
@@ -91,10 +104,13 @@ def build(root: Path, source: Path, *, minimum: int = 40) -> str:
             and Path(files[0]).relative_to(source).parts[0] in ("daily", "quarterly")
         ):
             bucket = f"""coalesce(strftime(try_cast("{col}" as date), '%Y'), 'all')"""
-        added = [f for f in files if Path(f).relative_to(source).as_posix() not in old]
-        delta = db.read_parquet(added, union_by_name=True, hive_partitioning=False)
-        touched = {row[0] for row in delta.project(f"{bucket} AS bucket").distinct().fetchall()}
         years = sorted(row[0] for row in view.project(f"{bucket} AS bucket").distinct().fetchall())
+        if name in replaced:
+            touched = set(years)
+        else:
+            added = [f for f in files if Path(f).relative_to(source).as_posix() not in old]
+            delta = db.read_parquet(added, union_by_name=True, hive_partitioning=False)
+            touched = {row[0] for row in delta.project(f"{bucket} AS bucket").distinct().fetchall()}
         total = 0
         print(f"Building {name} rows={counts[name]} buckets={len(years)}", flush=True)
         for year in years:
@@ -211,10 +227,16 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["build", "verify"])
     parser.add_argument("root", type=Path)
     parser.add_argument("--source", type=Path)
+    parser.add_argument(
+        "--allow-replace",
+        default="",
+        help="Comma-separated dataset names allowed to replace existing shards",
+    )
     args = parser.parse_args()
     src = args.source or args.root / "market_data"
+    allow_replace = {x.strip() for x in args.allow_replace.split(",") if x.strip()} or None
     if args.mode == "build":
-        snapshot = build(args.root, src)
+        snapshot = build(args.root, src, allow_replace=allow_replace)
         if build(args.root, src) != snapshot:
             raise ValueError("Non-idempotent snapshot")
     print(json.dumps(verify(args.root, src), sort_keys=True, allow_nan=False), flush=True)

@@ -267,6 +267,9 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "industry_l1": {"description": "Level-1 industry classification"},
         "industry_l2": {"description": "Level-2 industry classification"},
         "industry_l3": {"description": "Level-3 industry classification"},
+        "in_date": {"description": "Effective entry date into industry classification"},
+        "out_date": {"description": "Effective exit date from industry classification if superseded"},
+        "is_new": {"description": "Whether this membership record is the current classification (Y/N)"},
         "fetch_date": {"description": "Snapshot observation date"},
     },
     "st_history": {
