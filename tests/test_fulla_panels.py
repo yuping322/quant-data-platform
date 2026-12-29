@@ -343,3 +343,67 @@ def test_contract_retry_only_accepts_verified_missing_option_keys(tmp_path, resp
     else:
         assert daily["status"] == stats["status"] == "partial"
         assert read(tmp_path, "option_stats").empty
+
+
+def test_separate_option_windows_do_not_claim_the_gap(tmp_path):
+    import json
+
+    from scripts import fulla_snapshot
+    from scripts.fulla_panels import option_windows
+
+    src = tmp_path / "market_data"
+    (src / "daily").mkdir(parents=True)
+    (src / "meta").mkdir()
+    dates = [DAY, date(2024, 4, 1), date(2024, 4, 2)]
+    pd.DataFrame({"date": dates, "symbol": "000001.SZ", "close": 1.2, "adjust": "none"}).to_parquet(
+        src / "daily/stock_daily.parquet"
+    )
+    pd.DataFrame({"date": dates, "is_trading_day": True}).to_parquet(src / "meta/trading_calendar.parquet")
+    base = fulla_snapshot.build(tmp_path, src, minimum=2)
+    receipt = tmp_path / "manifest.json"
+    receipt.write_text(json.dumps({"routine": {"snapshot": base}}))
+    calls = []
+
+    def pages(api, exchange, **kw):
+        codes = [exchange + "1", exchange + "2"]
+        if api == "opt_basic":
+            return pd.DataFrame(
+                {
+                    "ts_code": codes,
+                    "name": "300ETF",
+                    "call_put": ["C", "P"],
+                    "list_date": "20240101",
+                    "maturity_date": "20240430",
+                }
+            )
+        calls.append(kw["trade_date"])
+        return pd.DataFrame(
+            {"ts_code": codes, "trade_date": kw["trade_date"], "amount": 2, "vol": 3, "oi": 4}
+        )
+
+    intervals = "2024-03-29/2024-03-29,2024-04-02/2024-04-02"
+    result = bf.run_backfill(
+        tmp_path,
+        SimpleNamespace(pages=pages),
+        tables=["option_stats"],
+        start_year=2024,
+        end_year=2024,
+        observed=OBSERVED,
+        minimum_tables=2,
+        start_date=DAY,
+        end_date=dates[-1],
+        option_ranges=intervals,
+    )
+    assert result["publishable"] and result["reference_sessions"] == 2
+    assert calls == ["20240329", "20240329", "20240402", "20240402"]
+    assert set(json.loads(receipt.read_text())["routine"]["historical_scopes"]["option_stats"]) == set(
+        intervals.split(",")
+    )
+    assert len(read(src, "option_stats")) == 4
+    for invalid in [
+        intervals + "," + intervals,
+        intervals.split(",")[0],
+        "2024-03-29/2024-04-02,2024-04-01/2024-04-02",
+    ]:
+        with pytest.raises(ValueError):
+            option_windows(invalid, DAY, dates[-1])

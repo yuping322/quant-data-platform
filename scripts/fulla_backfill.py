@@ -826,6 +826,7 @@ def run_backfill(
     max_audit_symbols: int = 0,
     minimum_tables: int = 40,
     require_sh_sz: bool = False,
+    option_ranges: str = "",
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> dict[str, Any]:
@@ -834,6 +835,10 @@ def run_backfill(
     if not base_sid:
         raise ValueError("Missing active baseline snapshot")
 
+    from scripts.fulla_panels import option_windows
+
+    if option_ranges and tables != ["option_stats"]:
+        raise ValueError("Only option_stats supports explicit option ranges")
     if require_sh_sz and tables != ["daily_basic"]:
         raise ValueError("SH/SZ scope requires daily_basic alone")
     if max_audit_symbols < 0:
@@ -844,6 +849,8 @@ def run_backfill(
     stop = end_date or min(date(end_year, 12, 31), observed)
     if not date(start_year, 1, 1) <= start <= stop <= min(observed, date(end_year, 12, 31)):
         raise ValueError("Invalid backfill date range")
+    windows = option_windows(option_ranges, start, stop)
+    window_names = [f"{a}/{b}" for a, b in windows]
     results: list[dict[str, Any]] = []
     if "industry" in tables:
         results.append(backfill_industry(source, client, observed=observed))
@@ -897,7 +904,7 @@ def run_backfill(
     if set(tables).intersection({"daily_basic", "money_flow", "option_daily", "option_stats"}) and files_for(
         source, "trading_calendar"
     ):
-        reference_days = check_reference(source, start, stop)
+        reference_days = sum(check_reference(source, a, b) for a, b in windows)
     if "money_flow" in tables:
         results.append(backfill_money_flow(source, client, start, stop))
     replaced_tables = [r["table"] for r in results]
@@ -912,7 +919,12 @@ def run_backfill(
     for name in sorted(SHAREHOLDER_DISCLOSURES.intersection(tables)):
         appended.append(backfill_shareholder(source, client, start, stop, name=name))
     if set(tables).intersection({"option_list", "option_daily", "option_stats"}):
-        appended.extend(backfill_options(source, client, start, stop, observed, tables))
+        options = backfill_options(source, client, start, stop, observed, tables, windows=windows)
+        if option_ranges:
+            daily = next(r for r in options if r["table"] == "option_daily")
+            if daily["sessions"] != reference_days:
+                raise ValueError("Unexpected option session count")
+        appended.extend(options)
     if "daily_basic" in tables:
         panel = backfill_daily_basic(
             source,
@@ -940,6 +952,16 @@ def run_backfill(
         if verification["by_table"].get(name, 0) != result["rows_after"]:
             raise ValueError(f"Row count mismatch for {name}")
         if result["status"] != "ok" or name == "daily_basic":
+            continue
+        if name in ("option_daily", "option_stats") and option_ranges:
+            for first, last in windows:
+                q = ro.query(DataQuery(name, columns=("date",), all_revisions=True, start=first, end=last))
+                if (
+                    q.status != ResultStatus.COMPLETE
+                    or q.data.empty
+                    or q.data.date.nunique() != check_reference(source, first, last)
+                ):
+                    raise ValueError(f"Readback failed for {name} {first} to {last}: {q.status}")
             continue
         bounds = (
             {"start": start, "end": stop} if name in ("money_flow", "option_daily", "option_stats") else {}
@@ -979,6 +1001,14 @@ def run_backfill(
                 entry["latest"] = panel["latest"]
                 entry.setdefault("state", "cached")
             cov[tname] = entry
+        if option_ranges:
+            scopes = dict(routine.get("historical_scopes") or {})
+            for dataset in ("option_daily", "option_stats"):
+                periods = dict(scopes.get(dataset) or {})
+                for label in window_names:
+                    periods[label] = {"snapshot": new_sid}
+                scopes[dataset] = periods
+            routine["historical_scopes"] = scopes
         if require_sh_sz:
             scopes = dict(routine.get("historical_scopes") or {})
             history = dict(scopes.get("daily_basic") or {})
@@ -999,6 +1029,7 @@ def run_backfill(
     return {
         "base_snapshot": base_sid,
         "reference_sessions": reference_days,
+        "requested_ranges": window_names,
         "publishable": max_audit_symbols == 0
         and all(r["status"] == "ok" and not r.get("missing_periods") for r in results)
         and (
@@ -1033,6 +1064,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- **Base snapshot**: `{report['base_snapshot']}`",
         f"- **New snapshot**: `{report['new_snapshot']}`",
+        f"- **Requested windows**: {report.get('requested_ranges', [])}",
         f"- **Range**: `{report['start_year']}`-`{report['end_year']}` (observed `{report['observed']}`)",
         "",
         f"- Publishable: {report['publishable']}, checkpoint hits: {report['checkpoint_hits']}",
@@ -1054,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("root", type=Path)
     parser.add_argument("--tables", default="all")
     parser.add_argument("--require-sh-sz", action="store_true")
+    parser.add_argument("--option-ranges", default=os.getenv("OPTION_RANGES") or "")
     parser.add_argument("--start-year", type=int, default=2015)
     parser.add_argument("--end-year", default="")
     parser.add_argument(
@@ -1078,6 +1111,7 @@ def main(argv: list[str] | None = None) -> int:
         observed=observed,
         max_audit_symbols=args.max_audit_symbols,
         require_sh_sz=args.require_sh_sz,
+        option_ranges=args.option_ranges,
         start_date=args.start_date,
         end_date=args.end_date,
     )

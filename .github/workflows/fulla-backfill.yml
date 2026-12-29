@@ -40,6 +40,9 @@ on:
         required: false
         default: "0"
         type: string
+      option_ranges:
+        type: string
+        description: "Only option_stats. Optional ordered YYYY-MM-DD/YYYY-MM-DD intervals, comma separated. Each interval must pass."
       require_sh_sz:
         description: "daily_basic only. Require 100% SH and SZ, disclose each BJ coverage gap separately in the receipt"
         type: boolean
@@ -68,6 +71,7 @@ jobs:
       CHECKPOINT_PARTS: ${{ inputs.checkpoint_parts }}
       CHECKPOINT_COMMIT: ${{ inputs.checkpoint_commit }}
       TABLES: ${{ inputs.tables }}
+      OPTION_RANGES: ${{ inputs.option_ranges }}
       REQUIRE_SH_SZ: ${{ inputs.require_sh_sz }}
       START_YEAR: ${{ inputs.start_year }}
       END_YEAR: ${{ inputs.end_year }}

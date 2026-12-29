@@ -159,7 +159,22 @@ def _recover_options(client, master, bars, absent):
     )
 
 
-def backfill_options(source, client, start, end, observed, tables):
+def option_windows(raw, start, end):
+    """A job can certify disjoint periods, but never silently extend their coverage."""
+    if not raw:
+        return [(start, end)]
+    windows = []
+    for item in raw.split(","):
+        first, last = map(date.fromisoformat, item.split("/"))
+        if not start <= first <= last <= end or (windows and windows[-1][1] >= first):
+            raise ValueError("Unordered or overlapping option ranges")
+        windows.append((first, last))
+    if len(windows) > 12 or windows[0][0] != start or windows[-1][1] != end:
+        raise ValueError("Option ranges must match outer bounds")
+    return windows
+
+
+def backfill_options(source, client, start, end, observed, tables, *, windows=None):
     results = []
     if "option_list" in tables or "option_stats" in tables or not files_for(source, "option_list"):
         parts = [_exchange_page(client, "opt_basic", ex, limit=1000) for ex in EXCHANGES]
@@ -170,7 +185,7 @@ def backfill_options(source, client, start, end, observed, tables):
     if "option_daily" not in tables and "option_stats" not in tables:
         return results
     parts = []
-    days = _sessions(source, start, end)
+    days = [day for a, b in (windows or [(start, end)]) for day in _sessions(source, a, b)]
     missing = []
     for day in days:
         stamp = day.strftime("%Y%m%d")
@@ -199,7 +214,9 @@ def backfill_options(source, client, start, end, observed, tables):
     else:
         stats, coverage = pd.DataFrame(), {"missing_by_day": missing}
     daily = _append(source, "option_daily", bars, "opt_daily")
-    daily.update(last_session=days[-1].isoformat(), coverage=coverage, recovered_rows=recovered)
+    daily.update(
+        last_session=days[-1].isoformat(), coverage=coverage, recovered_rows=recovered, sessions=len(days)
+    )
     if missing:
         daily.update(status="partial", missing_days=missing)
     if coverage["missing_by_day"]:
