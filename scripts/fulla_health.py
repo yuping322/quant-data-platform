@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import subprocess
 import tempfile
@@ -156,6 +157,34 @@ def verify_canonical(lake, doc, days, counts, reader=canonical_files):
         raise ValueError("Incomplete canonical sample")
 
 
+def check_receipt(doc, manifest):
+    """Reconcile every registered table in the last update with the committed inventory."""
+    from qdata.time_utils import shanghai_today
+    from scripts.fulla_status import classify, scheduled_mode
+
+    state = manifest.get("routine", {})
+    if not state:
+        # Legacy releases never emitted this receipt. The session hash check still runs.
+        print("::warning::No automated refresh receipt in this snapshot")
+        return
+    if state.get("snapshot") != doc["snapshot_id"] or manifest.get("v2_snapshot_id") != doc["snapshot_id"]:
+        raise ValueError("Refresh receipt does not match CURRENT")
+    coverage = state["coverage"]
+    if set(coverage) != {c.name for c in DEFAULT_CONTRACTS.list()}:
+        raise ValueError("Incomplete refresh receipt")
+    if {k: v["rows"] for k, v in coverage.items() if v["rows"]} != doc["metadata"]["rows"]:
+        raise ValueError("Refresh row totals differ from CURRENT")
+    health = classify(coverage)
+    print("Refresh review", health["review"])
+    print("Fallbacks", health["fallback"])
+    pending = sorted(set(health["retry"]) | set(state.get("wide_retry", [])) | set(health["missing"]))
+    if pending:
+        raise ValueError("Pending datasets: " + ", ".join(pending))
+    today = shanghai_today()
+    if today.weekday() != 5 and scheduled_mode("daily", today, state) != "daily":
+        raise ValueError("Missing weekly or monthly refresh")
+
+
 def inspect_published(lake, doc):
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     counts = {}
@@ -167,3 +196,5 @@ def inspect_published(lake, doc):
     missing = sorted({contract.name for contract in DEFAULT_CONTRACTS.list()} - set(tables))
     print("Tables in published snapshot", len(tables))
     print("Absent from published snapshot", len(missing), ", ".join(missing))
+    report = json.loads(subprocess.check_output(["rclone", "cat", lake + "/manifest.json"], timeout=120))
+    check_receipt(doc, report)

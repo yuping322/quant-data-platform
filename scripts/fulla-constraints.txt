@@ -1,0 +1,7 @@
+# FullA writer only (Python 3.12). Keep CI testing unconstrained core installs.
+# Versions from the verified 2026-12-28 GitHub Actions writer.
+duckdb==2.0.1
+numpy==2.6.0
+pandas==3.1.2
+pyarrow==27.0.0
+tushare==1.4.30

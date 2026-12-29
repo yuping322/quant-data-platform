@@ -78,6 +78,25 @@ EXTRA = (
     "analyst_forecast",
     "foreign_trade",
 )
+SCOPE = {
+    "institution_holdings": "仅已公告的基金持仓样本",
+    "analyst_forecast": "采集日当年 EPS 预测",
+    "crude_oil": "WTI Cushing USD/bbl",
+    "foreign_trade": "中国月度商品进出口 / 千美元",
+    "stock_news": "新浪快讯明确标记的 A 股",
+    "news_sentiment_daily": "新浪标记个股 / 词典法",
+    "concept_sentiment": "新浪快讯与已观测概念",
+    "industry_news_sentiment": "申万一级 / 按已报道股票等权",
+    "audit_opinion": "每周轮换最多40只股票",
+    "fund_portfolio": "每周轮换最多20只股票或混合基金",
+    "revenue_composition": "最近披露期结束的半年报或年报按产品统计",
+    "bond_yield": "US Treasury",
+    "stock_minute": "latest SSE 50",
+    "index_minute": "tracked indices",
+    "option_daily": "SSE and SZSE",
+    "concept_member": "rotating 40 boards",
+    "theme_stock": "rotating 40 boards",
+}
 PERIODS = {
     "cpi_data": ("cn_cpi", {"nt_yoy": "cpi_yoy", "nt_mom": "cpi_mom", "nt_val": "cpi_level"}),
     "ppi_data": ("cn_ppi", {"ppi_yoy": "ppi_yoy", "ppi_mom": "ppi_mom"}),
@@ -113,6 +132,7 @@ class Refresh:
         self.source = source
         self.news = None
         self.news_failed = False
+        self.news_days = 3
         self.fallbacks = {}
         self.end = end
         self.observed = observed
@@ -172,11 +192,12 @@ class Refresh:
 
     def inputs(self, name):
         if name in NEWS:
-            from scripts.fulla_news import fetch_news
+            from scripts.fulla_news import fetch_news, news_lookback
 
             if self.news is None and not self.news_failed:
                 try:
-                    self.news = fetch_news(self.observed)
+                    self.news_days = news_lookback(self.source, self.observed)
+                    self.news = fetch_news(self.observed, days=self.news_days)
                 except Exception:
                     self.news_failed = True
             if self.news_failed:
@@ -188,7 +209,7 @@ class Refresh:
         if name in NEWS_VIEWS:
             from scripts.fulla_news_views import news_view
 
-            return news_view(self.source, name, self.observed), "fulla.sina.rules.v1"
+            return news_view(self.source, name, self.observed, days=self.news_days), "fulla.sina.rules.v1"
         if name == "institution_holdings":
             return institutional_funds(self.source, self.end), "fulla.fund_portfolio"
         if name in ("crude_oil", "foreign_trade"):
@@ -209,9 +230,11 @@ class Refresh:
         if name in ("index_minute", "stock_minute", "call_auction"):
             try:
                 frame, origin = self.cross_section(name) if name == "call_auction" else optional(self, name)
-                if not frame.empty:
+                if not frame.empty and (
+                    name != "call_auction" or pd.to_datetime(frame.date).max().date() == self.end
+                ):
                     return frame, origin
-                self.fallbacks[name] = "empty"
+                self.fallbacks[name] = "empty" if frame.empty else "stale"
             except Exception as exc:
                 self.fallbacks[name] = error_kind(exc)
             return fallback(self, name)
@@ -510,7 +533,10 @@ class Refresh:
         if name == "option_daily":
             f = f.rename(columns={"symbol": "ts_code"})
         if name == "call_auction":
-            f["time"] = "09:30:00"
+            # stk_auction_o reports the completed opening auction, not intraday trades.
+            f["time"] = "09:25:00"
+            if f.duplicated(["symbol", "date"]).any() or not f.price.gt(0).all():
+                raise ValueError("invalid opening match")
         if name == "st_history":
             f["is_st"] = True
         return f, api
@@ -547,7 +573,7 @@ def planned(mode):
     )
 
 
-def update(source, end, mode, observed, call=None, budget=1200):
+def update(source, end, mode, observed, call=None, budget=1200, priority=()):
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
     start = time.monotonic()
@@ -559,6 +585,20 @@ def update(source, end, mode, observed, call=None, budget=1200):
 
     fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], bounded)
     names = planned(mode)
+    if priority:
+        # Keep dependencies before views even when resuming a timed-out batch.
+        deps = {
+            "option_stats": ["option_list", "option_daily"],
+            "institution_holdings": ["fund_portfolio"],
+            "theme_meta": ["concept_list"],
+            "theme_stock": ["concept_list", "concept_member"],
+            "concept_member": ["concept_list"],
+            "index_components": ["index_weight"],
+            **{n: list(NEWS) for n in NEWS_VIEWS},
+            **{n: [*PERIODS, "shibor_rate"] for n in ("macro_series", "macro_indicator")},
+        }
+        first = [k for n in names if n in priority for k in [*deps.get(n, []), n] if k in names]
+        names = list(dict.fromkeys([*first, *names]))
     result = {}
     for name in names:
         if time.monotonic() - start > budget:
@@ -570,45 +610,14 @@ def update(source, end, mode, observed, call=None, budget=1200):
             report = append(source, name, frame, origin)
             if "coverage" in frame.attrs:
                 report.update(frame.attrs["coverage"])
-                if report["missing_codes"]:
+                if report["missing_codes"] or report.get("missing_by_day"):
                     report["state"] = "partial"
-            scope = {
-                "institution_holdings": "仅已公告的基金持仓样本",
-                "analyst_forecast": "采集日当年 EPS 预测",
-                "crude_oil": "WTI Cushing USD/bbl",
-                "foreign_trade": "中国月度商品进出口 / 千美元",
-                "call_auction": "上证50当日可核验的09:25成交"
-                if name in fetch.fallbacks
-                else "Tushare opening",
-                "stock_news": "新浪快讯明确标记的 A 股",
-                "news_sentiment_daily": "新浪标记个股 / 词典法",
-                "concept_sentiment": "新浪快讯与已观测概念",
-                "industry_news_sentiment": "申万一级 / 按已报道股票等权",
-            }
-            if name in scope:
-                report["scope"] = scope[name]
-            if name in (
-                "bond_yield",
-                "stock_minute",
-                "index_minute",
-                "option_daily",
-                "concept_member",
-                "theme_stock",
-                "audit_opinion",
-                "fund_portfolio",
-                "revenue_composition",
-            ):
-                report["scope"] = {
-                    "audit_opinion": "每周轮换最多40只股票",
-                    "fund_portfolio": "每周轮换最多20只股票或混合基金",
-                    "revenue_composition": "最近披露期结束的半年报或年报按产品统计",
-                    "bond_yield": "US Treasury",
-                    "stock_minute": "latest SSE 50",
-                    "index_minute": "tracked indices",
-                    "option_daily": "SSE and SZSE",
-                    "concept_member": "rotating 40 boards",
-                    "theme_stock": "rotating 40 boards",
-                }[name]
+            if name in SCOPE:
+                report["scope"] = SCOPE[name]
+            if name == "call_auction":
+                report["scope"] = (
+                    "上证50当日可核验的09:25成交" if name in fetch.fallbacks else "Tushare opening"
+                )
             if origin == "calendar_not_due":
                 report["state"] = "not_due"
             result[name] = {**report, "source": origin}

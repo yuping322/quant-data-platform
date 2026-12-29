@@ -1,8 +1,9 @@
 import hashlib
 import json
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 import requests
 
@@ -32,7 +33,12 @@ def feed(monkeypatch):
     shared = _row(3, "2026-01-01 14:15:16", "sh600000")
     pages = [
         [_row(5, "2026-01-02 00:00:00", "today"), tagged, shared],
-        [dict(shared), _row(2, "2025-12-31 00:00:00", "sh600000"), _row(1, "2025-12-30 23:59:59", "older")],
+        [dict(shared), _row(2, "2025-12-31 00:00:00", "sh600000"), _row(1, "2025-12-30 00:00:00", "third")],
+        [
+            _row(8, "2025-12-29 23:59:59", "fourth"),
+            _row(7, "2025-12-28 00:00:00", "fifth"),
+            _row(6, "2025-12-27 23:59:59", "older"),
+        ],
     ]
     calls = []
 
@@ -48,25 +54,25 @@ def feed(monkeypatch):
     monkeypatch.setattr(requests.Session, "get", get)
     monkeypatch.setattr(news.time, "sleep", lambda n: None)
     monkeypatch.setattr(news, "_PAGE_SIZE", 3)
-    monkeypatch.setattr(news, "_MAX_PAGES", 2)
+    monkeypatch.setattr(news, "_MAX_PAGES", 3)
     return pages, calls
 
 
 def test_complete_days_and_tagged_shares_only(feed, tmp_path):
     frames = news.fetch_news(TODAY)
-    assert feed[1] == [1, 2]
+    assert feed[1] == [1, 2, 3]
     assert set(frames) == {"news_flash", "news_raw", "news_sources", "stock_news"}
     flashes = frames["news_flash"]
-    assert flashes.source_id.tolist() == ["sina:4", "sina:3", "sina:2"]
-    assert flashes.pub_time.tolist() == ["23:59:59", "14:15:16", "00:00:00"]
-    assert set(flashes.pub_date) == {date(2026, 1, 1), date(2025, 12, 31)}
+    assert flashes.source_id.tolist() == ["sina:4", "sina:3", "sina:2", "sina:1"]
+    assert flashes.pub_time.tolist() == ["23:59:59", "14:15:16", "00:00:00", "00:00:00"]
+    assert set(flashes.pub_date) == {date(2026, 1, 1), date(2025, 12, 31), date(2025, 12, 30)}
     links = frames["stock_news"]
     assert set(links.symbol) == {"000001.SZ", "600030.SH", "920001.BJ"}
     assert links.source_id.eq("sina:4").all()
     assert links.url.eq("https://example.com/story").all()
     raw = frames["news_raw"]
-    assert len(raw) == 2
-    assert raw.title.iloc[0] == "标题" and raw.title.isna().sum() == 1
+    assert len(raw) == 3
+    assert raw.title.iloc[0] == "标题" and raw.title.isna().sum() == 2
     assert raw.content_hash.iloc[0] == hashlib.sha256(raw.content.iloc[0].encode()).hexdigest()
     assert raw.pub_ts.dt.date.tolist() == raw.date.tolist()
     assert raw.first_seen_at.notna().all()
@@ -113,8 +119,49 @@ def test_transient_timeout_retries_the_same_page(feed, monkeypatch):
         return original(session, url, **kwargs)
 
     monkeypatch.setattr(requests.Session, "get", get)
-    assert len(news.fetch_news(TODAY)["news_flash"]) == 3
-    assert failures == [2] and feed[1] == [1, 2]
+    assert len(news.fetch_news(TODAY)["news_flash"]) == 4
+    assert failures == [2] and feed[1] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(("gap", "days"), [(None, 3), (0, 3), (3, 3), (4, 4), (5, 5), (10, 5)])
+def test_gap_aware_lookback(feed, tmp_path, gap, days):
+    if gap is not None:
+        latest = TODAY - timedelta(days=gap + 1)
+        frame = pd.DataFrame([{"source_id": "sina:99", "pub_date": latest, "content": "older"}])
+        append(tmp_path, "news_flash", frame, "sina")
+    lookback = news.news_lookback(tmp_path, TODAY)
+    assert lookback == days
+    flashes = news.fetch_news(TODAY, days=lookback)["news_flash"]
+    assert set(flashes.pub_date) == {TODAY - timedelta(days=i + 1) for i in range(days)}
+
+
+def test_reaching_oldest_day_without_crossing_its_start_is_incomplete(feed, monkeypatch):
+    monkeypatch.setattr(news, "_MAX_PAGES", 2)
+    with pytest.raises(ValueError, match="depth insufficient"):
+        news.fetch_news(TODAY)
+
+
+def test_refresh_keeps_original_lookback_after_saving_flash_rows(feed, tmp_path):
+    from scripts.fulla_supplement import NEWS, Refresh
+
+    latest = TODAY - timedelta(days=6)
+    append(
+        tmp_path,
+        "news_flash",
+        pd.DataFrame([{"source_id": "old", "pub_date": latest, "content": "older"}]),
+        "test",
+    )
+    calendar = pd.DataFrame([{"date": latest, "is_trading_day": True, "fetch_date": latest}])
+    append(tmp_path, "trading_calendar", calendar, "test")
+    feed[0][2][1]["ext"] = json.dumps({"stocks": [{"symbol": "sh600030"}]})
+    refresh = Refresh(tmp_path, latest, TODAY, 3, lambda *a, **kw: pytest.fail("unexpected fallback"))
+    for name in NEWS:
+        frame, source = refresh.inputs(name)
+        append(tmp_path, name, frame, source)
+    assert news.news_lookback(tmp_path, TODAY) == 3
+    view, _ = refresh.inputs("news_sentiment_daily")
+    assert TODAY - timedelta(days=5) in set(view.date)
+    assert feed[1] == [1, 2, 3]
 
 
 def test_budget_prevents_more_network_requests(feed, monkeypatch):

@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from scripts.fulla_coverage import files_for, read
+from scripts.fulla_news import DEFAULT_NEWS_DAYS, news_start
 
 # Lexicon and scoring rules from v1.0.1 src/qdata/data/news/sentiment_scorer.py.
 _LEXICON = json.loads(Path(__file__).with_name("fulla_news_lexicon.json").read_text(encoding="utf-8"))
@@ -96,9 +97,8 @@ def score_sentiment(text: str) -> float:
 _EQUITY = r"(?:(?:60[0135]|688)\d{3}\.SH|(?:00[0-3]|30[01])\d{3}\.SZ|(?:43\d|8[378]\d|920)\d{3}\.BJ)"
 
 
-def _articles(source: Path, name: str, observed: date) -> pd.DataFrame:
+def _articles(source: Path, name: str, start: date, observed: date) -> pd.DataFrame:
     column = "date" if name == "news_raw" else "pub_date"
-    start = observed - timedelta(days=2)
     parts = []
     for path in files_for(source, name):
         # Use Parquet statistics for date shards, without loading a growing archive of article bodies.
@@ -199,19 +199,19 @@ def _industries(source: Path, daily: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _concepts(source: Path, tagged: pd.DataFrame, observed: date) -> pd.DataFrame:
+def _concepts(source: Path, tagged: pd.DataFrame, start: date, observed: date) -> pd.DataFrame:
     boards = read(source, "concept_list")
     if boards.empty:
         return pd.DataFrame()
     memberships = read(source, "concept_member")
-    flashes = _articles(source, "news_flash", observed)
+    flashes = _articles(source, "news_flash", start, observed)
     # The raw and flash tables may contain the same article under different keys.
     # Prefer provider article IDs and use raw only on days with no flash sample.
-    missing = {observed - timedelta(days=i) for i in (1, 2)}
+    missing = {start + timedelta(days=i) for i in range((observed - start).days)}
     if not flashes.empty:
         missing.difference_update(flashes.date)
     if missing:
-        raw = _articles(source, "news_raw", observed)
+        raw = _articles(source, "news_raw", start, observed)
         if not raw.empty:
             raw = raw.loc[raw.date.isin(missing)]
             if not raw.empty:
@@ -227,8 +227,8 @@ def _concepts(source: Path, tagged: pd.DataFrame, observed: date) -> pd.DataFram
             continue
         members = _asof(memberships, day, rotating=True)
         if not members.empty and "include_date" in members:
-            start = pd.to_datetime(members.include_date.astype("string"), format="mixed", errors="raise")
-            members = members.loc[start.isna() | (start <= pd.Timestamp(day))]
+            included = pd.to_datetime(members.include_date.astype("string"), format="mixed", errors="raise")
+            members = members.loc[included.isna() | (included <= pd.Timestamp(day))]
         tags = pd.DataFrame()
         if not tagged.empty and not members.empty and day not in missing:
             tags = tagged.loc[tagged.date == day].merge(members[["symbol", "concept_code"]], on="symbol")
@@ -258,13 +258,14 @@ def _concepts(source: Path, tagged: pd.DataFrame, observed: date) -> pd.DataFram
     return result
 
 
-def news_view(source: Path, name: str, observed: date) -> pd.DataFrame:
-    """Summarize two closed Shanghai publication days without inferring ticker tags."""
-    articles = _articles(source, "stock_news", observed)
+def news_view(source: Path, name: str, observed: date, *, days: int = DEFAULT_NEWS_DAYS) -> pd.DataFrame:
+    """Summarize the same completed Shanghai calendar days as the feed."""
+    start = news_start(observed, days)
+    articles = _articles(source, "stock_news", start, observed)
     if name == "news_sentiment_daily":
         return _daily(articles)
     if name == "industry_news_sentiment":
         return _industries(source, _daily(articles))
     if name == "concept_sentiment":
-        return _concepts(source, articles, observed)
+        return _concepts(source, articles, start, observed)
     raise ValueError(f"Unknown news view: {name}")

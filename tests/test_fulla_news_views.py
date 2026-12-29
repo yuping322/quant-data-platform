@@ -51,7 +51,7 @@ def tagged(root):
             (C, PREVIOUS, "sina:4", "盈利", None, "sina"),
             ("510300.SH", DAY, "sina:5", "亏损", None, "sina"),
             (A, OBSERVED, "sina:6", "下跌", None, "sina"),
-            (A, date(2026, 12, 26), "sina:7", "下跌", None, "sina"),
+            (A, date(2026, 12, 25), "sina:7", "下跌", None, "sina"),
         ],
         "symbol pub_date source_id title content source",
     )
@@ -143,3 +143,22 @@ def test_concept_without_stock_tags_or_members(tmp_path):
     view = news_view(tmp_path, "concept_sentiment", OBSERVED)
     assert len(view) == 1 and pd.isna(view.iloc[0].stock_count)
     assert news_view(tmp_path, "news_sentiment_daily", OBSERVED).empty
+
+
+def test_monday_views_include_friday_and_can_catch_up_five_days(tmp_path):
+    monday = date(2026, 12, 28)
+    friday = date(2026, 12, 25)
+    wednesday = date(2026, 12, 23)
+    put(tmp_path, "concept_list", [("1", "芯片", wednesday)], "concept_code concept_name fetch_date")
+    put(tmp_path, "industry", [(A, wednesday, "金融")], "symbol fetch_date industry_l1")
+    put(
+        tmp_path,
+        "stock_news",
+        [(A, d, "sina:1", "芯片增长", "sina") for d in (wednesday, friday, monday)],
+        "symbol pub_date source_id title source",
+    )
+    put(tmp_path, "news_flash", [(friday, "sina:1", "芯片增长")], "pub_date source_id title")
+    put(tmp_path, "news_raw", [(wednesday, "hash", "芯片增长")], "date content_hash content")
+    for name in ("news_sentiment_daily", "industry_news_sentiment", "concept_sentiment"):
+        assert set(news_view(tmp_path, name, monday).date) == {friday}
+        assert set(news_view(tmp_path, name, monday, days=5).date) == {wednesday, friday}

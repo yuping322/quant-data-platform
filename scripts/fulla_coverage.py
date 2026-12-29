@@ -48,6 +48,13 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     schema = {f.name: f.dtype for f in contract.fields}
     if name == "eco_calendar":
         schema.update({key + "_raw": "string" for key in ("value", "pre_value", "fore_value")})
+    if name == "call_auction":
+        # Both feeds describe one opening match. Retain its original time, but
+        # never append a second match for that symbol/day when a provider recovers.
+        keys = ["symbol", "date"]
+        schema["_source"] = "string"
+    if name == "index_minute":
+        schema["_source"] = "string"
     if name == "analyst_forecast":
         schema.update(forecast_year="int64")
     if name in ("audit_opinion", "fund_portfolio", "revenue_composition", "institution_holdings"):
@@ -68,6 +75,13 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             )
         elif schema[col] == "string":
             data[col] = data[col].astype("string").str.strip().replace("", pd.NA)
+    if name == "call_auction" and (
+        not {"time", "price"} <= set(data)
+        or data.time.isna().any()
+        or data.price.isna().any()
+        or (data.price <= 0).any()
+    ):
+        raise ValueError("invalid opening match")
     if data[keys].isna().any().any():
         raise ValueError("null key")
     metrics = [c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date")]
@@ -89,8 +103,11 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     data = data.drop_duplicates()
     previous = files_for(source, name)
     if previous:
-        known = read(source, name, keys)
-        data = data.loc[~keys_for(data, keys).isin(keys_for(known, keys))]
+        # Never overlay minutes from different closing-auction conventions.
+        # Both minute adapters validate whole sessions before appending.
+        identity = [k for k in keys if k != "time"] if name in ("stock_minute", "index_minute") else keys
+        known = read(source, name, identity).drop_duplicates()
+        data = data.loc[~keys_for(data, identity).isin(keys_for(known, identity))]
     ambiguous = data.duplicated(keys, keep=False)
     rejected = int(ambiguous.sum())
     data = data[~ambiguous].sort_values(keys).reset_index(drop=True)
@@ -253,6 +270,8 @@ def coverage(source: Path, feed, weekly, extra, rows):
             "st_history",
         ):
             age = 3
+        if name in ("call_auction", "stock_minute", "index_minute"):
+            age = 0
         latest = max_day(source, name, column)
         item["as_of_field"] = column
         item["latest"] = str(latest) if latest else None
@@ -262,7 +281,7 @@ def coverage(source: Path, feed, weekly, extra, rows):
             else ("stale" if latest < through - timedelta(days=age) else "within_limit")
         )
         item.setdefault("state", "cached")
-        if info.get("conflicting_rows_held"):
+        if info.get("conflicting_rows_held") and not info.get("warning"):
             item["state"] = "conflict"
         if item["freshness"] != "within_limit" or item["state"] in ("conflict", "unavailable", "failed"):
             print(f"::warning::{name} {item['state']} {column} {latest}, {item['freshness']}")

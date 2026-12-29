@@ -21,6 +21,7 @@ from qdata.quality.rules import check_frame_value_sanity, check_primary_key_dupl
 from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_coverage, fulla_sessions, fulla_snapshot, fulla_supplement
+from scripts.fulla_status import classify
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS, refresh_manifest
 
 
@@ -85,35 +86,36 @@ def resolve_revisions(frame, keys):
     return pd.concat(keep, ignore_index=True), held, resolved
 
 
-def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any]:
+def weekly(root: Path, through: date, days: int, provider: Any, *, backlog=None) -> dict[str, Any]:
     report: dict[str, Any] = {}
     for name in WEEKLY_EXTRA_DATASETS:
         frames = []
         review = root.parent / "disclosure_review" / name
-        retry_days = set()
+        retry_days = {date.fromisoformat(d) for d in (backlog or {}).get(name, [])}
+        failed = []
         folder = root / "quarterly" / name
         for file in review.glob("*.parquet"):
             unresolved = new_disclosures(name, folder, pd.read_parquet(file))
             retry_days.update(date.fromisoformat(str(x)[:10]) for x in unresolved.pub_date)
         lookback = {through - timedelta(days=i) for i in range(days)}
-        for day in sorted(lookback | retry_days, reverse=True):
+        dates = sorted(lookback | retry_days, reverse=True)
+        for index, day in enumerate(dates):
             response = provider.fetch(
                 ProviderRequest(dataset=name, start=day, end=day, parameters={"include_revision_flag": True})
             )
-            if response.error:
-                # A source outage must not overwrite existing statements or
-                # block unrelated daily bars. Explicitly mark a degraded feed.
-                report[name] = {"warning": "Provider unavailable", "day": day.isoformat()}
-                print(f"::warning::{name} disclosure query unavailable on {day}, retaining history")
-                break
-            if response.data is not None and not response.data.empty:
-                if len(response.data) >= 5000:
-                    raise ValueError(f"{name}: possible truncated response")
+            if response.error or response.data is None or len(response.data) >= 5000:
+                failed.append(day.isoformat())
+                print(f"::warning::{name} unavailable or possibly truncated on {day}")
+                if len(failed) >= 3:
+                    failed.extend(str(d) for d in dates[index + 1 :])
+                    break
+                continue
+            if not response.data.empty:
                 frames.append(response.data)
-        if name in report:
-            continue
+        report[name] = {"appended": 0}
+        if failed:
+            report[name].update(warning="Disclosure dates pending", retry_days=failed)
         if not frames:
-            report[name] = {"appended": 0}
             continue
         folder = root / "quarterly" / name
         fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True))
@@ -143,7 +145,7 @@ def weekly(root: Path, through: date, days: int, provider: Any) -> dict[str, Any
                 write_atomic_parquet(
                     group, target, schema={f.name: f.dtype for f in DEFAULT_CONTRACTS.get(name).fields}
                 )
-        report[name] = {"appended": len(fresh), "conflicting_rows_held": held}
+        report[name].update(appended=len(fresh), conflicting_rows_held=held)
         if resolved:
             report[name]["revisions_resolved"] = resolved
     return report
@@ -155,6 +157,11 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     if not sid:
         raise ValueError("No portable baseline")
     base = fulla_snapshot.read_manifest(root, sid)
+    manifest = root / "manifest.json"
+    prior = json.loads(manifest.read_text()).get("routine", {}) if manifest.exists() else {}
+    if prior.get("snapshot") != sid:
+        prior = {}
+    observed = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     if promote:
         # Never promote a stale staging run, even if an independent writer has
         # changed a single input since the candidate was generated.
@@ -169,13 +176,14 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         extra = weekly(
             source,
             date.fromisoformat(feed["through"]),
-            31 if mode == "monthly" else 10,
+            38 if mode == "monthly" else 16,
             TushareProvider(min_interval_sec=0.3),
+            backlog=prior.get("disclosures"),
         )
     supplement = {}
     if not promote and not requested:
         supplement = fulla_supplement.update(
-            source, date.fromisoformat(feed["through"]), mode, datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            source, date.fromisoformat(feed["through"]), mode, observed, priority=prior.get("deferred", [])
         )
     current = fulla_snapshot.build(root, source)
     if current != fulla_snapshot.build(root, source):
@@ -187,7 +195,23 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         if stats["day"] != feed["tables"][name]["through"]:
             raise ValueError(f"{name}: read path has stale rows")
     audit = fulla_coverage.coverage(source, feed, extra, supplement, verification["by_table"])
-    summary = refresh_manifest(source, root / "manifest.json", snapshot_id=current)
+    health = classify(audit)
+    summary = refresh_manifest(source, manifest, snapshot_id=current)
+    if not promote and not requested:
+        # Advisory retry state is valid only for its own published snapshot.
+        state = dict(prior, snapshot=current, through=feed["through"], health=health)
+        state["coverage"] = audit
+        deferred = set(prior.get("deferred", [])) - supplement.keys()
+        state["deferred"] = sorted(deferred | {k for k, v in supplement.items() if v["state"] == "deferred"})
+        if mode in ("weekly", "monthly"):
+            state["wide_retry"] = sorted(set(health["retry"]) - set(fulla_supplement.DAILY))
+            state["disclosures"] = {k: v["retry_days"] for k, v in extra.items() if v.get("retry_days")}
+            state["weekly"] = str(observed)
+            if mode == "monthly":
+                state["monthly"] = str(observed)
+        doc = json.loads(manifest.read_text())
+        doc["routine"] = state
+        write_text_atomic(manifest, json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     return {
         "mode": mode,
         "source_snapshot": sid,
@@ -195,6 +219,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         "daily": feed,
         "weekly": extra,
         "coverage": audit,
+        "health": health,
         "gate": verification,
         "manifest": summary,
     }

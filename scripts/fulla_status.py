@@ -1,35 +1,92 @@
-"""Aggregate monitoring summary. Never include provider payloads or credentials."""
+"""Condensed source health and retry decisions. Do not log provider payloads or credentials."""
 
 import json
 import sys
+from datetime import timedelta
 from pathlib import Path
+
+
+def scheduled_mode(mode, today, previous):
+    """Catch missed Saturday and first-Saturday passes even when GitHub queues them late."""
+    saturday = today - timedelta(days=(today.weekday() - 5) % 7)
+    first = saturday.replace(day=1)
+    first += timedelta(days=(5 - first.weekday()) % 7)
+    if previous.get("monthly", "") < first.isoformat() or (mode == "weekly" and first == saturday):
+        return "monthly"
+    if mode == "weekly" or previous.get("weekly", "") < saturday.isoformat():
+        return "weekly"
+    return "daily"
+
+
+def classify(items):
+    missing, retry, review, fallback = [], [], [], []
+    for name, item in sorted(items.items()):
+        if not item["rows"]:
+            missing.append(name)
+        if item.get("primary_error"):
+            fallback.append(name)
+        state = item["state"]
+        if (
+            state in {"unavailable", "failed", "deferred", "partial"}
+            or (state == "empty" and not item["rows"])
+            or (item.get("freshness") in {"unknown", "stale"} and state not in {"cached", "not_due"})
+        ):
+            retry.append(name)
+        if (
+            not item["rows"]
+            or state not in {"ok", "cached", "checked", "not_due"}
+            or item.get("freshness") in {"unknown", "stale"}
+        ):
+            review.append(name)
+    return {"missing": missing, "retry": retry, "review": review, "fallback": fallback}
 
 
 def describe(report):
     items = report["coverage"]
-    missing = []
-    issues = []
-    for name, item in sorted(items.items()):
-        if not item["rows"]:
-            missing.append(name)
-        if item["state"] in {"failed", "deferred", "unavailable", "conflict"} or item.get("freshness") in {
-            "unknown",
-            "stale",
-        }:
-            issues.append((name, item))
+    health = classify(items)
+    missing = health["missing"]
     lines = [
         f"### FullA · {report['daily']['through']} · {report['snapshot']}",
-        f"Cached {len(items) - len(missing)} of {len(items)} · {len(issues)} requiring review",
+        f"Cached {len(items) - len(missing)} of {len(items)} · {len(health['review'])} requiring review",
+        "Retry required · " + (", ".join(health["retry"]) or "None"),
+        "Backup sources used · " + (", ".join(health["fallback"]) or "None"),
         "",
-        "|Dataset|State|Last observation|Reason|",
+        "|Dataset|State|Last observation|Reason / scope|",
         "|---|---|---|---|",
     ]
-    for name, item in issues:
-        reason = item.get("error") or item.get("warning") or item.get("freshness", "")
-        lines.append(f"|{name}|{item['state']}|{item.get('latest', '-')}|{reason}|")
+    for name in sorted(set(health["review"] + health["fallback"])):
+        item = items[name]
+        reason = (
+            item.get("error") or item.get("warning") or item.get("primary_error") or item.get("freshness", "")
+        )
+        scope = item.get("scope", "")
+        lines.append(f"|{name}|{item['state']}|{item.get('latest', '-')}|{reason} {scope}|")
     lines.extend(["", "Missing from snapshot", ", ".join(missing) or "None", ""])
     return "\n".join(lines)
 
 
+def check(report):
+    health = classify(report["coverage"])
+    for name in health["review"]:
+        print(f"::warning::{name} {report['coverage'][name]['state']}")
+    if health["retry"]:
+        raise SystemExit("Incomplete refresh, retry needed for " + ", ".join(health["retry"]))
+
+
+def published_mode(manifest, sid, mode, today=None):
+    from qdata.time_utils import shanghai_today
+
+    doc = json.loads(Path(manifest).read_text())
+    state = doc.get("routine", {})
+    if state.get("snapshot") != sid:
+        state = {}
+    return scheduled_mode(mode, today or shanghai_today(), state)
+
+
 if __name__ == "__main__":
-    print(describe(json.loads(Path(sys.argv[1]).read_text())))
+    if sys.argv[1] == "--schedule":
+        print(published_mode(*sys.argv[2:]))
+    elif sys.argv[1] == "--check":
+        check(json.loads(Path(sys.argv[2]).read_text()))
+    else:
+        print(describe(json.loads(Path(sys.argv[1]).read_text())))

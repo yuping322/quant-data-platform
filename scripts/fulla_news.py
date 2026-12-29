@@ -1,21 +1,42 @@
-"""Collect two completed Shanghai calendar days from the public Sina Finance 7x24 feed."""
+"""Collect completed Shanghai calendar days from the public Sina Finance 7x24 feed."""
 
 import hashlib
 import json
 import re
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 
 from qdata.contracts import DEFAULT_CONTRACTS
+from scripts.fulla_coverage import max_day
 
 _URL = "https://zhibo.sina.com.cn/api/zhibo/feed"
 _PAGE_SIZE = 100
 _MAX_PAGES = 80
+DEFAULT_NEWS_DAYS = 3
+_MAX_DAYS = 5
 _A_SHARE = re.compile(r"(?:sh(?:60[0135]|688)|sz(?:00[0-3]|30[01])|bj(?:43\d|8[378]\d|920))[0-9]{3}")
+
+
+def news_lookback(source: Path, observed: date) -> int:
+    """Compute once before appending to keep all article and view windows aligned."""
+    latest = max_day(source, "news_flash", "pub_date")
+    if latest is None:
+        return DEFAULT_NEWS_DAYS
+    missing = (observed - latest).days - 1
+    if missing > _MAX_DAYS:
+        print(f"::warning::Sina feed is missing {missing} days, recovering the last {_MAX_DAYS}")
+    return min(_MAX_DAYS, max(DEFAULT_NEWS_DAYS, missing))
+
+
+def news_start(observed: date, days: int) -> date:
+    if not isinstance(days, int) or not DEFAULT_NEWS_DAYS <= days <= _MAX_DAYS:
+        raise ValueError("Sina news window must cover 3 to 5 completed days")
+    return observed - timedelta(days=days)
 
 
 def _page(session, number, deadline):
@@ -52,8 +73,8 @@ def _page(session, number, deadline):
             time.sleep(2**attempt)
 
 
-def _articles(observed):
-    start = observed - timedelta(days=2)
+def _articles(observed, days):
+    start = news_start(observed, days)
     deadline = time.monotonic() + 180
     articles = {}
     oldest = None
@@ -84,8 +105,8 @@ def _articles(observed):
             if oldest.date() < start:
                 break
         else:
-            raise ValueError("Sina news page budget exhausted")
-    if len({stamp.date() for stamp, _, _ in articles.values()}) != 2:
+            raise ValueError(f"Sina news depth insufficient to cover {start} after {_MAX_PAGES} pages")
+    if len({stamp.date() for stamp, _, _ in articles.values()}) != days:
         raise ValueError("Missing full day of Sina news")
     return articles
 
@@ -101,9 +122,9 @@ def _symbols(ext):
     return sorted(symbols)
 
 
-def fetch_news(observed: date) -> dict[str, pd.DataFrame]:
+def fetch_news(observed: date, *, days: int = DEFAULT_NEWS_DAYS) -> dict[str, pd.DataFrame]:
     """Return a consistent set of frames or fail before returning any partial batch."""
-    articles = _articles(observed)
+    articles = _articles(observed, days)
     seen = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
     raw, flashes, stocks = [], [], []
     for article, (stamp, content, row) in articles.items():

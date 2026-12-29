@@ -1,4 +1,3 @@
-import json
 from datetime import date
 from types import SimpleNamespace
 
@@ -47,22 +46,6 @@ def test_auction_requires_independently_dated_tick(monkeypatch, wrong):
         assert frame.volume.item() == 2000 and frame.time.item() == "09:25:01"
 
 
-def test_no_partial_oldest_minute_session_or_duplicate(monkeypatch):
-    rows = [
-        {"day": day + " 09:31:00", "open": 3, "high": 4, "low": 2, "close": 3, "volume": 100}
-        for day in ["2026-12-25", "2026-12-28"]
-    ]
-    monkeypatch.setattr(
-        fulla_intraday, "get", lambda *a, **kw: SimpleNamespace(text="=(" + json.dumps(rows) + ");")
-    )
-    args = ("000300.SH", "index_code", ["20261225", "20261228"])
-    data = fulla_intraday.minutes(*args)
-    assert data.index_code.tolist() == ["000300.SH"] and data.date.item() == date(2026, 12, 28)
-    rows.append(rows[-1])
-    with pytest.raises(ValueError):
-        fulla_intraday.minutes(*args)
-
-
 def test_only_public_institution_positions(tmp_path):
     data = pd.DataFrame(
         {
@@ -81,3 +64,112 @@ def test_only_public_institution_positions(tmp_path):
     stored = fulla_coverage.read(tmp_path, "institution_holdings")
     assert stored.ann_date.item() == date(2026, 10, 1)
     assert stored.holding_shares.item() == 10 and stored.institution_code.item() == "f"
+
+
+def test_auction_and_minute_identity_across_providers(tmp_path):
+    from scripts.fulla_coverage import append, read
+
+    opening = pd.DataFrame({"date": ["20261228"], "symbol": ["x"], "time": ["09:25:01"], "price": [5.0]})
+    assert append(tmp_path, "call_auction", opening, "tick")["added"] == 1
+    assert append(tmp_path, "call_auction", opening.assign(time="09:25:00"), "bulk")["added"] == 0
+    assert read(tmp_path, "call_auction")["_source"].tolist() == ["tick"]
+    with pytest.raises(ValueError):
+        append(tmp_path, "call_auction", opening.drop(columns="time"), "bad")
+    minute = opening.drop(columns="price").assign(close=5.0, freq="1min", time="15:00:00")
+    assert append(tmp_path, "stock_minute", minute, "one")["added"] == 1
+    assert append(tmp_path, "stock_minute", minute.assign(time="14:59:00"), "two")["added"] == 0
+    assert append(tmp_path, "stock_minute", minute.assign(date="20261229"), "two")["added"] == 1
+
+
+def test_missed_monthly_and_weekly_passes_catch_up():
+    from scripts.fulla_status import scheduled_mode
+
+    prior = {"weekly": "2026-12-26", "monthly": "2026-12-05"}
+    assert scheduled_mode("daily", date(2027, 1, 1), prior) == "daily"
+    assert scheduled_mode("weekly", date(2027, 1, 2), prior) == "monthly"
+    assert scheduled_mode("daily", date(2027, 1, 4), prior) == "monthly"
+    done = {"weekly": "2027-01-02", "monthly": "2027-01-02"}
+    assert scheduled_mode("weekly", date(2027, 1, 3), done) == "monthly"
+    assert scheduled_mode("daily", date(2027, 1, 4), done) == "daily"
+    assert scheduled_mode("daily", date(2027, 1, 11), done) == "weekly"
+    assert scheduled_mode("daily", date(2027, 1, 11), {}) == "monthly"
+
+
+def test_health_is_not_just_a_cached_row_count():
+    from scripts.fulla_status import check, classify
+
+    items = {
+        "a": {"rows": 5, "state": "partial"},
+        "b": {"rows": 0, "state": "failed", "error": "permission"},
+        "c": {"rows": 0, "state": "not_cached"},
+        "d": {"rows": 4, "state": "empty", "freshness": "within_limit"},
+        "e": {"rows": 4, "state": "conflict"},
+        "f": {"rows": 4, "state": "ok", "primary_error": "permission"},
+        "g": {"rows": 4, "state": "ok", "freshness": "stale"},
+        "h": {"rows": 4, "state": "deferred"},
+        "i": {"rows": 0, "state": "empty"},
+    }
+    health = classify(items)
+    assert health["missing"] == ["b", "c", "i"]
+    assert health["retry"] == ["a", "b", "g", "h", "i"]
+    assert health["fallback"] == ["f"]
+    assert "e" in health["review"]
+    with pytest.raises(SystemExit, match="Incomplete"):
+        check({"coverage": items})
+
+
+def test_disclosures_recover_missed_days_after_window(tmp_path, monkeypatch):
+    from scripts import fulla_cycle as cycle
+
+    name = "financial_balance"
+    monkeypatch.setattr(cycle, "WEEKLY_EXTRA_DATASETS", [name])
+    folder = tmp_path / "market_data" / "quarterly" / name
+    folder.mkdir(parents=True)
+    before = pd.DataFrame(
+        {
+            "symbol": ["a"],
+            "pub_date": ["2026-10-30"],
+            "report_date": ["2026-09-30"],
+            "report_type": ["1"],
+            "total_assets": [10.0],
+        }
+    )
+    before.to_parquet(folder / "old.parquet")
+    end = date(2026, 12, 28)
+
+    def query(req):
+        if req.start == end:
+            return SimpleNamespace(error="unavailable", data=None)
+        return SimpleNamespace(error=None, data=before.assign(pub_date=str(req.start)))
+
+    provider = SimpleNamespace(fetch=query)
+    got = cycle.weekly(tmp_path / "market_data", end, 2, provider)[name]
+    assert got["appended"] == 1 and got["retry_days"] == ["2026-12-28"]
+    provider.fetch = lambda req: SimpleNamespace(error=None, data=before.assign(pub_date=str(req.start)))
+    retry = cycle.weekly(
+        tmp_path / "market_data", date(2027, 2, 2), 1, provider, backlog={name: got["retry_days"]}
+    )
+    assert retry[name]["appended"] == 2 and "warning" not in retry[name]
+
+
+def test_health_reconciles_receipt_and_previous_weekly_failure(monkeypatch):
+    from qdata import time_utils
+    from scripts.fulla_health import check_receipt
+
+    monkeypatch.setattr(time_utils, "shanghai_today", lambda: date(2026, 12, 28))
+    names = [c.name for c in fulla_coverage.DEFAULT_CONTRACTS.list()]
+    doc = {"snapshot_id": "test", "metadata": {"rows": dict.fromkeys(names, 1)}}
+    coverage = {name: {"state": "ok", "rows": 1} for name in names}
+    state = {"snapshot": "test", "weekly": "2026-12-26", "monthly": "2026-12-05", "coverage": coverage}
+    data = {"v2_snapshot_id": "test", "routine": state}
+    check_receipt(doc, data)
+    state["wide_retry"] = ["foreign_trade"]
+    with pytest.raises(ValueError, match="foreign_trade"):
+        check_receipt(doc, data)
+    state["wide_retry"] = []
+    coverage["stock_daily"]["rows"] = 2
+    with pytest.raises(ValueError, match="totals"):
+        check_receipt(doc, data)
+    state["snapshot"] = "old"
+    with pytest.raises(ValueError, match="CURRENT"):
+        check_receipt(doc, data)

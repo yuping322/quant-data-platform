@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq rclone
-          pip install -q -e '.[tushare]'
+          pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
           umask 077
           export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
           trap 'unlink "$RCLONE_CONFIG"' EXIT

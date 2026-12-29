@@ -7,6 +7,7 @@ import pandas as pd
 from qdata.providers import ProviderRequest
 from qdata.providers.tushare_etf import TushareETFProvider
 from scripts.fulla_coverage import read
+from scripts.fulla_intraday import complete_minutes, minute_coverage, minute_sessions, universe
 
 OPTIONAL = (
     "ah_premium",
@@ -113,30 +114,37 @@ def optional(refresh, name):
         stocks = name == "stock_minute"
         api = "stk_mins" if stocks else "idx_mins"
         field = "symbol" if stocks else "index_code"
-        weights = read(refresh.source, "index_weight", ["date", "index_code", "symbol"])
-        if stocks:
-            weights = weights[weights.index_code == "000016.SH"]
-            weights = weights[weights.date == weights.date.max()]
+        codes = universe(refresh, stocks)
+        sessions = minute_sessions(refresh)
+        requested = sorted(set(refresh.days).union(sessions))
+        first = pd.Timestamp(requested[0]).date()
         records = []
-        for code in sorted(weights[field].unique()):
+        for code in codes:
             raw = refresh.call(
                 api,
                 ts_code=code,
                 freq="1min",
-                start_date=f"{refresh.start} 09:00:00",
+                start_date=f"{first} 09:00:00",
                 end_date=f"{refresh.end} 15:01:00",
             )
             if raw.empty:
+                if not stocks:
+                    raise ValueError("missing index minute sample")
                 continue
             if len(raw) >= 8000 or not raw.ts_code.eq(code).all():
                 raise ValueError("incomplete minute sample")
             stamps = pd.to_datetime(raw.trade_time)
-            records.append(
-                raw.rename(columns={"ts_code": field, "vol": "volume"}).assign(
-                    date=stamps.dt.date, time=stamps.dt.strftime("%H:%M:%S"), freq="1min"
-                )
+            bars = raw.rename(columns={"vol": "volume"}).assign(
+                date=stamps.dt.date, time=stamps.dt.strftime("%H:%M:%S")
             )
-        return (pd.concat(records, ignore_index=True) if records else pd.DataFrame()), api
+            records.append(complete_minutes(bars, code, field, requested))
+        if not records:
+            raise ValueError("minutes unavailable")
+        frame = pd.concat(records, ignore_index=True)
+        minute_coverage(refresh, frame, codes, field, sessions)
+        if frame.empty or frame.attrs["coverage"]["missing_by_day"]:
+            raise ValueError("incomplete minute coverage")
+        return frame, api
     if name == "etf_option_iv_surface":
         return option_surface(refresh)
     if name in ("concept_member", "theme_meta", "theme_stock"):
