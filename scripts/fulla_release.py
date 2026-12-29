@@ -14,7 +14,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
@@ -147,6 +147,38 @@ def checkpoint_key(env):
     return f"_staging/backfills/{batch}/{hashlib.sha256(data).hexdigest()}"
 
 
+def checkpoint_parts(env):
+    """Join contiguous, individually proven daily_basic raw-page scopes. No prior candidates."""
+    if env["TABLES"] != "daily_basic" or env.get("CHECKPOINT_COMMIT") or not env.get("CHECKPOINT"):
+        raise ValueError("Only explicit daily_basic batches can merge page sources")
+    parts = json.loads(env["CHECKPOINT_PARTS"])
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 12:
+        raise ValueError("Expected one to twelve source windows")
+    first = date.fromisoformat(env["FULLA_START_DATE"])
+    last = date.fromisoformat(env["FULLA_END_DATE"])
+    keys = []
+    for item in parts:
+        if not isinstance(item, dict) or set(item) != {"batch", "sha", "start", "end"} or not item["sha"]:
+            raise ValueError("Invalid page source")
+        start, stop = date.fromisoformat(item["start"]), date.fromisoformat(item["end"])
+        if start != first or not start <= stop <= last:
+            raise ValueError("Page windows must match the requested range")
+        spec = {
+            **env,
+            "CHECKPOINT": item["batch"],
+            "CHECKPOINT_COMMIT": item["sha"],
+            "START_YEAR": str(start.year),
+            "END_YEAR": str(stop.year),
+            "FULLA_START_DATE": str(start),
+            "FULLA_END_DATE": str(stop),
+        }
+        keys.append(checkpoint_key(spec))
+        first = stop + timedelta(days=1)
+    if first != last + timedelta(days=1):
+        raise ValueError("Incomplete page window list")
+    return keys
+
+
 def copy_files(source, dest, names, *, immutable=False):
     if not names:
         return
@@ -275,7 +307,7 @@ def restore(lake, archive, temp):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["retry", "stage", "backfill", "restore", "checkpoint"])
+    parser.add_argument("operation", choices=["retry", "stage", "backfill", "restore", "checkpoint", "parts"])
     parser.add_argument("--preview", action="store_true", help="Check the candidate without any writes")
     args = parser.parse_args()
     if args.preview and args.operation not in ("stage", "backfill"):
@@ -290,6 +322,9 @@ def main():
             skip = False
         with Path(env["GITHUB_OUTPUT"]).open("a") as stream:
             print("run=no" if skip else "run=yes", file=stream)
+        return
+    if args.operation == "parts":
+        print("\n".join(checkpoint_parts(env)))
         return
     if args.operation == "checkpoint":
         print(checkpoint_key(env))

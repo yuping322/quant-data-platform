@@ -265,3 +265,26 @@ def test_page_reuse_validates_ancestry_and_source_identity(monkeypatch):
     monkeypatch.setattr(subprocess, "run", changed)
     with pytest.raises(subprocess.CalledProcessError):
         release._page_commit(env)
+
+
+def test_checkpoint_parts_reconstruct_only_the_requested_ranges(monkeypatch):
+    parts = [
+        {"batch": "earlier", "sha": "a" * 40, "start": "2021-01-01", "end": "2021-12-31"},
+        {"batch": "later", "sha": "b" * 40, "start": "2022-01-01", "end": "2022-02-01"},
+    ]
+    env = {
+        "CHECKPOINT": "whole",
+        "CHECKPOINT_PARTS": json.dumps(parts),
+        "TABLES": "daily_basic",
+        "FULLA_START_DATE": "2021-01-01",
+        "FULLA_END_DATE": "2022-02-01",
+        "TUSHARE_TOKEN": "credential",
+    }
+    monkeypatch.setattr(release, "checkpoint_key", lambda spec: spec)
+    a, b = release.checkpoint_parts(env)
+    assert a["START_YEAR"] == a["END_YEAR"] == "2021" and a["CHECKPOINT"] == "earlier"
+    assert b["CHECKPOINT_COMMIT"] == "b" * 40 and b["FULLA_START_DATE"] == "2022-01-01"
+    assert b["TUSHARE_TOKEN"] == a["TUSHARE_TOKEN"] == env["TUSHARE_TOKEN"]
+    for invalid in [parts[:1], parts[::-1], parts * 2, [], [parts[0], {**parts[1], "start": "2022-01-02"}]]:
+        with pytest.raises(ValueError):
+            release.checkpoint_parts({**env, "CHECKPOINT_PARTS": json.dumps(invalid)})

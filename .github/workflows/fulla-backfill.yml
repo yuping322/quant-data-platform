@@ -32,6 +32,9 @@ on:
       checkpoint_commit:
         description: "Optional full ancestor SHA for same-day daily_basic pages. Requires unchanged provider and conversion."
         type: string
+      checkpoint_parts:
+        description: "Optional JSON list of same-day adjacent daily_basic batches with batch, sha, start and end; always revalidate"
+        type: string
       max_audit_symbols:
         description: "Optional cap for per-symbol audit_opinion fallback (0 = all symbols)"
         required: false
@@ -62,6 +65,7 @@ jobs:
 
     env:
       CHECKPOINT: ${{ inputs.checkpoint }}
+      CHECKPOINT_PARTS: ${{ inputs.checkpoint_parts }}
       CHECKPOINT_COMMIT: ${{ inputs.checkpoint_commit }}
       TABLES: ${{ inputs.tables }}
       REQUIRE_SH_SZ: ${{ inputs.require_sh_sz }}
@@ -94,10 +98,11 @@ jobs:
           persist-credentials: false
 
       - name: Check explicit page reuse request
-        if: inputs.checkpoint_commit != ''
+        if: inputs.checkpoint_commit != '' || inputs.checkpoint_parts != ''
         run: |
           test -n "$CHECKPOINT"
           python3 -m scripts.fulla_release checkpoint >/dev/null
+          if [[ -n "$CHECKPOINT_PARTS" ]]; then python3 -m scripts.fulla_release parts >/dev/null; fi
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -169,7 +174,7 @@ jobs:
       - name: Load matching private pages for an explicit batch
         id: cache
         if: inputs.checkpoint != ''
-        timeout-minutes: 20
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           prefix=$(python -m scripts.fulla_release checkpoint)
@@ -178,10 +183,24 @@ jobs:
           echo "FULLA_CHECKPOINT_DIR=$RUNNER_TEMP/pages" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/pages"
           rclone mkdir "$GDRIVE_LAKE_PATH/$prefix"
-          rclone copy "$GDRIVE_LAKE_PATH/$prefix" "$RUNNER_TEMP/pages" --checksum --fast-list --include '*.parquet'
+          printf '%s\n' "$prefix" > "$RUNNER_TEMP/scopes"
+          if [[ -n "$CHECKPOINT_PARTS" ]]; then
+            python -m scripts.fulla_release parts >> "$RUNNER_TEMP/scopes"
+          fi
+          args=(--checksum --fast-list --transfers 12 --checkers 12 --retries 5)
+          while IFS= read -r scope; do
+            echo "::add-mask::$scope"
+            remote="$GDRIVE_LAKE_PATH/$scope"
+            incoming=$(mktemp -d)
+            rclone copy "$remote" "$incoming" "${args[@]}" --max-depth 1 --include '*.zip'
+            if ! compgen -G "$incoming/*.zip" >/dev/null; then
+              rclone copy "$remote" "$RUNNER_TEMP/pages" "${args[@]}" --immutable --include '*.parquet'
+            fi
+            python -m scripts.fulla_page_archive unpack "$RUNNER_TEMP/pages" "$incoming"
+          done < "$RUNNER_TEMP/scopes"
 
       - name: Run historical backfill and rebuild snapshot
-        timeout-minutes: 100
+        timeout-minutes: 145
         run: |
           set -euo pipefail
           args=(
@@ -200,8 +219,13 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          rclone copy "$FULLA_CHECKPOINT_DIR" "$GDRIVE_LAKE_PATH/$FULLA_STAGE" --immutable --checksum --fast-list --include '*.parquet'
-          rclone check "$FULLA_CHECKPOINT_DIR" "$GDRIVE_LAKE_PATH/$FULLA_STAGE" --one-way --fast-list --include '*.parquet'
+          outgoing="$RUNNER_TEMP/outgoing"
+          python -m scripts.fulla_page_archive pack "$FULLA_CHECKPOINT_DIR" "$outgoing"
+          if compgen -G "$outgoing/*.zip" >/dev/null; then
+            remote="$GDRIVE_LAKE_PATH/$FULLA_STAGE"
+            rclone copy "$outgoing" "$remote" --immutable --checksum --max-depth 1 --retries 5
+            rclone check "$outgoing" "$remote" --one-way --download --max-depth 1
+          fi
 
       - name: Verify portable snapshot without local catalog
         run: |
