@@ -299,3 +299,47 @@ def test_multi_panel_run_rebuild_and_bj_gap_accounting(tmp_path):
     assert report["publishable"] and report["results"][0]["missing_bj_rows"] == 1
     assert report["verification"]["rows"] == 7 and report["reference_sessions"] == 1
     assert run()["new_snapshot"] == report["new_snapshot"]
+
+
+@pytest.mark.parametrize("response", ["missing", "correct", "unrelated"])
+def test_contract_retry_only_accepts_verified_missing_option_keys(tmp_path, response):
+    _stock(tmp_path)
+    calls = []
+
+    def pages(api, exchange, **kwargs):
+        if api == "opt_basic":
+            return pd.DataFrame(
+                {
+                    "ts_code": [exchange + "1", exchange + "2"],
+                    "name": "300ETF",
+                    "call_put": ["C", "P"],
+                    "list_date": "20240101",
+                    "maturity_date": "20240430",
+                }
+            )
+        if "ts_code" in kwargs:
+            calls.append(kwargs["ts_code"])
+            assert exchange == "SSE" and kwargs["start_date"] == kwargs["end_date"] == "20240329"
+            if response == "missing":
+                return pd.DataFrame()
+            codes = ["SSE2" if response == "correct" else "SSE1"]
+        else:
+            codes = ["SSE1"] if exchange == "SSE" else ["SZSE1", "SZSE2"]
+        return pd.DataFrame({"ts_code": codes, "trade_date": "20240329", "amount": 2, "vol": 3, "oi": 4})
+
+    def run():
+        return backfill_options(tmp_path, SimpleNamespace(pages=pages), DAY, DAY, OBSERVED, ["option_stats"])
+
+    if response == "unrelated":
+        with pytest.raises(ValueError, match="Unexpected option"):
+            run()
+        return
+    _, daily, stats = run()
+    assert calls == ["SSE2"]
+    assert daily["recovered_rows"] == int(response == "correct")
+    if response == "correct":
+        assert daily["status"] == stats["status"] == "ok"
+        assert read(tmp_path, "option_stats").pcr_volume.tolist() == [1, 1]
+    else:
+        assert daily["status"] == stats["status"] == "partial"
+        assert read(tmp_path, "option_stats").empty

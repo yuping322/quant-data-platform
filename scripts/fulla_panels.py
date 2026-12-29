@@ -110,6 +110,55 @@ def _exchange_page(client, api, exchange, **params):
     return raw.assign(exchange=exchange)
 
 
+def _recover_options(client, master, bars, absent):
+    """Retry only missing contract/date pairs, without changing a prior quote or assuming zero."""
+    if not absent:
+        return bars, 0
+    info = master.copy()
+    for col in ("list_date", "delist_date", "maturity_date"):
+        info[col] = pd.to_datetime(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
+    expiry = info[["delist_date", "maturity_date"]].min(axis=1)
+    dates = pd.to_datetime(bars.date)
+    quotes = bars.loc[dates.isin(pd.to_datetime(list(absent))), ["ts_code"]].assign(day=dates)
+    targets = {}
+    for stamp, count in absent.items():
+        day = pd.Timestamp(stamp)
+        active = info.loc[
+            (info.list_date <= day) & (expiry >= day), ["ts_code", "exchange"]
+        ].drop_duplicates()
+        missing = active.loc[~active.ts_code.isin(quotes.loc[quotes.day == day, "ts_code"])]
+        if len(missing) != count or missing.ts_code.duplicated().any():
+            raise ValueError("Ambiguous missing option identity")
+        for code, exchange in missing.itertuples(index=False, name=None):
+            targets.setdefault((code, exchange), set()).add(day.strftime("%Y%m%d"))
+    if len(targets) > 64:
+        return bars, 0
+    additions = []
+    for (code, exchange), days in sorted(targets.items()):
+        part = _exchange_page(
+            client, "opt_daily", exchange, ts_code=code, start_date=min(days), end_date=max(days), limit=1000
+        )
+        if part.empty:
+            continue
+        stamp = part.trade_date.astype("string")
+        if (
+            not part.ts_code.eq(code).fillna(False).all()
+            or not stamp.between(min(days), max(days)).fillna(False).all()
+            or stamp.duplicated().any()
+        ):
+            raise ValueError("Unexpected option contract response")
+        fresh = part.loc[stamp.isin(days)]
+        if not fresh.empty:
+            additions.append(
+                fresh.rename(columns={"trade_date": "date", "vol": "volume", "oi": "open_interest"})
+            )
+    return (
+        (pd.concat([bars, *additions], ignore_index=True), sum(map(len, additions)))
+        if additions
+        else (bars, 0)
+    )
+
+
 def backfill_options(source, client, start, end, observed, tables):
     results = []
     if "option_list" in tables or "option_stats" in tables or not files_for(source, "option_list"):
@@ -138,20 +187,24 @@ def backfill_options(source, client, start, end, observed, tables):
             missing.append(day.isoformat())
     data = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     bars = data.rename(columns={"trade_date": "date", "vol": "volume", "oi": "open_interest"})
-    daily = _append(source, "option_daily", bars, "opt_daily")
-    daily["last_session"] = days[-1].isoformat()
-    if missing:
-        daily.update(status="partial", missing_days=missing)
-    results.append(daily)
+    recovered = 0
     if not bars.empty:
-        # Validate the actual source batch before any cached duplicate can hide a missing page.
-        stats = aggregate_options(read(source, "option_list"), bars)
+        # Only current source bars may establish coverage. Existing quotes cannot mask a missed page.
+        info = read(source, "option_list")
+        stats = aggregate_options(info, bars)
+        bars, recovered = _recover_options(client, info, bars, stats.attrs["coverage"]["absent_bars_by_day"])
+        if recovered:
+            stats = aggregate_options(info, bars)
         coverage = stats.attrs["coverage"]
-        daily["coverage"] = coverage
-        if coverage["missing_by_day"]:
-            daily["status"] = "partial"
     else:
         stats, coverage = pd.DataFrame(), {"missing_by_day": missing}
+    daily = _append(source, "option_daily", bars, "opt_daily")
+    daily.update(last_session=days[-1].isoformat(), coverage=coverage, recovered_rows=recovered)
+    if missing:
+        daily.update(status="partial", missing_days=missing)
+    if coverage["missing_by_day"]:
+        daily["status"] = "partial"
+    results.append(daily)
     if "option_stats" in tables:
         result = _append(source, "option_stats", stats, "option_daily+option_list")
         result["coverage"] = coverage

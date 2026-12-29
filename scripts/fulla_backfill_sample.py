@@ -113,6 +113,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "missing_other_rows",
                                 "unresolved_by_day",
                                 "filled_rows",
+                                "recovered_rows",
                                 "invalid_nav",
                                 "missing_days",
                             }
