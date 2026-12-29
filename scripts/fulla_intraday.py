@@ -122,7 +122,7 @@ def minutes(code, field, sessions):
         datalen=1970,
     )
     data = pd.DataFrame(json.loads(r.text.split("=(", 1)[1].split(");", 1)[0]))
-    dt = pd.to_datetime(data.day, format="%Y-%m-%d %H:%M:%S")
+    dt = pd.to_datetime(data["day"], format="%Y-%m-%d %H:%M:%S")
     data["date"] = dt.dt.date
     data["time"] = dt.dt.strftime("%H:%M:%S")
     # The oldest day can be truncated by the rolling provider window.
@@ -229,29 +229,43 @@ def fallback(refresh, name):
         bars = bars.loc[bars.adjust.eq("none") & bars.symbol.isin(codes)].copy()
         bars["date"] = pd.to_datetime(bars.date).dt.strftime("%Y%m%d")
         opens = bars.set_index(["symbol", "date"], verify_integrity=True).open.round(2).to_dict()
-    pieces = []
-    missing = []
-    started = time.monotonic()
-    for code in codes:
-        if time.monotonic() - started > 150:
-            raise TimeoutError("intraday time budget")
-        try:
-            part = auction(code, sessions, opens) if is_auction else minutes(code, field, sessions)
-            if pd.to_datetime(part.date).max().date() < refresh.end:
-                missing.append(code)
-            pieces.append(part)
-        except (IndexError, ValueError, KeyError, TypeError, requests.RequestException):
-            missing.append(code)
-            if len(missing) == 5 and not pieces:
+    # Retry a short/malformed HTTP 200 as well as transport errors. Keep
+    # verified whole symbol-days between attempts, never splice individual bars.
+    required = sessions[-1:] if is_auction else sessions
+    pending = list(codes)
+    parts = {}
+    deadline = time.monotonic() + 300
+    attempts = 0
+    for attempt, delay in enumerate((0, 5, 15)):
+        if delay:
+            time.sleep(delay)
+        for i, code in enumerate(pending):
+            if time.monotonic() >= deadline or (i >= 5 and not parts):
                 break
-    if not pieces:
+            attempts += 1
+            try:
+                part = auction(code, sessions, opens) if is_auction else minutes(code, field, sessions)
+                if is_auction:
+                    part["date"] = pd.to_datetime(part.date, format="%Y%m%d").dt.date
+                for day, bars in part.groupby("date"):
+                    parts.setdefault((code, day), bars)
+            except (IndexError, ValueError, KeyError, TypeError, requests.RequestException):
+                continue
+        if not parts:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("intraday time budget")
+            continue
+        frame = pd.concat(parts.values(), ignore_index=True)
+        minute_coverage(refresh, frame, codes, field, required)
+        coverage = frame.attrs["coverage"]
+        pending = sorted({c for missed in coverage["missing_by_day"].values() for c in missed})
+        if not pending or time.monotonic() >= deadline:
+            break
+        if attempt < 2:
+            print("Retrying intraday gaps", name, len(pending), flush=True)
+    if not parts:
         raise ValueError("no verified intraday records")
-    frame = pd.concat(pieces, ignore_index=True)
-    origin = "tencent.opening_print" if is_auction else "sina.minute"
-    if not is_auction:
-        minute_coverage(refresh, frame, codes, field, sessions)
-        return frame, origin
-    frame["date"] = pd.to_datetime(frame.date, format="%Y%m%d").dt.date
-    minute_coverage(refresh, frame, codes, field, sessions[-1:])
-    frame.attrs["coverage"]["snapshot_times"] = int(frame.time.eq("09:30:00").sum())
-    return frame, origin
+    coverage["requests_by_symbol"] = attempts
+    if is_auction:
+        coverage["snapshot_times"] = int(frame.time.eq("09:30:00").sum())
+    return frame, "tencent.opening_print" if is_auction else "sina.minute"

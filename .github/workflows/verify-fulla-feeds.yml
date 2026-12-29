@@ -17,6 +17,7 @@ jobs:
           python-version: '3.12'
       - name: Load and verify a read-only sample from the published snapshot
         env:
+          RCLONE_TPSLIMIT: '6'
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
         run: |

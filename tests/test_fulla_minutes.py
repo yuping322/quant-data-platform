@@ -100,6 +100,7 @@ def test_primary_checks_five_sessions_and_suspension(monkeypatch, tmp_path):
 
 def test_partial_primary_uses_fallback_and_reports_gaps(monkeypatch, tmp_path):
     ref = context(tmp_path)
+    monkeypatch.setattr(intraday.time, "sleep", lambda _: None)
     primary_data = tushare(INDEX, SESSIONS).iloc[:-1]
     ref.call = lambda *_args, **_kwargs: primary_data
     monkeypatch.setattr(primary, "universe", lambda *_: [INDEX])
@@ -119,3 +120,30 @@ def test_empty_primary_index_is_not_silently_skipped(monkeypatch, tmp_path):
     ref.call = lambda _, **kw: tushare(INDEX, SESSIONS) if kw["ts_code"] == INDEX else pd.DataFrame()
     with pytest.raises(ValueError, match="missing index"):
         primary.optional(ref, "index_minute")
+
+
+@pytest.mark.parametrize("fault", ["malformed", "short", "intermittent"])
+def test_only_incomplete_symbols_retry_without_overlapping_sessions(tmp_path, monkeypatch, fault):
+    ref = context(tmp_path)
+    other = "600887.SH"
+    calls = []
+    monkeypatch.setattr(intraday, "universe", lambda *_: [STOCK, other])
+    monkeypatch.setattr(intraday.time, "sleep", lambda _: None)
+
+    def load(code, field, sessions):
+        calls.append(code)
+        dates = list(SESSIONS.date)
+        if code == other:
+            if calls.count(other) == 1:
+                if fault == "malformed":
+                    raise ValueError("truncated upstream response")
+                dates = dates[1:]
+            elif fault == "intermittent":
+                dates = dates[:1]
+        return pd.DataFrame({"symbol": code, "date": dates})
+
+    monkeypatch.setattr(intraday, "minutes", load)
+    frame, _ = intraday.fallback(ref, "stock_minute")
+    assert calls == [STOCK, other, other]
+    assert len(frame) == 10 and not frame.duplicated(["symbol", "date"]).any()
+    assert not frame.attrs["coverage"]["missing_by_day"]
