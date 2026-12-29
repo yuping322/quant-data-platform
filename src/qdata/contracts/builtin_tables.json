@@ -1650,6 +1650,9 @@
       "industry_l1": "string",
       "industry_l2": "string",
       "industry_l3": "string",
+      "in_date": "date",
+      "out_date": "date",
+      "is_new": "string",
       "source": "string",
       "fetch_date": "date",
       "_source": "string"
