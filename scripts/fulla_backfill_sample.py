@@ -1,0 +1,167 @@
+"""Replay independent history groups in disposable local snapshots. No publish operation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import traceback
+from datetime import date, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
+
+from scripts import fulla_backfill as bf
+from scripts import fulla_baseline, fulla_release, fulla_snapshot
+
+OPTIONS = {"option_stats", "option_daily", "option_list"}
+SUPPORTED = set(bf.ALL_TABLES) - {
+    "industry",
+    "audit_opinion",
+    "shareholder_changes",
+    "equity_pledge",
+    "stock_pledge_detail",
+}
+
+
+def plan(tables, start, stop, files):
+    if (
+        not tables
+        or set(tables) - SUPPORTED
+        or not start <= stop
+        or start.year != stop.year
+        or (stop - start).days > 30
+    ):
+        raise ValueError("Select supported sources and a window within one month and one year")
+    groups = {}
+    for name in tables:
+        names = OPTIONS if name in OPTIONS else {name}
+        if name in OPTIONS:
+            name = "option_stats"
+        wanted = names | {"trading_calendar"}
+        if name in ("daily_basic", "money_flow", "option_stats", *bf.PRIMARY):
+            wanted.add("stock_daily")
+        if name in ("etf_nav_premium", "etf_share_flow"):
+            wanted.add("etf_hist")
+        selected = []
+        for path in files:
+            if not fulla_release.SHARD.fullmatch(path):
+                raise ValueError("Invalid sample file")
+            table = path.split("/")[1].removesuffix(".parquet")
+            if table not in wanted:
+                continue
+            stem = Path(path).stem
+            if table in (*bf.PRIMARY, "money_flow") and stem[:4].isdigit() and int(stem[:4]) != start.year:
+                continue
+            selected.append(path)
+        if not selected:
+            raise ValueError("No matching shards")
+        groups[name] = sorted(selected)
+    return groups
+
+
+def replay(root, doc, groups, start, stop, observed, client):
+    source = root / "market_data"
+    hashes = doc["metadata"]["fulla_files"]
+    paths = set().union(*groups.values())
+    fulla_release.check_files(source, {p: hashes[p] for p in paths})
+    report = {
+        "snapshot": doc["snapshot_id"],
+        "publishable": False,
+        "files": len(paths),
+        "start": str(start),
+        "end": str(stop),
+        "groups": {},
+    }
+    for name, selected in groups.items():
+        try:
+            with TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                for rel in selected:
+                    dest = work / "market_data" / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source / rel, dest)
+                fulla_snapshot.build(work, work / "market_data", minimum=1)
+                result = bf.run_backfill(
+                    work,
+                    client,
+                    tables=[name],
+                    start_year=start.year,
+                    end_year=stop.year,
+                    start_date=start,
+                    end_date=stop,
+                    observed=observed,
+                    minimum_tables=1,
+                )
+                group = {
+                    "complete": result["publishable"],
+                    "tables": [
+                        {
+                            k: v
+                            for k, v in item.items()
+                            if k
+                            in {
+                                "table",
+                                "status",
+                                "rows_before",
+                                "rows_after",
+                                "added_rows",
+                                "missing_periods",
+                                "missing_publication",
+                                "missing_bj_rows",
+                                "missing_other_rows",
+                                "unresolved_by_day",
+                                "filled_rows",
+                                "invalid_nav",
+                                "missing_days",
+                            }
+                        }
+                        for item in result["results"]
+                    ],
+                }
+        except Exception as exc:
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            group = {
+                "complete": False,
+                "failure": type(exc).__name__,
+                "location": f"{frame.name}@{frame.lineno}",
+            }
+        print(name, group, flush=True)
+        report["groups"][name] = group
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--files", type=Path)
+    target.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    doc, _, _, _ = fulla_baseline.inputs(args.root)
+    observed = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    start, stop = (date.fromisoformat(os.environ[k]) for k in ("SAMPLE_START", "SAMPLE_END"))
+    if stop > observed:
+        raise ValueError("Future end date")
+    groups = plan(bf._parse_tables(os.environ["SAMPLE_TABLES"]), start, stop, doc["metadata"]["fulla_files"])
+    if args.files:
+        args.files.write_text("".join(f"market_data/{p}\n" for p in sorted(set().union(*groups.values()))))
+        return
+    with TemporaryDirectory() as cache:
+        result = replay(
+            args.root,
+            doc,
+            groups,
+            start,
+            stop,
+            observed,
+            bf.TushareBackfillClient(checkpoint_dir=Path(cache)),
+        )
+    args.report.write_text(json.dumps(result, allow_nan=False))
+    if any(not g["complete"] for g in result["groups"].values()):
+        raise SystemExit("Some samples need review. See the aggregate history report.")
+
+
+if __name__ == "__main__":
+    main()

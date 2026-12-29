@@ -2,6 +2,15 @@ name: Audit FullA contracts and historical coverage
 on:
   workflow_dispatch:
     inputs:
+      history_tables:
+        type: string
+        description: "Isolated read-only history groups, comma separated. Options run together. Financials cover the selected year."
+      sample_start:
+        type: string
+        description: "For history groups, YYYY-MM-DD"
+      sample_end:
+        type: string
+        description: "Within 31 days and the same year"
       sample_daily_basic:
         description: "Only compare monthly daily_basic samples and reference symbols by market (read-only)"
         type: boolean
@@ -30,7 +39,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
       - name: Verify one immutable snapshot
         env:
-          TUSHARE_TOKEN: ${{ inputs.sample_daily_basic && secrets.TUSHARE_TOKEN || '' }}
+          SAMPLE_TABLES: ${{ inputs.history_tables }}
+          SAMPLE_START: ${{ inputs.sample_start }}
+          SAMPLE_END: ${{ inputs.sample_end }}
+          TUSHARE_TOKEN: ${{ (inputs.sample_daily_basic || inputs.history_tables) && secrets.TUSHARE_TOKEN || '' }}
           PROBE: ${{ inputs.sample_daily_basic }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -50,13 +62,20 @@ jobs:
           rclone copyto "$LAKE/manifest.json" "$root/manifest.json"
           module=scripts.fulla_baseline
           if [[ "$PROBE" == true ]]; then module=scripts.fulla_panel_probe; fi
+          if [[ -n "$SAMPLE_TABLES" ]]; then
+            test "$PROBE" != true
+            module=scripts.fulla_backfill_sample
+          fi
           python -m "$module" "$root" --files files
           rclone copy "$LAKE" "$root" --files-from files --fast-list --transfers 6 --retries 5
-          python -m "$module" "$root" --report coverage.json | tee -a "$GITHUB_STEP_SUMMARY"
+          status=0
+          python -m "$module" "$root" --report coverage.json | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
           rclone cat "$LAKE/snapshots/CURRENT" | cmp - "$root/snapshots/CURRENT"
+          exit "$status"
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: ${{ inputs.sample_daily_basic && 'daily-basic-market-probe' || 'fulla-aggregate-coverage' }}
+          name: ${{ inputs.history_tables && 'history-samples' || inputs.sample_daily_basic && 'daily-basic-market-probe' || 'fulla-aggregate-coverage' }}
           path: coverage.json
           retention-days: 7
           if-no-files-found: error

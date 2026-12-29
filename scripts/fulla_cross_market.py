@@ -71,6 +71,12 @@ def domestic_yields(start, end):
     return data.sort_values("date").reset_index(drop=True)
 
 
+class InvalidNAV(ValueError):
+    def __init__(self, count):
+        super().__init__("invalid fund NAV")
+        self.count = count
+
+
 def etf_publication(frame, observed, *, shares=False):
     data = frame.copy()
     data["date"] = parse_date_series(data.date, errors="raise")
@@ -85,8 +91,9 @@ def etf_publication(frame, observed, *, shares=False):
             raise ValueError("invalid fund shares")
     else:
         data["unit_nav"] = pd.to_numeric(data.unit_nav, errors="raise")
-        if not np.isfinite(data.unit_nav).all() or not data.unit_nav.gt(0).all():
-            raise ValueError("invalid fund NAV")
+        valid = (np.isfinite(data.unit_nav) & data.unit_nav.gt(0)).fillna(False)
+        if not valid.all():
+            raise InvalidNAV(int((~valid).sum()))
     return data[data.ann_date.isna() | data.ann_date.le(pd.Timestamp(observed))].copy()
 
 
@@ -114,6 +121,7 @@ def backfill_external(source, client, start, stop, observed, tables):
         return results
     chunks = {name: [] for name in selected}
     origins = {name: set() for name in selected}
+    invalid = dict.fromkeys(selected, 0)
     cn = domestic_yields(start, stop) if "bond_yield" in selected else None
     first = start
     while first <= stop:
@@ -131,7 +139,12 @@ def backfill_external(source, client, start, stop, observed, tables):
                     frame = pd.DataFrame()
                 origin = "us_tycr+eastmoney.cn"
             else:
-                frame, origin = refresh.etf(name)
+                try:
+                    frame, origin = refresh.etf(name)
+                except InvalidNAV as exc:
+                    # No partial fund series may leave staging. Independent groups can still be checked.
+                    invalid[name] += exc.count
+                    continue
             if frame.empty:
                 continue
             if not frame.date.dt.date.between(first, last).all():
@@ -141,7 +154,9 @@ def backfill_external(source, client, start, stop, observed, tables):
         first = last + timedelta(days=1)
     for name in selected:
         result = _metadata(source, name)
-        if not chunks[name]:
+        if invalid[name]:
+            result.update(status="invalid_nav", invalid_nav=invalid[name])
+        elif not chunks[name]:
             result.update(status="empty")
         else:
             data = pd.concat(chunks[name], ignore_index=True)

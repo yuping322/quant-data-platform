@@ -66,3 +66,20 @@ def test_etf_replay_and_blocked_undated_shares(tmp_path):
     assert shares["status"] == "missing_publication" and shares["added_rows"] == 0
     assert premium["added_rows"] == 1
     assert feeds.backfill_external(tmp_path, client, DAY, DAY, DAY, names)[0]["added_rows"] == 0
+
+
+def test_invalid_nav_does_not_hide_independent_share_diagnostics(tmp_path, monkeypatch):
+    from scripts.fulla_supplement import Refresh
+
+    def sample(self, name):
+        if name == "etf_share_flow":
+            return pd.DataFrame({"date": [pd.Timestamp(DAY)], "ann_date": [pd.NaT]}), "fund_share"
+        raise feeds.InvalidNAV(3)
+
+    monkeypatch.setattr(Refresh, "etf", sample)
+    nav, shares = feeds.backfill_external(
+        tmp_path, SimpleNamespace(call=lambda: None), DAY, DAY, DAY, ["etf_share_flow", "fund_nav"]
+    )[::-1]
+    assert nav["status"] == "invalid_nav" and nav["invalid_nav"] == 3
+    assert shares["status"] == "missing_publication"
+    assert nav["added_rows"] == shares["added_rows"] == 0
