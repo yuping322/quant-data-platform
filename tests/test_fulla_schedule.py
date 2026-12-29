@@ -51,7 +51,7 @@ def test_only_one_scheduled_writer_and_immutable_runtime():
     assert "ref: refs/tags/routine-lake-v2-" in text
     assert 'test "$(git rev-parse HEAD)"' in text
     assert "cancel-in-progress: false" in text
-    assert text.index("cmp - \"$RUNNER_TEMP/base-pointer\"") < text.index(
+    assert text.index('cmp - "$RUNNER_TEMP/base-pointer"') < text.index(
         'rclone copyto "${LOCAL_LAKE_DIR}/snapshots/CURRENT"'
     )
 
@@ -64,6 +64,37 @@ def test_verified_release_is_the_default_for_all_events():
     ref = checkouts[0]["with"]["ref"]
     env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
-    assert env["RESOLVED_REF"] == "routine-lake-v2-r3"
-    assert env["EXPECTED_SHA"] == "ae2d02364e79e7ab54b5cbd573530eb2a70e9c85"
+    assert env["RESOLVED_REF"] == "routine-lake-v2-r4"
+    assert env["EXPECTED_SHA"] == "d8d6b28faf059262ac31859a917932b92080e5fb"
     assert job["timeout-minutes"] > sum(s.get("timeout-minutes", 0) for s in steps)
+
+
+def test_scheduled_catch_up_and_retry_gate_after_publication():
+    text = WORKFLOW.read_text()
+    assert text.index("fulla_status --schedule") < text.index("scripts.fulla_cycle")
+    assert text.index("Published and verified") < text.index("fulla_status --check")
+    assert text.index("Upload run report artifact") < text.index("fulla_status --check")
+    assert "failure() && !inputs.dry_run" in text
+    assert "scripts/fulla-constraints.txt" in text
+
+
+def test_all_fulla_shell_blocks_parse():
+    for name in ["routine-data-update", "fulla-trial", "verify-fulla-feeds", "fulla-status"]:
+        doc = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())
+        for job in doc["jobs"].values():
+            for step in job["steps"]:
+                if "run" in step:
+                    subprocess.run(["bash", "-n"], input=step["run"], check=True, text=True)
+
+
+def test_drive_request_rates_bounded_across_simultaneous_downloads():
+    for name in ("fulla-trial", "verify-fulla-feeds", "fulla-status"):
+        doc = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())
+        for job in doc["jobs"].values():
+            for step in job["steps"]:
+                env = step.get("env", {})
+                if "RCLONE_CONF" in env:
+                    assert 0 < int(env["RCLONE_TPSLIMIT"]) <= 6
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]["steps"]
+    reader = next(step["run"] for step in steps if "canonical_pid" in step.get("run", ""))
+    assert "--tpslimit 7 " in reader

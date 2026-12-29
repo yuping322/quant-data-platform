@@ -87,7 +87,7 @@ jobs:
     if: needs.decide.outputs.run == 'yes'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 260
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -103,13 +103,13 @@ jobs:
       - name: Checkout release ref
         uses: actions/checkout@v5
         with:
-          ref: refs/tags/routine-lake-v2-r3
+          ref: refs/tags/routine-lake-v2-r4
           persist-credentials: false
 
       - name: Log checked-out release
         env:
-          RESOLVED_REF: routine-lake-v2-r3
-          EXPECTED_SHA: ae2d02364e79e7ab54b5cbd573530eb2a70e9c85
+          RESOLVED_REF: routine-lake-v2-r4
+          EXPECTED_SHA: d8d6b28faf059262ac31859a917932b92080e5fb
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
@@ -124,7 +124,7 @@ jobs:
           cache: pip
 
       - name: Install qdata with Tushare provider
-        run: pip install -e '.[tushare]'
+        run: python -m pip install --retries 5 --timeout 45 -c scripts/fulla-constraints.txt -e '.[tushare]'
 
       - name: Validate required secrets
         env:
@@ -143,7 +143,8 @@ jobs:
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          sudo apt-get -o Acquire::Retries=4 update -qq && sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
+          umask 077
           mkdir -p "$HOME/.config/rclone"
           printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
           chmod 600 "$HOME/.config/rclone/rclone.conf"
@@ -186,7 +187,7 @@ jobs:
                       raise SystemExit("Invalid partition path")
                   print("/"+path+"/**",file=out)
           PYTHON
-          args=(--fast-list --transfers 16 --checkers 16 --tpslimit 12 --retries 5 --stats 1m)
+          args=(--fast-list --transfers 16 --checkers 16 --tpslimit 7 --retries 5 --stats 1m)
           # Transfer the two independent read-only trees concurrently. Both must verify.
           rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}" &
           canonical_pid=$!
@@ -206,10 +207,14 @@ jobs:
           CRON: ${{ github.event.schedule }}
         run: |
           if [[ "$CRON" == '17 2 * * 6' || "$CRON" == '37 11 * * 6' ]]; then MODE=weekly; fi
+          if [[ -n "$CRON" ]]; then
+            MODE=$(python -m scripts.fulla_status --schedule "$LOCAL_LAKE_DIR/manifest.json" \
+              "$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")" "${MODE:-daily}")
+          fi
           echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
       - name: Build and validate portable FullA snapshot
-        timeout-minutes: 60
+        timeout-minutes: 95
         env:
           REQUEST_DATE: ${{ inputs.date }}
           CANDIDATE: ${{ inputs.candidate }}
@@ -231,7 +236,7 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         run: |
           set -euo pipefail
-          args=(--fast-list --checkers 16 --tpslimit 10 --retries 5 --low-level-retries 12)
+          args=(--fast-list --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 12)
           if [[ -d "$LOCAL_LAKE_DIR/disclosure_review" ]]; then
             rclone copy "$LOCAL_LAKE_DIR/disclosure_review" "$GDRIVE_LAKE_PATH/disclosure_review" \
               "${args[@]}" --immutable --checksum
@@ -288,7 +293,7 @@ jobs:
           retention-days: 30
 
       - name: Open or update failure alert issue
-        if: failure()
+        if: failure() && !inputs.dry_run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ALERT_TITLE: "[Alert] Routine Data Lake Update Failed"
@@ -306,10 +311,7 @@ jobs:
             echo "- **Time (UTC)**: ${NOW_UTC}"
             if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
               echo ""
-              echo "### Report"
-              echo '```json'
-              cat "${REPORT_JSON}"
-              echo '```'
+              python scripts/fulla_status.py "$REPORT_JSON"
             fi
           } > "${BODY_FILE}"
           EXISTING="$(gh issue list \
@@ -323,3 +325,9 @@ jobs:
           else
             gh issue create --repo "${GITHUB_REPOSITORY}" --title "${ALERT_TITLE}" --body-file "${BODY_FILE}"
           fi
+
+      # Core verification errors stop before publication. After a verified publish,
+      # let a degraded supplement fail this run so the backup schedule retries it.
+      - name: Check individual sources for retry
+        if: success() && !inputs.date && !inputs.candidate
+        run: python -m scripts.fulla_status --check "$REPORT_JSON"
