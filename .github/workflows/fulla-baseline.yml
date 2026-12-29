@@ -26,7 +26,7 @@ jobs:
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
-          RCLONE_TPSLIMIT: '7'
+          RCLONE_TPSLIMIT: '3'
         run: |
           set -euo pipefail
           umask 077
@@ -41,7 +41,7 @@ jobs:
           rclone copyto "$LAKE/snapshots/$sid.json" "$root/snapshots/$sid.json"
           rclone copyto "$LAKE/manifest.json" "$root/manifest.json"
           python -m scripts.fulla_baseline "$root" --files files
-          rclone copy "$LAKE" "$root" --files-from files --fast-list --transfers 10
+          rclone copy "$LAKE" "$root" --files-from files --fast-list --transfers 6 --retries 5
           python -m scripts.fulla_baseline "$root" --report coverage.json | tee -a "$GITHUB_STEP_SUMMARY"
           rclone cat "$LAKE/snapshots/CURRENT" | cmp - "$root/snapshots/CURRENT"
       - uses: actions/upload-artifact@v6

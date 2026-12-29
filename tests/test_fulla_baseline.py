@@ -34,3 +34,17 @@ def test_daily_keys(tmp_path):
     pd.DataFrame({"symbol": ["A"], "date": ["oops"]}).to_parquet(tmp_path / "adj_factor" / "data.parquet")
     with duckdb.connect() as db, pytest.raises(ValueError, match="Invalid panel"):
         checks._panel(db, [str(tmp_path / "adj_factor" / "data.parquet")])
+
+
+def test_consecutive_disclosure_views_drain_results(tmp_path):
+    tables, parts = {}, {}
+    for name in ("financial_income", "shareholder"):
+        folder = tmp_path / name
+        folder.mkdir()
+        df = pd.DataFrame({"report_date": ["2025-12-31"] * 3, "pub_date": ["2025-01-01", None, "2026-01-01"]})
+        df.to_parquet(folder / "data.parquet")
+        tables[name] = {"fields": list(df), "partitions": {"all": {"absent": []}}}
+        parts[name] = {"all": {"path": name}}
+    checks.inspect_keys({"tables": tables}, tmp_path, parts)
+    for item in tables.values():
+        assert item["disclosure"] == {"invalid_report": 0, "invalid_publication": 1, "reversed": 1}

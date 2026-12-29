@@ -30,7 +30,7 @@ def _view(db, name, paths):
     if name == "daily_basic":
         columns.extend(_METRICS)
     table.project(", ".join(columns)).create_view(name)
-    if db.execute(f"SELECT 1 FROM {name} WHERE day IS NULL OR coalesce(symbol,'')='' LIMIT 1").fetchone():
+    if db.execute(f"SELECT 1 FROM {name} WHERE day IS NULL OR coalesce(symbol,'')='' LIMIT 1").fetchall():
         raise ValueError(f"{name}: invalid key")
 
 
@@ -113,7 +113,7 @@ def backfill_daily_basic(
             metrics = ", ".join(f"count({col})" for col in _METRICS)
             before, latest, *values = db.execute(
                 f"SELECT count(*), max(day), {metrics} FROM daily_basic"
-            ).fetchone()
+            ).fetchall()[0]
             counts = dict(zip(_METRICS, values, strict=True))
 
         for year in range(first.year, stop.year + 1):

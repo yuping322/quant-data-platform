@@ -61,7 +61,7 @@ def _panel(db, paths):
     db.execute(f"""create or replace temp table observed as
        select {_date("date")} as d, trim(cast(symbol as varchar)) as s, count(*) as n
        from source group by 1,2""")
-    if db.execute("select count(*) from observed where d is null or s is null or s=''").fetchone()[0]:
+    if db.execute("select count(*) from observed where d is null or s is null or s=''").fetchall()[0][0]:
         raise ValueError("Invalid panel keys")
 
 
@@ -105,7 +105,7 @@ def inspect_keys(report, root, parts):
                 select count(*) filter(where r is null), count(*) filter(where p is null),
                        count(*) filter(where p < r)
                 from (select {_date("report_date")} r, {_date("pub_date")} p from source)
-                """).fetchone()
+                """).fetchall()[0]
             table["disclosure"] = dict(
                 zip(("invalid_report", "invalid_publication", "reversed"), counts, strict=True)
             )
