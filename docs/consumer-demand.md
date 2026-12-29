@@ -90,7 +90,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 | 批次 | 历史工作流可选表或其他入口 | 边界 |
 |---|---|---|
-| H0 | stock_daily、adj_factor、stk_limit_price、stock_valuation | 只补已确认的整日空洞，保留原有截面最低行数。现有日内缺证券需单独核查 |
+| H0 | stock_daily、adj_factor、stk_limit_price、stock_valuation | 补日历确认的整日空洞。复权、估值和限价另补参考日线上存在而本表缺失的证券。源端仍缺标的会阻止该批发布 |
 | H1 | daily_basic、money_flow | 对照日历与参考日线。资金流另列北交所差异，单位为元与股 |
 | H2 | option_list、option_daily、option_stats | 选择统计时同时处理合约和日行情。到期日与退市日取较早者，缺行情的交易日暂不计算 |
 | H3 | industry 和[独立历史库](fulla-history.md) | 当日观察与历史重建分开 |
