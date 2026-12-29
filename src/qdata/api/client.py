@@ -309,8 +309,11 @@ class DataClient:
         if push_time and not out.empty:
             out = self._filter_business_time(out, time_field, query.start, query.end)
         for condition in pre_pit_filters:
-            if out.empty or condition.field not in out.columns:
-                continue
+            if out.empty:
+                break
+            if condition.field not in out.columns:
+                out = out.iloc[:0]
+                break
             out = out.loc[_mask(out[condition.field], condition.op, condition.value)]
 
         # 2. Point-in-time version selection (or as-of revision cutoff when all_revisions=True).
@@ -335,8 +338,11 @@ class DataClient:
 
         # 4. Business value filters (e.g. net_profit > 95) strictly AFTER PIT selection.
         for condition in post_pit_filters:
-            if out.empty or condition.field not in out.columns:
-                continue
+            if out.empty:
+                break
+            if condition.field not in out.columns:
+                out = out.iloc[:0]
+                break
             out = out.loc[_mask(out[condition.field], condition.op, condition.value)]
 
         return out.reset_index(drop=True), instrument_frame

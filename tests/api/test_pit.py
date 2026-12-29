@@ -144,3 +144,18 @@ def test_pit_read_fails_loudly_on_a_legacy_partition_without_the_column(tmp_path
         open_client(tmp_path).query(
             DataQuery("financial_income", columns=("symbol",), knowledge_time="2025-12-31")
         )
+
+
+def test_missing_business_filter_column_does_not_match(tmp_path):
+    from qdata.api import Filter
+
+    sparse = _restated_income().iloc[:1].drop(columns="net_profit")
+    service = service_with(tmp_path, {"financial_income::fixture.income": {"2024-12-31": sparse}})
+    plan = service.plan(["financial_income"], start="2024-12-31", end="2024-12-31", mode="full")
+    receipt = service.run(plan)
+    assert receipt.published_partitions == 1
+    result = open_client(tmp_path).query(DataQuery(
+        "financial_income", knowledge_time="2026-01-06", columns=("symbol",),
+        filters=(Filter("net_profit", "gt", 100.),),
+    ))
+    assert result.data.empty
