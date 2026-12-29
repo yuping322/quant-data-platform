@@ -214,13 +214,16 @@ def optional(refresh, name):
         raw = refresh.pages(api, **refresh.window)
         if raw.empty:
             return raw, api
-        if raw.duplicated(["ts_code", "end_date", "holder_name"]).any():
+        # An amended filing may repeat every holder. Rank each actual filing separately.
+        filing = ["ts_code", "end_date", "ann_date"]
+        if raw.duplicated([*filing, "holder_name"]).any():
             raise ValueError("ambiguous shareholder ranks")
-        raw["rank"] = raw.groupby(["ts_code", "end_date"]).hold_amount.rank(method="min", ascending=False)
+        raw = raw.assign(rank=raw.groupby(filing).hold_amount.rank(method="min", ascending=False))
         return raw.rename(
             columns={
                 "ts_code": "symbol",
                 "end_date": "report_date",
+                "ann_date": "pub_date",
                 "holder_name": "shareholder_name",
                 "hold_amount": "holding_shares",
                 "hold_ratio": "holding_ratio",

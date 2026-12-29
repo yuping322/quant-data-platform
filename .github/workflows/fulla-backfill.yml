@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tables:
-        description: "Comma-separated tables or 'all' (industry,fina_indicator,financial_balance,shareholder_changes,equity_pledge,stock_pledge_detail,audit_opinion)"
+        description: "Comma-separated tables. 'all' keeps the original seven. Specify daily_basic explicitly for long daily history."
         required: true
         default: "all"
         type: string
@@ -159,7 +159,8 @@ jobs:
           args=(--fast-list --checkers 12 --tpslimit 6 --retries 5 --low-level-retries 12)
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
           sid=$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")
-          mapfile -t table_paths < <(python -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["replaced_table_paths"]))' "$REPORT_JSON")
+          mapfile -t append_paths < <(python -c 'import json,sys; print(*json.load(open(sys.argv[1]))["appended_table_paths"],sep="\n",end="")' "$REPORT_JSON")
+          mapfile -t table_paths < <(python -c 'import json,sys; print(*json.load(open(sys.argv[1]))["replaced_table_paths"],sep="\n",end="")' "$REPORT_JSON")
           mapfile -t legacy_files < <(python -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["replaced_files"]))' "$REPORT_JSON")
           for rel in "${table_paths[@]}"; do
             [[ "$rel" =~ ^(meta|event|quarterly|daily|macro)/[a-z_]+$ ]] || exit 1
@@ -176,6 +177,11 @@ jobs:
           rclone copy "$LOCAL_LAKE_DIR/snapshots" "$GDRIVE_LAKE_PATH/snapshots" \
             --exclude "CURRENT" --immutable --checksum "${args[@]}"
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
+          for rel in "${append_paths[@]}"; do
+            [[ "$rel" == daily/daily_basic ]] || exit 1
+            rclone copy "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --immutable --checksum
+            rclone check "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --one-way
+          done
           for rel in "${table_paths[@]}"; do
             rclone sync "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --checksum
             rclone check "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}"

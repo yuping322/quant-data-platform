@@ -92,6 +92,13 @@ qdata --root ./data status stock_daily
 qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索引
 ```
 
+### 跨项目准备与按表验收
+
+[跨项目需求清单和补齐顺序](docs/consumer-demand.md) 汇总 14 个项目、70 张表的字段和历史范围。
+用 `python -m scripts.fulla_demand --datasets daily_basic,money_flow` 查影响范围，
+加 `--root "$QDATA_ROOT" --inventory` 核对已发布快照。新增补充源可[按表试采](docs/fulla-trial.md)，
+一次验证多个表及其依赖。历史补采和线上发布分开执行。
+
 ### GitHub FullA 例行
 
 生产入口 [routine-data-update.yml](.github/workflows/routine-data-update.yml) 从固定标签

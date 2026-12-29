@@ -1,12 +1,13 @@
-"""Historical backfill for FullA v2 contracts fixed in PR #3 and PIT industry.
+"""Historical backfill for FullA v2 contracts fixed in PR #3 and current industry observations.
 
 Supports safe, idempotent, key-preserving backfill for:
-- industry (dynamic SW2021 PIT membership with in_date/out_date/is_new)
+- industry (current SW2021 snapshot only; interval reconstruction lives in fulla_history)
 - fina_indicator (enriches missing roe_waa, dt_eps, profit_dedt, ocf_to_profit, turnover cols)
 - financial_balance (enriches missing bonds_payable and contract cols)
 - shareholder_changes (signed change_shares from in_de + direction + avg_price)
 - equity_pledge / stock_pledge_detail (pledge_ratio, total_pledge_ratio, total_shares_pledged, release fields)
 - audit_opinion (announce_date + ann_date across annual reports)
+- daily_basic (opt-in missing daily cross sections, append only)
 """
 
 from __future__ import annotations
@@ -30,11 +31,13 @@ from qdata.providers.tushare import _normalize_fina_indicator, _normalize_financ
 from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_snapshot
 from scripts.fulla_coverage import files_for, read
+from scripts.fulla_daily_basic import backfill_daily_basic
 from scripts.routine_update import refresh_manifest
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 
-ALL_TABLES: tuple[str, ...] = (
+# Keep the original "all" workload bounded. Long daily panels are opt-in.
+DEFAULT_TABLES: tuple[str, ...] = (
     "industry",
     "fina_indicator",
     "financial_balance",
@@ -43,6 +46,8 @@ ALL_TABLES: tuple[str, ...] = (
     "stock_pledge_detail",
     "audit_opinion",
 )
+
+ALL_TABLES = (*DEFAULT_TABLES, "daily_basic")
 
 FINA_ENRICH_COLS: tuple[str, ...] = (
     "roe_waa",
@@ -247,60 +252,42 @@ def backfill_industry(
     *,
     observed: date,
 ) -> dict[str, Any]:
+    """Preserve one observation per (symbol, fetch_date). Never backdate a reconstructed interval."""
+    from scripts.fulla_supplement import normalize_current_industry
+
     existing = read(source, "industry")
     rows_before = len(existing)
     classes = client.call("index_classify", level="L1", src="SW2021")
-    if classes.empty or "index_code" not in classes.columns:
+    if classes.empty or "index_code" not in classes.columns or classes.index_code.isna().any():
         raise ValueError("index_classify returned no SW2021 L1 codes")
-    parts: list[pd.DataFrame] = []
-    for code in sorted(classes["index_code"].astype(str).dropna().unique()):
-        for flag in ("Y", "N"):
-            raw = client.pages("index_member_all", l1_code=code, is_new=flag, limit=2000)
-            if not raw.empty:
-                raw = raw.copy()
-                raw["is_new"] = flag
-                parts.append(raw)
-    if not parts:
-        raise ValueError("index_member_all returned no rows")
-    raw_all = pd.concat(parts, ignore_index=True)
-    df = raw_all.rename(
-        columns={
-            "ts_code": "symbol",
-            "l1_name": "industry_l1",
-            "l2_name": "industry_l2",
-            "l3_name": "industry_l3",
-        }
-    ).copy()
-    df["source"] = "SW"
-    df["_source"] = "tushare.index_member_all"
-    in_dates = pd.to_datetime(df["in_date"].astype("string"), format="mixed", errors="coerce").dt.date
-    is_current = df["is_new"].astype("string").str.strip().str.upper().eq("Y").fillna(False)
-    df["fetch_date"] = in_dates.where(~is_current & in_dates.notna(), observed)
+    parts = []
+    for code in sorted(classes.index_code.unique()):
+        raw = client.pages("index_member_all", l1_code=code, is_new="Y", limit=2000)
+        if raw.empty or ("l1_code" in raw and not raw.l1_code.eq(code).fillna(False).all()):
+            raise ValueError(f"missing or unexpected SW membership for {code}")
+        parts.append(raw)
+    df = normalize_current_industry(pd.concat(parts, ignore_index=True), observed)
     schema = _table_schema("industry")
-    fresh = _cast_to_schema(df, schema)
-    fresh = fresh.dropna(subset=["symbol", "fetch_date"])
+    fresh = _cast_to_schema(df.assign(_source="tushare.index_member_all"), schema)
+    fields = ("in_date", "out_date", "is_new")
+    current_pct = _non_null_pct(fresh, fields)
+    keys = list(DEFAULT_CONTRACTS.get("industry").storage_key)
+    combined = fresh
     if not existing.empty:
         old = _cast_to_schema(existing, schema)
-        combined = pd.concat([old, fresh], ignore_index=True)
-    else:
-        combined = fresh
-    # Prefer rows with populated in_date/out_date for the same (symbol, fetch_date).
-    combined["_has_in"] = combined["in_date"].notna().astype("int64") if "in_date" in combined else 0
-    combined["_has_out"] = combined["out_date"].notna().astype("int64") if "out_date" in combined else 0
-    combined = (
-        combined.sort_values(["symbol", "fetch_date", "_has_in", "_has_out"], kind="mergesort")
-        .drop_duplicates(subset=["symbol", "fetch_date"], keep="last")
-        .drop(columns=["_has_in", "_has_out"])
-        .sort_values(["symbol", "in_date", "fetch_date"], kind="mergesort", na_position="first")
-        .reset_index(drop=True)
-    )
-    if len(combined) < rows_before:
-        raise ValueError(f"industry shrank: {len(combined)} < {rows_before}")
-    if rows_before == 0 and len(combined) < 4000:
-        raise ValueError(f"industry incomplete: {len(combined)} rows")
-    in_pct = _non_null_pct(combined, ("in_date", "out_date", "is_new"))
-    if in_pct["in_date"] <= 95.0:
-        raise ValueError(f"industry in_date coverage too low: {in_pct['in_date']}%")
+        if old[keys].isna().any().any() or old.duplicated(keys).any() or set(existing) - set(schema):
+            raise ValueError("invalid or unsupported legacy industry data")
+        # A same-day retry may fill missing attributes but cannot rewrite a classification.
+        old = old.set_index(keys)
+        update = fresh.set_index(keys)
+        overlap = old.index.intersection(update.index)
+        for col in old.columns.intersection(update.columns).difference(["_source", "source"]):
+            left, right = old.loc[overlap, col], update.loc[overlap, col]
+            if (left.notna() & right.notna() & left.ne(right)).any():
+                raise ValueError(f"conflicting industry observation for {col}")
+        combined = old.combine_first(update).reset_index()
+    combined = combined[[c for c in schema if c in combined]].sort_values(keys).reset_index(drop=True)
+    in_pct = _non_null_pct(combined, fields)
     digest = hashlib.sha256(
         pd.util.hash_pandas_object(combined, index=False).values.tobytes()
     ).hexdigest()[:16]
@@ -315,6 +302,8 @@ def backfill_industry(
         "rows_after": len(combined),
         "added_rows": len(combined) - rows_before,
         "non_null_pct": in_pct,
+        "current_non_null_pct": current_pct,
+        "current_symbols": len(fresh),
         "replaced_files": replaced,
     }
 
@@ -329,60 +318,36 @@ def _enrich_quarterly(
     observed: date,
 ) -> pd.DataFrame:
     """Fill null values on existing rows by key without overwriting non-null values or dropping revisions."""
-    out_schema = dict(schema)
-    for col in existing.columns:
-        if col not in out_schema:
-            out_schema[col] = "string" if existing[col].dtype == object else str(existing[col].dtype)
-    old = _cast_to_schema(existing, schema) if not existing.empty else pd.DataFrame(columns=list(schema))
-    # Preserve any legacy columns absent from contract schema on existing rows.
-    extra_cols = [c for c in existing.columns if c not in old.columns]
-    for col in extra_cols:
-        old[col] = existing[col].values
+    old = _cast_to_schema(existing, schema).reset_index(drop=True)
+    for col in existing.columns.difference(old.columns):
+        old[col] = existing[col].reset_index(drop=True)
     if fetched.empty:
         return old
-    inc = _cast_to_schema(fetched, schema)
-    if "pub_date" in inc.columns:
-        pub = pd.to_datetime(inc["pub_date"].astype("string"), format="mixed", errors="coerce").dt.date
-        inc = inc.loc[pub.isna() | pub.le(observed)].copy()
+
+    # A later filing is another observation, never a source for an earlier revision.
+    inc = _cast_to_schema(fetched, schema).dropna(subset=list(keys)).drop_duplicates()
+    inc = inc.loc[inc.pub_date.between(inc.report_date, observed)].reset_index(drop=True)
     if inc.empty:
         return old
-    if "pub_date" in inc.columns:
-        inc["_pub_sort"] = pd.to_datetime(inc["pub_date"].astype("string"), format="mixed", errors="coerce")
-        inc = inc.sort_values([*keys, "_pub_sort"], kind="mergesort", na_position="first").drop(
-            columns=["_pub_sort"]
-        )
-    inc_dedup = inc.dropna(subset=list(keys)).drop_duplicates(subset=list(keys), keep="last")
     if old.empty:
-        return inc_dedup.reset_index(drop=True)
+        old = inc.iloc[:0].copy()
 
-    # Ensure target enrichment columns exist in old before filling.
+    def identity(frame: pd.DataFrame) -> pd.MultiIndex:
+        key = frame.reindex(columns=list(keys)).astype("string")
+        if "report_type" in key:
+            # Numeric report types in legacy shards can be stored as 1.0 instead of 1.
+            key["report_type"] = key.report_type.str.replace(r"^(\d+)\.0+$", r"\1", regex=True)
+        return pd.MultiIndex.from_frame(key)
+
+    new_keys, old_keys = identity(inc), identity(old)
+    if new_keys.has_duplicates:
+        raise ValueError("Ambiguous same-day financial revisions")
+    lookup = inc.set_axis(new_keys).reindex(old_keys).reset_index(drop=True)
     for col in enrich_cols:
-        if col in inc_dedup.columns and col not in old.columns:
-            old[col] = pd.Series(pd.NA, index=old.index)
-
-    lookup_cols = [c for c in enrich_cols if c in inc_dedup.columns]
-    if lookup_cols:
-        merged_keys = old.loc[:, list(keys)].merge(
-            inc_dedup.loc[:, [*keys, *lookup_cols]],
-            on=list(keys),
-            how="left",
-        )
-        for col in lookup_cols:
-            old[col] = old[col].where(old[col].notna(), merged_keys[col].to_numpy())
-
-    # Append genuinely new keys not yet present in existing history.
-    old_idx = pd.MultiIndex.from_frame(old.loc[:, list(keys)].astype("string"))
-    inc_idx = pd.MultiIndex.from_frame(inc_dedup.loc[:, list(keys)].astype("string"))
-    new_rows = inc_dedup.loc[~inc_idx.isin(old_idx)].copy()
-    if not new_rows.empty:
-        for col in extra_cols:
-            if col not in new_rows.columns:
-                new_rows[col] = pd.NA
-        cols = old.columns.intersection(new_rows.columns).tolist()
-        result = pd.concat([old, new_rows[cols]], ignore_index=True)
-    else:
-        result = old
-    return result.reset_index(drop=True)
+        if col in lookup:
+            old[col] = old[col].fillna(lookup[col]) if col in old else lookup[col]
+    additions = inc.loc[~new_keys.isin(old_keys)]
+    return pd.concat([old, additions], ignore_index=True) if not additions.empty else old
 
 
 def backfill_fina_indicator(
@@ -406,7 +371,7 @@ def backfill_fina_indicator(
     combined = _enrich_quarterly(
         existing,
         fetched,
-        keys=("symbol", "report_date"),
+        keys=DEFAULT_CONTRACTS.get("fina_indicator").storage_key,
         enrich_cols=FINA_ENRICH_COLS,
         schema=schema,
         observed=observed,
@@ -451,7 +416,7 @@ def backfill_financial_balance(
     combined = _enrich_quarterly(
         existing,
         fetched,
-        keys=("symbol", "report_date", "report_type"),
+        keys=DEFAULT_CONTRACTS.get("financial_balance").storage_key,
         enrich_cols=enrich_cols,
         schema=schema,
         observed=observed,
@@ -754,9 +719,9 @@ def backfill_audit_opinion(
 
 
 def _parse_tables(raw: str) -> list[str]:
-    if not raw or raw.strip().lower() == "all":
-        return list(ALL_TABLES)
-    chosen = [t.strip() for t in raw.split(",") if t.strip()]
+    if raw.strip().lower() == "all":
+        return list(DEFAULT_TABLES)
+    chosen = list(dict.fromkeys(t.strip() for t in raw.split(",")))
     unknown = [t for t in chosen if t not in ALL_TABLES]
     if unknown:
         raise ValueError(f"Unsupported backfill tables: {unknown}; allowed={ALL_TABLES}")
@@ -779,6 +744,8 @@ def run_backfill(
     if not base_sid:
         raise ValueError("Missing active baseline snapshot")
 
+    if not tables or set(tables) - set(ALL_TABLES) or not 1 <= start_year <= end_year <= observed.year:
+        raise ValueError("Invalid backfill selection or year range")
     results: list[dict[str, Any]] = []
     if "industry" in tables:
         results.append(backfill_industry(source, client, observed=observed))
@@ -828,6 +795,14 @@ def run_backfill(
     replaced_table_paths = sorted({r["table_path"] for r in results})
     replaced_files = sorted({p for r in results for p in r.get("replaced_files", [])})
 
+    appended_table_paths = []
+    if "daily_basic" in tables:
+        panel = backfill_daily_basic(
+            source, client, start_year=start_year, end_year=end_year, observed=observed
+        )
+        results.append(panel)
+        appended_table_paths.append(panel["table_path"])
+
     new_sid = fulla_snapshot.build(
         root, source, minimum=minimum_tables, allow_replace=set(replaced_tables)
     )
@@ -841,6 +816,17 @@ def run_backfill(
         q = ro.query(DataQuery(name, columns=(), all_revisions=True))
         if q.status != ResultStatus.COMPLETE:
             raise ValueError(f"Readback failed for {name}: {q.status}")
+
+    if appended_table_paths:
+        latest = panel["latest"]
+        q = ro.query(DataQuery("daily_basic", start=latest, end=latest, columns=("date", "turnover_rate_f")))
+        if (
+            q.status != ResultStatus.COMPLETE
+            or q.data.empty
+            or not q.data.turnover_rate_f.notna().any()
+            or verification["by_table"]["daily_basic"] != panel["rows_after"]
+        ):
+            raise ValueError("Readback failed for daily_basic")
 
     # Update manifest.json while preserving routine metadata and updating row counts.
     manifest_path = root / "manifest.json"
@@ -856,6 +842,9 @@ def run_backfill(
         for tname, count in verification["by_table"].items():
             entry = dict(cov.get(tname) or {})
             entry["rows"] = count
+            if tname == "daily_basic" and appended_table_paths:
+                entry["latest"] = panel["latest"]
+                entry.setdefault("state", "cached")
             cov[tname] = entry
         routine["coverage"] = cov
         updated_manifest["routine"] = routine
@@ -871,6 +860,7 @@ def run_backfill(
         "end_year": end_year,
         "observed": observed.isoformat(),
         "replaced_tables": replaced_tables,
+        "appended_table_paths": appended_table_paths,
         "replaced_table_paths": replaced_table_paths,
         "replaced_files": replaced_files,
         "verification": {

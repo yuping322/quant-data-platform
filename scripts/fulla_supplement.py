@@ -123,6 +123,39 @@ def normalized(raw, mapping):
     return frame
 
 
+def normalize_daily_basic(raw):
+    """Common FullA units for supplements and historical fills. Market values stay in 万元."""
+    frame = normalized(raw, {"float_share": "circulating_shares"})
+    for col in ("turnover_rate", "turnover_rate_f"):
+        if col in frame:
+            frame[col] = pd.to_numeric(frame[col], errors="raise") / 100
+    return frame
+
+
+def normalize_current_industry(raw, observed):
+    """One current SW observation per A share, with effective dates kept separately."""
+    from qdata.time_utils import parse_date_series
+
+    data = normalized(raw, {"l1_name": "industry_l1", "l2_name": "industry_l2", "l3_name": "industry_l3"})
+    data = data.loc[data.symbol.astype("string").str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False)].copy()
+    if "is_new" in data and not data.is_new.eq("Y").fillna(False).all():
+        raise ValueError("unexpected retired industry membership")
+    missing = data.industry_l1.astype("string").fillna("").str.strip().eq("")
+    if len(data) < 4000 or data.symbol.duplicated().any() or missing.any():
+        raise ValueError("incomplete or ambiguous industry universe")
+    for col in ("in_date", "out_date"):
+        if col in data:
+            dates = data[col].replace(r"^\s*$", pd.NA, regex=True)
+            data[col] = parse_date_series(dates, errors="raise")
+    if "in_date" not in data or data.in_date.notna().mean() <= 0.95:
+        raise ValueError("industry in_date coverage too low")
+    if data.in_date.gt(pd.Timestamp(observed)).any() or (
+        "out_date" in data and data.out_date.lt(pd.Timestamp(observed)).any()
+    ):
+        raise ValueError("inactive industry membership")
+    return data.assign(source="SW", is_new="Y", fetch_date=observed)
+
+
 def concat(parts):
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
@@ -316,11 +349,9 @@ class Refresh:
             ), "shibor"
         if name == "industry":
             data = self.call("index_member_all", is_new="Y")
-            if len(data) < 4000 or len(data) >= 10000:
+            if len(data) >= 10000:
                 raise ValueError("incomplete industry universe")
-            return normalized(
-                data, {"l1_name": "industry_l1", "l2_name": "industry_l2", "l3_name": "industry_l3"}
-            ).assign(source="SW", fetch_date=self.observed), "index_member_all"
+            return normalize_current_industry(data, self.observed), "index_member_all"
         if name == "stock_info":
             data = self.pages("stock_basic", list_status="L")
             if len(data) < 4000:
@@ -371,7 +402,7 @@ class Refresh:
         if name == "shareholder":
             raw = self.pages("stk_holdernumber", **self.window)
             return normalized(
-                raw, {"end_date": "report_date", "holder_num": "num_shareholders"}
+                raw, {"end_date": "report_date", "ann_date": "pub_date", "holder_num": "num_shareholders"}
             ), "stk_holdernumber"
         if name == "restricted_release":
             data = normalized(self.pages("share_float", **self.window), {"float_date": "release_date"})
@@ -471,7 +502,7 @@ class Refresh:
 
     def cross_section(self, name):
         endpoints = {
-            "daily_basic": ("daily_basic", {"float_share": "circulating_shares"}),
+            "daily_basic": ("daily_basic", {}),
             "call_auction": ("stk_auction_o", {"vol": "volume", "close": "price"}),
             "st_history": ("stock_st", {"type": "st_type"}),
             "stock_suspend": ("suspend_d", {}),
@@ -536,11 +567,9 @@ class Refresh:
             raw = self.batches(api)
         if raw.empty:
             return raw, api
-        f = normalized(raw, mapping)
         if name == "daily_basic":
-            for col in ("turnover_rate", "turnover_rate_f"):
-                if col in f:
-                    f[col] = f[col] / 100
+            return normalize_daily_basic(raw), api
+        f = normalized(raw, mapping)
         if name == "option_daily":
             f = f.rename(columns={"symbol": "ts_code"})
         if name == "call_auction":
@@ -584,7 +613,65 @@ def planned(mode):
     )
 
 
-def update(source, end, mode, observed, call=None, budget=None, priority=()):
+# Only for explicitly scoped trials. Primary feeds and disclosure parents
+# are sample inputs, never extra live calls. The routine schedule is unchanged.
+TRIAL_PARENTS = {
+    **{view: (source,) for view, source in STATEMENTS.items()},
+    "index_components": ("index_weight",),
+    "index_valuation": ("index_daily_basic",),
+    **{f"index_{freq}": ("index_daily",) for freq in ("spot", "weekly", "monthly")},
+    **{f"stock_{freq}": ("stock_daily",) for freq in ("weekly", "monthly")},
+    "market_spot": ("stock_daily", "stock_valuation"),
+    **dict.fromkeys(("limit_stats", "limit_down_pool", "limit_up_pool"), ("limit_data",)),
+    **dict.fromkeys(("macro_series", "macro_indicator"), (*PERIODS, "shibor_rate")),
+    "etf_nav_premium": ("etf_hist",),
+    "etf_share_flow": ("etf_hist",),
+    "share_structure": ("stock_valuation",),
+    "block_deal_summary": ("block_trade", "stock_daily"),
+    "option_stats": ("option_list", "option_daily"),
+    "institution_holdings": ("fund_portfolio",),
+    "fund_portfolio": ("fund_list",),
+    "audit_opinion": ("stock_info",),
+    "theme_meta": ("concept_list",),
+    "theme_stock": ("concept_member",),
+    "concept_member": ("concept_list",),
+    "news_sentiment_daily": ("stock_news",),
+    "industry_news_sentiment": ("stock_news", "industry"),
+    "concept_sentiment": ("stock_news", "news_flash", "news_raw", "concept_member"),
+    "stock_minute": ("index_weight", "stock_suspend"),
+    "index_minute": ("index_weight",),
+    "call_auction": ("index_weight", "stock_suspend", "stock_daily"),
+}
+
+
+def trial_plan(datasets):
+    """Resolve a nonempty list of supplements, including archived inputs, parents first."""
+    from graphlib import TopologicalSorter
+
+    if not isinstance(datasets, (tuple, list)) or not datasets or not all(datasets):
+        raise ValueError("Expected nonempty FullA supplement names")
+    unsupported = set(datasets) - set(planned("weekly"))
+    if unsupported:
+        raise ValueError(f"Unknown or unsupported FullA supplements: {sorted(unsupported)}")
+    graph = {}
+    queue = list(reversed(datasets))
+    while queue:
+        name = queue.pop()
+        if name not in graph:
+            graph[name] = TRIAL_PARENTS.get(name, ())
+            queue.extend(reversed(graph[name]))
+    return list(TopologicalSorter(graph).static_order())
+
+
+def update(source, end, mode, observed, call=None, budget=None, priority=(), *, datasets=None):
+    names = planned(mode)
+    if datasets is not None:
+        if mode not in {"weekly", "monthly"} or priority:
+            raise ValueError("Scoped trials require weekly or monthly mode without retry priority")
+        from scripts.fulla_requirements import projections
+
+        names = [name for name in trial_plan(datasets) if name in names]
+        _, demand = projections()
     if budget is None:
         budget = 2100 if mode == "monthly" else 1200
     if call is None:
@@ -597,7 +684,6 @@ def update(source, end, mode, observed, call=None, budget=None, priority=()):
         return call(*args, **kwargs)
 
     fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], bounded)
-    names = planned(mode)
     if priority:
         # Keep dependencies before views even when resuming a timed-out batch.
         deps = {
@@ -621,6 +707,14 @@ def update(source, end, mode, observed, call=None, budget=None, priority=()):
         try:
             frame, origin = fetch.inputs(name)
             report = append(source, name, frame, origin)
+            if datasets is not None and name in demand and not frame.empty:
+                # Count only the actual provider response, before historical rows can mask a regression.
+                fields = demand[name]["fields"]
+                report["sample_fields"] = {
+                    "rows": len(frame),
+                    "absent": sorted(set(fields) - set(frame)),
+                    "non_null": {f: int(frame[f].count()) for f in fields if f in frame},
+                }
             if "coverage" in frame.attrs:
                 report.update(frame.attrs["coverage"])
                 if report["missing_codes"] or report.get("missing_by_day"):

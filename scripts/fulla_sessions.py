@@ -168,6 +168,9 @@ def write_shard(directory, sample, day, frame):
     frame["date"] = pd.Timestamp(day)
     frame["_source"] = "tushare"
     schema = pq.read_schema(sample).remove_metadata()
+    # Older FullA samples predate this column. Extend only the new shard.
+    if name == "money_flow" and "net_mf_volume_shares" not in schema.names:
+        schema = schema.append(pa.field("net_mf_volume_shares", pa.float64()))
     columns = {}
     for field in schema:
         values = frame.get(field.name)
@@ -242,7 +245,11 @@ def transform(name, raw, day, fetch):
     elif name == "stk_limit_price":
         f = f.rename(columns={"up_limit": "limit_up_price", "down_limit": "limit_down_price"})
     elif name == "money_flow":
+        from qdata.providers.tushare import net_mf_volume_shares
+
         f["net_inflow"] = f.net_mf_amount * 10000
+        if "net_mf_vol" in f:
+            f["net_mf_volume_shares"] = net_mf_volume_shares(f.net_mf_vol)
         total = 0
         for tag, role in zip(
             ["sm", "md", "lg", "elg"], ["small", "medium", "large", "super_large"], strict=True

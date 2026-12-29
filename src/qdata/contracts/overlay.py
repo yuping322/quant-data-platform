@@ -43,6 +43,16 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "description": "Physical adjustment of the stored row; canonical rows are 'none'",
         },
     },
+    "daily_basic": {
+        "turnover_rate": {"unit": "ratio", "description": "Ordinary turnover as a fraction"},
+        "turnover_rate_f": {"unit": "ratio", "description": "Free-float turnover as a fraction"},
+        "circ_mv": {"unit": "10k_CNY", "currency": CNY, "description": "Circulating market cap in 万元"},
+        "total_mv": {"unit": "10k_CNY", "currency": CNY, "description": "Total market cap in 万元"},
+        "total_share": {"unit": "10k_shares", "description": "Total shares outstanding in 万股"},
+        "circulating_shares": {"unit": "10k_shares", "description": "Circulating shares in 万股"},
+        "free_share": {"unit": "10k_shares", "description": "Free-float shares in 万股"},
+        "pb": {"unit": "ratio", "description": "Price / book"},
+    },
     "stock_valuation": {
         "symbol": {"description": "Exchange-local instrument code as published by the source"},
         "date": {"description": "Valuation as of this trading day"},
@@ -174,6 +184,10 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "symbol": {"description": "Exchange-local instrument code"},
         "date": {"description": "Trading day"},
         "net_inflow": {"unit": "currency", "currency": CNY, "description": "Total net inflow in yuan"},
+        "net_mf_volume_shares": {
+            "unit": "shares",
+            "description": "Signed net inflow volume reported by the provider, in shares",
+        },
         "super_large_net_inflow": {
             "unit": "currency", "currency": CNY, "description": "Super-large order net inflow",
         },
@@ -213,6 +227,20 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "close": {"unit": "price", "currency": CNY, "description": "Closing price"},
         "volume": {"unit": "shares", "description": "Traded shares, not lots"},
         "amount": {"unit": "currency", "currency": CNY, "description": "Turnover in yuan"},
+    },
+    "etf_list": {
+        "delist_date": {"description": "Exchange delisting date if provided, distinct from maturity"},
+    },
+    "analyst_forecast": {
+        "report_date": {"description": "FullA observation date, not an analyst publication time"},
+        "forecast_year": {"description": "Fiscal year to which the EPS estimate applies"},
+    },
+    **{
+        table: {
+            "report_date": {"description": "Date to which the shareholder observation refers"},
+            "pub_date": {"description": "Actual disclosure date, without an intraday timestamp"},
+        }
+        for table in ("shareholder", "top_shareholders", "top10_float_shareholders")
     },
     "margin_trading": {
         "symbol": {"description": "Exchange-local instrument code"},

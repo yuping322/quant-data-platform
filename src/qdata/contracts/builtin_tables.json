@@ -51,6 +51,7 @@
     "schema": {
       "symbol": "string",
       "report_date": "date",
+      "forecast_year": "int64",
       "eps_mean": "float64",
       "num_analysts": "int64",
       "_source": "string"
@@ -837,6 +838,7 @@
       "management": "string",
       "custodian": "string",
       "listing_date": "date",
+      "delist_date": "date",
       "fetch_date": "date",
       "_source": "string"
     },
@@ -2080,6 +2082,7 @@
       "symbol": "string",
       "date": "date",
       "net_inflow": "float64",
+      "net_mf_volume_shares": "float64",
       "super_large_net_inflow": "float64",
       "large_net_inflow": "float64",
       "medium_net_inflow": "float64",
@@ -2556,6 +2559,7 @@
     "schema": {
       "symbol": "string",
       "report_date": "date",
+      "pub_date": "date",
       "num_shareholders": "float64",
       "num_shareholders_change": "float64",
       "num_shareholders_change_pct": "float64",
@@ -3041,6 +3045,7 @@
     "schema": {
       "symbol": "string",
       "report_date": "date",
+      "pub_date": "date",
       "rank": "int64",
       "shareholder_name": "string",
       "holding_shares": "float64",
@@ -3066,6 +3071,7 @@
     "schema": {
       "symbol": "string",
       "report_date": "date",
+      "pub_date": "date",
       "rank": "int64",
       "shareholder_name": "string",
       "holding_shares": "float64",

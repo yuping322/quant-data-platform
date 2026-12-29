@@ -8,7 +8,7 @@ Key invariants:
   * ``stock_valuation``: ``total_mv`` / ``circ_mv`` (万元) * 10000 -> CNY,
     ``total_share`` / ``float_share`` (万股) * 10000 -> shares,
     ``turnover_rate`` (%) / 100 -> ratio
-  * ``money_flow``: net inflow amounts (万元) * 10000 -> CNY
+  * ``money_flow``: net inflow amounts (万元) * 10000 -> CNY, net volume (手) * 100 -> shares
   * ``block_trade``: ``vol`` (万股) * 10000 -> shares, ``amount`` (万元) * 10000 -> CNY
 - Strict PIT disclosure dates: financials map ``pub_date`` from ``f_ann_date`` / ``ann_date``,
   never from ``end_date`` (period end).
@@ -350,12 +350,19 @@ def _normalize_stk_limit(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def net_mf_volume_shares(lots: pd.Series) -> pd.Series:
+    """Convert signed moneyflow volume once. No side-bucket estimates for missing observations."""
+    return pd.to_numeric(lots, errors="raise") * 100.0
+
+
 def _normalize_money_flow(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame()
     out["symbol"] = df["ts_code"].astype(str)
     out["date"] = _iso_date_series(df["trade_date"])
     if "net_mf_amount" in df.columns:
         out["net_inflow"] = _num(df, "net_mf_amount") * 10_000.0
+    if "net_mf_vol" in df.columns:
+        out["net_mf_volume_shares"] = net_mf_volume_shares(df["net_mf_vol"])
     for prefix, dst in (
         ("elg", "super_large_net_inflow"),
         ("lg", "large_net_inflow"),

@@ -32,6 +32,29 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def partition_stats(path: Path, fields=None):
+    """Count physical values using row-group statistics, projecting only when unavailable."""
+    pf = pq.ParquetFile(path)
+    present = set(pf.schema_arrow.names)
+    if fields is None:
+        fields = present
+    counts = {}
+    for field in sorted(present.intersection(fields)):
+        index = pf.schema_arrow.get_field_index(field)
+        counts[field] = 0
+        for group in range(pf.num_row_groups):
+            column = pf.metadata.row_group(group).column(index)
+            if column.path_in_schema != field:
+                raise ValueError("Expected flat FullA columns")
+            stats = column.statistics
+            if stats is None or not stats.has_null_count:
+                values = pf.read_row_group(group, columns=[field]).column(0)
+                counts[field] += len(values) - values.null_count
+            else:
+                counts[field] += column.num_values - stats.null_count
+    return {"rows": pf.metadata.num_rows, "non_null": counts, "absent": sorted(set(fields) - present)}
+
+
 def inventory(source: Path) -> tuple[dict[str, list[str]], dict[str, str], dict[str, int]]:
     groups: dict[str, list[str]] = defaultdict(list)
     hashes: dict[str, str] = {}
@@ -158,14 +181,31 @@ def build(
                     "dataset": name,
                     "partition_value": year,
                     "version_id": result["version_id"],
-                    "path": result["path"],
+                    "path": Path(result["path"]).resolve().relative_to(root.resolve()).as_posix(),
                 }
             )
         if total != counts[name]:
             raise ValueError(f"Row mismatch for {name}")
     db.close()
+    # Key counts by immutable version path, so adding a consumer is a manifest-only operation.
+    # A legacy parent has no counts. Bootstrap it once, then read only changed Parquet footers.
+    previous = base.get("metadata", {}).get("field_counts", {})
+    field_counts = {}
+    for part in parts:
+        path = part["path"]
+        folder = root / path
+        if not folder.resolve().is_relative_to((root / "canonical").resolve()):
+            raise ValueError("Non-portable partition")
+        field_counts[path] = previous.get(path) or partition_stats(folder / "data.parquet")
     return service.catalog.create_snapshot(
-        parts, metadata={"fulla_files": hashes, "rows": counts, "source": "FullA", "granularity": "year"}
+        parts,
+        metadata={
+            "fulla_files": hashes,
+            "rows": counts,
+            "source": "FullA",
+            "granularity": "year",
+            "field_counts": field_counts,
+        },
     )
 
 

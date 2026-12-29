@@ -14,6 +14,8 @@ from qdata.storage._parquet import write_atomic_parquet
 from scripts.fulla_sessions import APIS
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS
 
+SHAREHOLDER_DISCLOSURES = {"shareholder", "top_shareholders", "top10_float_shareholders"}
+
 
 def files_for(source: Path, name: str) -> list[Path]:
     return sorted([*source.glob(f"*/{name}.parquet"), *source.glob(f"*/{name}/*.parquet")])
@@ -55,8 +57,6 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         schema["_source"] = "string"
     if name == "index_minute":
         schema["_source"] = "string"
-    if name == "analyst_forecast":
-        schema.update(forecast_year="int64")
     if name in ("audit_opinion", "fund_portfolio", "revenue_composition", "institution_holdings"):
         schema.update(ann_date="date", fetch_date="date")
     data = frame[[c for c in frame if c in schema]].copy()
@@ -84,6 +84,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         raise ValueError("invalid opening match")
     if data[keys].isna().any().any():
         raise ValueError("null key")
+    if name in SHAREHOLDER_DISCLOSURES and data.pub_date.lt(data.report_date).any():
+        raise ValueError("shareholder disclosure predates report")
     metrics = [
         c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date")
     ]
@@ -108,7 +110,27 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         # Never overlay minutes from different closing-auction conventions.
         # Both minute adapters validate whole sessions before appending.
         identity = [k for k in keys if k != "time"] if name in ("stock_minute", "index_minute") else keys
-        known = read(source, name, identity).drop_duplicates()
+        if name in SHAREHOLDER_DISCLOSURES:
+            # Old files carry no disclosure date and cannot establish any dated key.
+            # Leave them untouched and accept the first verifiable disclosure on replay.
+            dated = [
+                pd.read_parquet(path, columns=identity)
+                for path in previous
+                if "pub_date" in pq.read_schema(path).names
+            ]
+            known = pd.concat(dated, ignore_index=True) if dated else pd.DataFrame(columns=identity)
+        elif name == "daily_basic":
+            # Bound memory after a multi-year backfill. Filter only native date columns.
+            import pyarrow as pa
+
+            window = [("date", ">=", data.date.min()), ("date", "<=", data.date.max())]
+            slices = []
+            for path in previous:
+                filters = window if pa.types.is_date(pq.read_schema(path).field("date").type) else None
+                slices.append(pd.read_parquet(path, columns=identity, filters=filters))
+            known = pd.concat(slices, ignore_index=True)
+        else:
+            known = read(source, name, identity).drop_duplicates()
         data = data.loc[~keys_for(data, identity).isin(keys_for(known, identity))]
     ambiguous = data.duplicated(keys, keep=False)
     rejected = int(ambiguous.sum())

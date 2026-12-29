@@ -48,68 +48,73 @@ def test_industry_contract_backfill_and_news_views_pit(tmp_path: Path) -> None:
 
     source = tmp_path / "market_data"
     (source / "meta").mkdir(parents=True)
-    # Existing static snapshot without in_date/out_date.
     pd.DataFrame(
         {
-            "symbol": ["000001.SZ"],
-            "industry_l1": ["银行"],
-            "industry_l2": ["股份制银行"],
-            "industry_l3": ["股份制银行Ⅲ"],
-            "source": ["SW"],
-            "fetch_date": [date(2026, 12, 28)],
+            "symbol": [f"{i:06}.SZ" for i in range(1, 501)],
+            "industry_l1": "原分类",
+            "fetch_date": date(2026, 12, 27),
         }
     ).to_parquet(source / "meta/industry.parquet")
 
-    def member_resp(*, l1_code: str, is_new: str, **_: Any) -> pd.DataFrame:
-        if l1_code == "801780.SI" and is_new == "Y":
-            return pd.DataFrame(
-                {
-                    "ts_code": ["000001.SZ"],
-                    "l1_name": ["银行"],
-                    "l2_name": ["股份制银行"],
-                    "l3_name": ["股份制银行Ⅲ"],
-                    "in_date": ["20200101"],
-                    "out_date": [None],
-                }
-            )
-        if l1_code == "801790.SI" and is_new == "N":
-            return pd.DataFrame(
-                {
-                    "ts_code": ["000001.SZ"],
-                    "l1_name": ["非银金融"],
-                    "l2_name": ["多元金融"],
-                    "l3_name": ["多元金融Ⅲ"],
-                    "in_date": ["20150101"],
-                    "out_date": ["20200101"],
-                }
-            )
-        return pd.DataFrame()
-
-    client = FakeBackfillClient(
+    current = pd.DataFrame(
         {
-            "index_classify": pd.DataFrame({"index_code": ["801780.SI", "801790.SI"]}),
-            "index_member_all": member_resp,
+            "ts_code": [f"{i:06}.SZ" for i in range(1, 4001)],
+            "l1_name": "银行",
+            "in_date": "20200101",
+            "out_date": "20261229",
         }
     )
-    res = bf.backfill_industry(source, client, observed=date(2026, 12, 28))
-    assert res["status"] == "ok"
-    assert res["rows_before"] == 1
-    assert res["rows_after"] == 2
-    assert res["non_null_pct"]["in_date"] == 100.0
+    client = FakeBackfillClient(
+        {
+            "index_classify": pd.DataFrame({"index_code": ["801780.SI"]}),
+            "index_member_all": current,
+        }
+    )
+    observed = date(2026, 12, 28)
+    res = bf.backfill_industry(source, client, observed=observed)
+    assert client.calls[-1][1]["is_new"] == "Y"
+    assert res["rows_before"] == 500 and res["rows_after"] == 4500
+    assert res["current_non_null_pct"]["in_date"] == 100.0
+    assert res["non_null_pct"]["in_date"] == 88.89
     assert "meta/industry.parquet" in res["replaced_files"]
-
-    # fulla_news_views._industries must resolve PIT membership 1:1 without duplicate-key errors.
+    assert bf.backfill_industry(source, client, observed=observed)["added_rows"] == 0
+    assert set(cov.read(source, "industry").fetch_date) == {date(2026, 12, 27), observed}
     daily_news = pd.DataFrame(
         {
-            "symbol": ["000001.SZ", "000001.SZ"],
-            "date": ["2018-06-01", "2025-06-01"],
-            "sentiment_mean": [0.2, 0.5],
-            "news_volume": [3, 5],
+            "symbol": "000001.SZ",
+            "date": ["2025-06-01", "2026-12-27", "2026-12-28", "2026-12-29", "2026-12-30"],
+            "sentiment_mean": 0.5,
+            "news_volume": 3,
         }
     )
     ind_view = news_views._industries(source, daily_news).set_index("date")
-    assert ind_view.loc["2018-06-01", "industry"] == "非银金融"
-    assert ind_view.loc["2025-06-01", "industry"] == "银行"
+    assert ind_view.industry.to_dict() == {
+        "2026-12-27": "原分类", "2026-12-28": "银行", "2026-12-29": "银行"
+    }
+    current.loc[0, "l1_name"] = "冲突"
+    with pytest.raises(ValueError, match="conflicting industry"):
+        bf.backfill_industry(source, client, observed=observed)
+    current.loc[0, "ts_code"] = current.loc[1, "ts_code"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        bf.backfill_industry(source, client, observed=observed)
+
+
+def test_industry_guards_apply_to_new_cross_section_only():
+    from scripts.fulla_supplement import normalize_current_industry
+
+    day = date(2026, 12, 28)
+    raw = pd.DataFrame(
+        {"ts_code": [f"{i:06}.SZ" for i in range(4000)], "l1_name": "银行", "in_date": "20200101"}
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        normalize_current_industry(raw.iloc[:-1], day)
+    with pytest.raises(ValueError, match="retired"):
+        normalize_current_industry(raw.assign(is_new="N"), day)
+    with pytest.raises(ValueError, match="inactive"):
+        normalize_current_industry(raw.assign(out_date="20261227"), day)
+    raw.loc[:199, "in_date"] = None
+    with pytest.raises(ValueError, match="in_date coverage"):
+        normalize_current_industry(raw, day)
 
 
 def test_backfill_fina_indicator_and_financial_balance_enrich_without_dropping(tmp_path: Path) -> None:
@@ -175,10 +180,14 @@ def test_backfill_fina_indicator_and_financial_balance_enrich_without_dropping(t
     fi = cov.read(source, "fina_indicator")
     s1 = fi.loc[fi["symbol"] == "000001.SZ"].sort_values("pub_date")
     assert s1["roe"].tolist() == pytest.approx([10.5, 11.0])
-    assert s1["roe_waa"].tolist() == pytest.approx([12.3, 12.3])
-    assert s1["dt_eps"].tolist() == pytest.approx([1.45, 1.45])
-    assert s1["profit_dedt"].tolist() == pytest.approx([500.0, 500.0])
-    assert s1["ocf_to_profit"].tolist() == pytest.approx([110.0, 110.0])
+    for field, value in {
+        "roe_waa": 12.3,
+        "dt_eps": 1.45,
+        "profit_dedt": 500.0,
+        "ocf_to_profit": 110.0,
+    }.items():
+        assert pd.isna(s1[field].iloc[0])  # March cannot see the April revision.
+        assert s1[field].iloc[1] == pytest.approx(value)
 
     fb_res = bf.backfill_financial_balance(
         source, client, start_year=2024, end_year=2024, observed=date(2026, 12, 28)
@@ -410,3 +419,48 @@ def test_fulla_backfill_workflow_safety_and_shell_syntax() -> None:
         for step in job["steps"]:
             if "run" in step:
                 subprocess.run(["bash", "-n"], input=step["run"], check=True, text=True)
+
+
+def test_backfill_keeps_distinct_filing_dates_and_rejects_ambiguous_revisions(tmp_path):
+    source = tmp_path / "market_data"
+    folder = source / "quarterly/financial_balance"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "symbol": "000001.SZ",
+                "report_date": "2025-12-31",
+                "report_type": 1.0,
+                "pub_date": "2026-03-01",
+                "total_assets": 100.0,
+            }
+        ]
+    ).to_parquet(folder / "base.parquet")
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * 5,
+            "end_date": "20251231",
+            "report_type": "1",
+            "ann_date": ["20260301", "20260401", "20260501", None, "20251230"],
+            "total_assets": [100, 200, 300, 99, 50],
+            "bond_payable": [5, 7, 8, 9, 10],
+        }
+    )
+
+    def backfill(rows):
+        return bf.backfill_financial_balance(
+            source,
+            FakeBackfillClient({"balancesheet_vip": rows}),
+            start_year=2025,
+            end_year=2025,
+            observed=date(2026, 4, 30),
+        )
+
+    assert backfill(raw)["added_rows"] == 1
+    assert backfill(raw)["added_rows"] == 0
+    saved = cov.read(source, "financial_balance").sort_values("pub_date")
+    assert saved.bonds_payable.tolist() == [5, 7]
+    assert saved.total_assets.tolist() == [100, 200]
+    with pytest.raises(ValueError, match="Ambiguous"):
+        backfill(pd.concat([raw, raw.iloc[:1].assign(bond_payable=80)]))
+    pd.testing.assert_frame_equal(saved, cov.read(source, "financial_balance").sort_values("pub_date"))

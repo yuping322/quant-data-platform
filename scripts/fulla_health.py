@@ -195,4 +195,9 @@ def inspect_published(lake, doc):
     print("Tables in published snapshot", len(tables))
     print("Absent from published snapshot", len(missing), ", ".join(missing))
     report = json.loads(subprocess.check_output(["rclone", "cat", lake + "/manifest.json"], timeout=120))
+    # Reuse the existing two manifests. This advisory inventory never fetches more data.
+    from scripts.fulla_demand import audit, plan, summary
+
+    demand = audit(plan(), doc, report)
+    print("\n".join(summary(demand)))
     check_receipt(doc, report)
