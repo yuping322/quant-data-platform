@@ -51,8 +51,8 @@ python -m scripts.fulla_demand --root "$QDATA_ROOT" --projects short-alpha-admis
 | 输入 | 检查重点 |
 |---|---|
 | 每日指标、期权 | 检查最早可用日期和交易日空洞。期权统计依赖历史合约、日行情和标的范围，不能用近期 PCR 代填 |
-| 财报 | 按披露版本区分同比和扣非金额。回补支持财务指标和资产负债表。利润表字段仍需同口径来源 |
-| 行业、股东 | 保存真实观测日和有效区间。独立历史修订仅覆盖申万一级。缺披露日的股东记录不能用于时点查询 |
+| 财报 | 按披露版本区分同比和扣非金额。回补支持财务指标、资产负债表、利润表和现金流量表。同比与扣非金额仍需同口径来源 |
+| 行业、股东 | 保存真实观测日和有效区间。独立历史修订区分申万一级与二级。缺披露日的股东记录不能用于时点查询 |
 | 回购、审计、宏观 | 核实计划身份和更正、审计样本范围、国债市场及期限。不得把样本未出现解释为无事件 |
 | 其他 | 指数权重生效日无法替代调整公告。开盘前外盘数据和分析师发布版本要核实时间、授权范围和证券映射 |
 
@@ -73,7 +73,31 @@ python -m scripts.fulla_demand --root "$QDATA_ROOT" --projects short-alpha-admis
    python -m pytest -q tests/test_fulla_demand.py tests/test_consumer_fields.py tests/test_consumer_replay.py tests/test_fulla_daily_basic.py tests/test_fulla_targeted_trial.py tests/test_fulla_backfill.py tests/test_fulla_snapshot.py
    ```
 
-2. 补充源走[按表试采](fulla-trial.md)。以 `shareholder,option_stats` 为例，一次试采共用日历和日线参考日。查看 `trial.json` 中的 `sample_fields`，它只统计本次响应，避免旧记录掩盖新接口缺列。主行情走[主行情回放](../.github/workflows/verify-fulla-feeds.yml)，基础财报用完整试采。
+2. 补充源走[按表试采](fulla-trial.md)。以 `shareholder,option_stats` 为例，一次试采共用日历和日线参考日。查看 `trial.json` 中的 `sample_fields`，它只统计本次响应，避免旧记录掩盖新接口缺列。主行情走[主行情回放](../.github/workflows/verify-fulla-feeds.yml)，基础财报可按公告日单独试采。
 3. 需要多年每日指标时，在 [FullA Historical Backfill](../.github/workflows/fulla-backfill.yml) 显式选择 `tables=daily_basic`，组合需求从 2021 年起，旧库迁移从 2016 年起。可与其他支持表名用逗号合并，`all` 保留原来七张表。默认 `dry_run=true`，在临时目录验收。命令行脚本会写入指定目录，只在可丢弃副本运行。
 4. 每日指标回补只对已有 `stock_daily` 的日期取数。每个交易日至少 98% 的参考股票应有两种非负换手率和正流通市值，并且当日有 PB 样本。阈值用于发现截断，允许两路证券范围略有差异。已满足的交易日跳过，其他日期分页、去重、按月暂存，只追加未见的股票和日期。检查 `sessions`、`fetched_sessions`、`added_rows` 与各列非空率。另对照日历检查参考行情自身的缺日。
 5. 财报按包括披露日的完整存储键补空，后续更正保留为新版本。行业主库只补当前观察，按[独立修订流程](fulla-history.md)核对有效区间。合并代码不会改动生产固定标签、下游依赖或 Drive 上的 `CURRENT`。发布后再用同一清单检查目标版本。
+
+## 固定快照和历史批次
+
+[全库核对](../.github/workflows/fulla-baseline.yml) 固定当前快照。使用本地完整副本可执行下列命令。
+
+```bash
+python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
+```
+
+报告按 [115 张表的批次和目标频率](../scripts/fulla_policy.json) 汇总。每个项目分开列出必需和可选字段异常。每日面板对照当日实际出现的股票代码，额外标的可能是停牌或统计口径差异。缺日、缺证券、重复观测、列不存在、整列空值、披露日期倒置需要分别核实。通过校验只能说明报告对应同一批文件。行情自身完整性、样本范围、可见时刻和下游业务仍需另验。
+
+| 批次 | 历史工作流可选表或其他入口 | 边界 |
+|---|---|---|
+| H0 | stock_daily、adj_factor、stk_limit_price、stock_valuation | 只补已确认的整日空洞，保留原有截面最低行数。现有日内缺证券需单独核查 |
+| H1 | daily_basic、money_flow | 对照日历与参考日线。资金流另列北交所差异，单位为元与股 |
+| H2 | option_list、option_daily、option_stats | 选择统计时同时处理合约和日行情。到期日与退市日取较早者，缺行情的交易日暂不计算 |
+| H3 | industry 和[独立历史库](fulla-history.md) | 当日观察与历史重建分开 |
+| H4 | fina_indicator、financial_balance、financial_income、financial_cashflow、audit_opinion | 以年份为边界。没有有效响应的季度及抽样审计不得作为完整历史发布 |
+| H5 | shareholder、top_shareholders、top10_float_shareholders、shareholder_changes、equity_pledge、stock_pledge_detail | 户数和前十大股东按披露窗口查询。增减持、质押按年处理。冲突键拒绝替换 |
+| H6 | etf_hist、fund_nav、etf_nav_premium、etf_share_flow | 份额缺实际公告日时保留未验证状态，禁止推断。消费包另验公司行为、标的目录和已知时点 |
+| H7 | bond_yield、currency_exchange_rate | 国债分市场，境内曲线不能用美国数据填空。汇率来自欧洲央行完整历史。外部观测日期不代表发布时间 |
+| H8 | [主行情回放](../.github/workflows/verify-fulla-feeds.yml)和[定向试采](fulla-trial.md) | 只验对应来源的实际范围，无授权的分钟、主题和新闻历史不自动扩展 |
+
+历史工作流中的 `start_date`、`end_date` 约束日线、期权、股东披露及跨市场输入，包含首尾，必须落在所选年份内。财报、审计、增减持和质押仍按所选年份查询。先用一个月或一个年批试补，查看 `publishable`、各表状态、未匹配和覆盖统计。默认不指定 `checkpoint` 时试补不写远端。指定批次后，即使试补也会在原数据盘的私有暂存目录保存经过摘要校验的非空源页。仅同一北京时间日期、提交、凭据和参数的相同批次可复用。重跑重新核验生产基线，暂存页不等同于已发布快照。

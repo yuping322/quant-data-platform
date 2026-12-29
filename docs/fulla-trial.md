@@ -9,7 +9,7 @@
 | `balance_detailed` | 从已披露合并报表生成明细 | 另取 `financial_balance`，不会联网重拉财报 |
 | `market_spot` | 从同日价格和估值生成行情 | 另取 `stock_daily` 及 `stock_valuation` 的近期分片 |
 
-**定向试采只接受补充表。** 依赖由 [trial_plan](../scripts/fulla_supplement.py) 自动展开并去重。主行情和四张基础财报只作为已有样本。主行情接口变更用 [主行情回放](../.github/workflows/verify-fulla-feeds.yml)，财报采集变更用完整试采。
+**定向试采支持补充表和财报。** 在 disclosures 传入财报表名，可用 announcement_date 指定单个公告日。填写财报时，datasets=all 表示仅运行所选财报。 依赖由 [trial_plan](../scripts/fulla_supplement.py) 自动展开并去重。未指定重新采集的主行情和基础财报只使用已有样本。主行情接口变更用 [主行情回放](../.github/workflows/verify-fulla-feeds.yml)，财报采集变更先做公告日试采，再做完整试采。
 
 ## 本地复现
 

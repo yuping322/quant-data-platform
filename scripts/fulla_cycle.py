@@ -54,10 +54,64 @@ def new_disclosures(name: str, folder: Path, data: pd.DataFrame, *, audit=None) 
 PAGE_SIZE = 5000
 
 
+def split_disclosure(provider, name, day, source, prefix):
+    """Fallback for ignored offsets. Require a dated universe and reproduce the whole prefix."""
+    directory = fulla_coverage.read(source, "stock_info")
+    if not {"symbol", "fetch_date", "delist_date", "_source"} <= set(directory):
+        raise ValueError("Missing historical security directory")
+    dates = pd.to_datetime(directory.fetch_date, errors="raise").dt.date
+    current = directory.loc[dates.eq(dates.max())]
+    codes = set(current.symbol)
+    if (
+        dates.max() < day
+        or len(codes) < 4000
+        or current.symbol.duplicated().any()
+        or not current.symbol.astype("string").str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False).all()
+        or not current._source.eq("stock_basic").fillna(False).all()
+        or not current.delist_date.notna().any()
+        or not set(directory.symbol.dropna()).issubset(codes)
+        or not set(prefix.symbol).issubset(codes)
+    ):
+        raise ValueError("Unverified security directory")
+    return _grouped_disclosure(provider, name, day, sorted(codes), prefix)
+
+
+def _grouped_disclosure(provider, name, day, codes, prefix):
+    frames = []
+    for start in range(0, len(codes), 100):
+        symbols = tuple(codes[start : start + 100])
+        result = provider.fetch(
+            ProviderRequest(
+                dataset=name,
+                start=day,
+                end=day,
+                instruments=symbols,
+                parameters={"include_revision_flag": True},
+            )
+        )
+        if result.error or result.data is None or len(result.data) >= PAGE_SIZE:
+            raise ValueError("Incomplete financial security batch")
+        if result.data.empty:
+            continue
+        if set(result.data) != set(prefix) or not result.data.symbol.isin(symbols).all():
+            raise ValueError("Inconsistent financial security batch")
+        frames.append(result.data[list(prefix)])
+    if not frames:
+        raise ValueError("Missing original financial rows")
+    output = pd.concat(frames, ignore_index=True)
+    # An ignored filter, upstream correction or lost prefix is not a valid replay.
+    original = pd.util.hash_pandas_object(prefix, index=False).value_counts()
+    actual = pd.util.hash_pandas_object(output, index=False).value_counts()
+    if (actual.reindex(original.index, fill_value=0) < original).any():
+        raise ValueError("Missing original financial rows")
+    return output
+
+
 def disclosure_day(provider, name, day, folder, checkpoint):
     """Only publish a whole day. Resume verified full pages after an interrupted request."""
     parts, seen = [], set()
     offset = 0
+    source = folder.parent / "market_data"
     folder = folder / "pages" / name / str(day)
     for page in range(60):
         if page < len(checkpoint):
@@ -83,7 +137,7 @@ def disclosure_day(provider, name, day, folder, checkpoint):
             raise ValueError("Ignored financial page size")
         hashes = set(pd.util.hash_pandas_object(frame, index=False))
         if seen.intersection(hashes):
-            raise ValueError("Repeated or overlapping financial pages")
+            return split_disclosure(provider, name, day, source, pd.concat(parts, ignore_index=True))
         seen.update(hashes)
         parts.append(frame)
         if len(frame) < PAGE_SIZE:

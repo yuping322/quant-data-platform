@@ -196,3 +196,57 @@ def test_focused_disclosure_trial_uses_only_one_announcement_day(tmp_path, monke
     report = json.loads((tmp_path / "trial.json").read_text())
     assert report["tables"] == {NAME: 2} and not report["supplement"]
     assert len(lake.read(root, NAME)) == 1
+
+
+def test_verified_group_fallback_and_ignored_security_filter(tmp_path):
+    codes = [f"{i:06}.SZ" for i in range(4001)]
+    seed(
+        tmp_path,
+        "stock_info",
+        {
+            "symbol": codes,
+            "fetch_date": END,
+            "_source": "stock_basic",
+            "delist_date": ["2024-01-01"] + [None] * 4000,
+        },
+    )
+
+    def provider_for(fn):
+        return TushareProvider(pro_api=SimpleNamespace(income_vip=fn), max_retries=1)
+
+    requested = []
+
+    def endpoint(ann_date, ts_code):
+        requested.extend(ts_code.split(","))
+        return response(ts_code.split(",")[0])
+
+    provider = provider_for(endpoint)
+    prefix = provider.fetch(
+        cycle.ProviderRequest(
+            dataset=NAME,
+            start=END,
+            end=END,
+            instruments=(codes[0],),
+            parameters={"include_revision_flag": True},
+        )
+    ).data
+    requested.clear()
+    data = cycle.split_disclosure(provider, NAME, END, tmp_path, prefix)
+    assert requested == codes and len(data) == 41
+    bad = provider_for(lambda **_: response("OTHER"))
+    with pytest.raises(ValueError, match="Incomplete"):
+        cycle._grouped_disclosure(bad, NAME, END, codes, prefix)
+    with pytest.raises(ValueError, match="Missing original"):
+        cycle._grouped_disclosure(provider, NAME, END, codes[:1], prefix.assign(symbol="OTHER"))
+
+
+def test_cached_unverified_and_denied_feeds_review_without_same_day_retry():
+    items = {
+        "a": {"state": "failed", "error": "permission", "rows": 1},
+        "b": {"state": "blocked", "blocked_by": ["a"], "rows": 2},
+        "c": {"state": "unverified", "freshness": "stale", "rows": 3},
+        "d": {"state": "failed", "error": "TimeoutError", "rows": 4},
+        "e": {"state": "blocked", "blocked_by": ["a", "d"], "rows": 5},
+    }
+    health = fulla_status.classify(items)
+    assert health["retry"] == ["d", "e"] and set(health["review"]) == set(items)

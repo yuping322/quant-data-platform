@@ -48,7 +48,28 @@ def classify(items):
             or item.get("freshness") in {"unknown", "stale"}
         ):
             review.append(name)
-    return {"missing": missing, "retry": retry, "review": review, "fallback": fallback}
+    # A missing release timestamp or access right needs review. Do not keep
+    # re-running the same API on the overnight retry if a prior snapshot exists.
+    held = {
+        n
+        for n, item in items.items()
+        if item["rows"] and (item.get("error") == "permission" or item["state"] == "unverified")
+    }
+    while True:
+        children = {
+            n
+            for n, item in items.items()
+            if item["rows"] and item.get("blocked_by") and set(item["blocked_by"]) <= held
+        }
+        if children <= held:
+            break
+        held |= children
+    return {
+        "missing": missing,
+        "retry": [n for n in retry if n not in held],
+        "review": review,
+        "fallback": fallback,
+    }
 
 
 def describe(report):

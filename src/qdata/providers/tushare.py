@@ -805,10 +805,16 @@ class TushareProvider(Provider):
         if dataset in fin_dispatch:
             endpoint, norm_fn = fin_dispatch[dataset]
             if trade_date:
-                page = {
+                page: dict[str, Any] = {
                     key: request.parameters[key] for key in ("limit", "offset") if key in request.parameters
                 }
+                if request.instruments:
+                    page["ts_code"] = ",".join(request.instruments)
                 raw = self._call(endpoint, ann_date=trade_date, **page)
+                if request.instruments and not raw.empty and (
+                    "ts_code" not in raw or not raw.ts_code.isin(request.instruments).all()
+                ):
+                    raise ValueError("Financial request ignored security scope")
                 if page and not raw.empty and (
                     "ann_date" not in raw or not raw.ann_date.astype(str).eq(trade_date).all()
                 ):

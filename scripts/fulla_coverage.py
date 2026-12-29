@@ -279,7 +279,7 @@ def coverage(source: Path, feed, weekly, extra, rows):
         out[name] = item
         if name in weekly and "appended" in info:
             item.update(state="ok", added=info["appended"])
-        if info.get("warning"):
+        if info.get("warning") and info.get("state") != "unverified":
             item["state"] = "unavailable"
         if not count:
             item.setdefault("state", "not_cached")
