@@ -242,12 +242,18 @@ def test_page_reuse_validates_ancestry_and_source_identity(monkeypatch):
     prior, current = "a" * 40, "b" * 40
     env = {"GITHUB_SHA": current, "CHECKPOINT_COMMIT": prior, "TABLES": "daily_basic"}
     calls = []
-    monkeypatch.setattr(subprocess, "check_output", lambda args, text: current + "\n")
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda args, text=False: current + "\n" if text else b"def _fetch(): pass"
+    )
     monkeypatch.setattr(subprocess, "run", lambda args, check: calls.append((args, check)))
     assert release._page_commit(env) == prior
     assert calls[0] == (["git", "merge-base", "--is-ancestor", prior, current], True)
     assert calls[1][0][:6] == ["git", "diff", "--quiet", prior, current, "--"]
-    assert "scripts/fulla_backfill.py" in calls[1][0] and calls[1][1]
+    assert "scripts/fulla_supplement.py" in calls[1][0] and calls[1][1]
+    with monkeypatch.context() as context:
+        context.setattr(release, "_raw_contract", lambda rev, path: rev)
+        with pytest.raises(ValueError, match="source code changed"):
+            release._page_commit(env)
     for params in [{"TABLES": "option_daily"}, {"CHECKPOINT_COMMIT": "HEAD~1"}, {"GITHUB_SHA": prior}]:
         with pytest.raises(ValueError):
             release._page_commit({**env, **params})

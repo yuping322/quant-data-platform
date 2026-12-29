@@ -189,3 +189,42 @@ def test_run_backfill_appends_daily_basic_only_when_requested(tmp_path):
     assert receipt["v2_snapshot_id"] == receipt["routine"]["snapshot"] == report["new_snapshot"]
     coverage = receipt["routine"]["coverage"]["daily_basic"]
     assert coverage["latest"] == "2026-01-05" and coverage["rows"] == 6
+
+
+def test_explicit_sh_sz_checks_every_key_keeps_bj_shortfall_and_does_not_relax_default(tmp_path):
+    source = tmp_path / "market_data"
+    day = "2021-01-04"
+    _bars(source, day)
+    (source / "meta").mkdir()
+    pd.DataFrame({"date": [date.fromisoformat(day)], "is_trading_day": True}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
+    base = fulla_snapshot.build(tmp_path, source, minimum=2)
+    receipt = tmp_path / "manifest.json"
+    receipt.write_text(json.dumps({"routine": {"snapshot": base}}))
+    params = {
+        "tables": ["daily_basic"],
+        "start_year": 2021,
+        "end_year": 2021,
+        "observed": OBSERVED,
+        "minimum_tables": 2,
+        "start_date": date.fromisoformat(day),
+        "end_date": date.fromisoformat(day),
+    }
+    fresh = _raw("20210104").assign(pb=1.1)
+
+    def client(rows):
+        return SimpleNamespace(pages=lambda *a, **k: rows)
+
+    for frame in [fresh.iloc[[0, 2]], fresh.iloc[[1, 2]], fresh.assign(turnover_rate_f=[None, 1.2, 3.3])]:
+        with pytest.raises(ValueError, match="coverage"):
+            fulla_backfill.run_backfill(tmp_path, client(frame), require_sh_sz=True, **params)
+    with pytest.raises(ValueError, match="coverage"):
+        fulla_backfill.run_backfill(tmp_path, client(fresh.iloc[:2]), **params)
+    result = fulla_backfill.run_backfill(tmp_path, client(fresh.iloc[:2]), require_sh_sz=True, **params)
+    assert result["publishable"] and result["results"][0]["added_rows"] == 2
+    scope = json.loads(receipt.read_text())["routine"]["historical_scopes"]["daily_basic"][day + "/" + day]
+    assert scope["scope"] == "SH_SZ_complete" and scope["unverified_bj_by_day"] == {day: 1}
+    again = fulla_backfill.run_backfill(tmp_path, client(None), require_sh_sz=True, **params)
+    assert again["new_snapshot"] == result["new_snapshot"]
+    assert again["results"][0]["unverified_bj_by_day"] == {day: 1}

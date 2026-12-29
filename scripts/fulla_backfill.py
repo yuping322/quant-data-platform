@@ -825,6 +825,7 @@ def run_backfill(
     observed: date,
     max_audit_symbols: int = 0,
     minimum_tables: int = 40,
+    require_sh_sz: bool = False,
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> dict[str, Any]:
@@ -833,6 +834,8 @@ def run_backfill(
     if not base_sid:
         raise ValueError("Missing active baseline snapshot")
 
+    if require_sh_sz and tables != ["daily_basic"]:
+        raise ValueError("SH/SZ scope requires daily_basic alone")
     if max_audit_symbols < 0:
         raise ValueError("Invalid audit sample size")
     if not tables or set(tables) - set(ALL_TABLES) or not 1 <= start_year <= end_year <= observed.year:
@@ -919,6 +922,7 @@ def run_backfill(
             observed=observed,
             start_date=start,
             end_date=stop,
+            require_sh_sz=require_sh_sz,
         )
         appended.append(panel)
     results.extend(appended)
@@ -975,6 +979,16 @@ def run_backfill(
                 entry["latest"] = panel["latest"]
                 entry.setdefault("state", "cached")
             cov[tname] = entry
+        if require_sh_sz:
+            scopes = dict(routine.get("historical_scopes") or {})
+            history = dict(scopes.get("daily_basic") or {})
+            history[f"{start}/{stop}"] = {
+                "scope": panel["scope"],
+                "unverified_bj_by_day": panel["unverified_bj_by_day"],
+                "snapshot": new_sid,
+            }
+            scopes["daily_basic"] = history
+            routine["historical_scopes"] = scopes
         routine["coverage"] = cov
         updated_manifest["routine"] = routine
         manifest_path.write_text(
@@ -1039,6 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Backfill historical FullA v2 tables")
     parser.add_argument("root", type=Path)
     parser.add_argument("--tables", default="all")
+    parser.add_argument("--require-sh-sz", action="store_true")
     parser.add_argument("--start-year", type=int, default=2015)
     parser.add_argument("--end-year", default="")
     parser.add_argument(
@@ -1062,6 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
         end_year=end_year,
         observed=observed,
         max_audit_symbols=args.max_audit_symbols,
+        require_sh_sz=args.require_sh_sz,
         start_date=args.start_date,
         end_date=args.end_date,
     )

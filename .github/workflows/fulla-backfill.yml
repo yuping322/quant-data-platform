@@ -37,6 +37,10 @@ on:
         required: false
         default: "0"
         type: string
+      require_sh_sz:
+        description: "daily_basic only. Require 100% SH and SZ, disclose each BJ coverage gap separately in the receipt"
+        type: boolean
+        default: false
       dry_run:
         description: "Never publish. Leave checkpoint blank for a fully read-only run"
         required: true
@@ -60,6 +64,7 @@ jobs:
       CHECKPOINT: ${{ inputs.checkpoint }}
       CHECKPOINT_COMMIT: ${{ inputs.checkpoint_commit }}
       TABLES: ${{ inputs.tables }}
+      REQUIRE_SH_SZ: ${{ inputs.require_sh_sz }}
       START_YEAR: ${{ inputs.start_year }}
       END_YEAR: ${{ inputs.end_year }}
       MAX_AUDIT_SYMBOLS: ${{ inputs.max_audit_symbols }}
@@ -187,6 +192,7 @@ jobs:
             --report "$REPORT_JSON"
           )
           if [ -n "${END_YEAR}" ]; then args+=(--end-year "$END_YEAR"); fi
+          if [[ "$REQUIRE_SH_SZ" == true ]]; then args+=(--require-sh-sz); fi
           python -u -m scripts.fulla_backfill "${args[@]}"
 
       - name: Preserve only completed private checkpoint pages, including after interrupted work

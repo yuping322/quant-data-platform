@@ -8,6 +8,7 @@ Never change an active pointer here. Restore only versions named in the journal.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -88,6 +89,19 @@ def healthy(lake, now, *, reader=remote):
     )
 
 
+def _raw_contract(revision, path):
+    """Compare the full request and normalizer, never import code from an older checkout."""
+    blob = subprocess.check_output(["git", "show", f"{revision}:{path}"])
+    tree = ast.parse(blob)
+    # Batch orchestration, receipt handling and market scope always run from current main.
+    orchestration = {"run_backfill", "main", "_render_markdown", "_strict_mainland", "backfill_daily_basic"}
+    return [
+        ast.dump(node)
+        for node in tree.body
+        if not (isinstance(node, ast.FunctionDef) and node.name in orchestration)
+    ]
+
+
 def _page_commit(env):
     """Only raw historical pages can cross a release. Never execute prior code."""
     current = env["GITHUB_SHA"]
@@ -103,12 +117,13 @@ def _page_commit(env):
         "src",
         "pyproject.toml",
         "scripts/fulla-constraints.txt",
-        "scripts/fulla_backfill.py",
-        "scripts/fulla_daily_basic.py",
         "scripts/fulla_supplement.py",
         "scripts/fulla_snapshot.py",
     ]
     subprocess.run(["git", "diff", "--quiet", previous, current, "--", *dependencies], check=True)
+    for path in ("scripts/fulla_backfill.py", "scripts/fulla_daily_basic.py"):
+        if _raw_contract(previous, path) != _raw_contract(current, path):
+            raise ValueError("Historical source code changed")
     return previous
 
 

@@ -75,6 +75,24 @@ def _covered(frame, expected):
     return valid.sum() >= len(expected) * _MIN_COVERAGE and quoted.pb.notna().any()
 
 
+def _strict_mainland(frame, expected):
+    """For an explicit SH/SZ scope, require every SH/SZ key and track unverified BJ rows."""
+    if frame is None or frame.empty:
+        return None
+    exchanges = expected.str.extract(r"^\d{6}\.(SH|SZ|BJ)$", expand=False)
+    if exchanges.hasnans or not {"SH", "SZ"}.issubset(exchanges):
+        raise ValueError("daily_basic: unexpected exchanges")
+    matched = frame.reindex(expected)
+    valid = (matched.circ_mv.gt(0) & matched.turnover_rate.ge(0) & matched.turnover_rate_f.ge(0)).fillna(
+        False
+    )
+    for exchange in ("SH", "SZ"):
+        selected = exchanges == exchange
+        if not valid[selected].all() or not matched.pb[selected].notna().any():
+            return None
+    return int((~valid[exchanges == "BJ"]).sum())
+
+
 def backfill_daily_basic(
     source: Path,
     client: Any,
@@ -84,6 +102,7 @@ def backfill_daily_basic(
     observed: date,
     start_date: date | None = None,
     end_date: date | None = None,
+    require_sh_sz: bool = False,
 ) -> dict[str, Any]:
     """Use published stock sessions as the denominator, never today's static universe."""
     first = max(date(start_year, 1, 1), start_date or date.min)
@@ -101,6 +120,18 @@ def backfill_daily_basic(
     latest = None
     counts = dict.fromkeys(_METRICS, 0)
     files = []
+    missing_bj = {}
+
+    def sufficient(frame, expected, day):
+        if not require_sh_sz:
+            return _covered(frame, expected)
+        missing = _strict_mainland(frame, expected)
+        if missing is None:
+            return False
+        missing_bj.pop(day.isoformat(), None)
+        if missing:
+            missing_bj[day.isoformat()] = missing
+        return True
 
     # Validate the entire request before exposing any newly staged months.
     with (
@@ -126,16 +157,16 @@ def backfill_daily_basic(
                 for day in sorted(d for d in bars if d.month == month):
                     expected = bars[day].index
                     old = known.get(day)
-                    if _covered(old, expected):
+                    if sufficient(old, expected, day):
                         continue
                     fresh = _fetch(client, day, schema)
                     fetched += 1
-                    if not _covered(fresh, expected):
+                    if not sufficient(fresh, expected, day):
                         raise ValueError(f"daily_basic {day}: insufficient stock_daily coverage")
                     if old is not None:
                         fresh = fresh.loc[~fresh.index.isin(old.index)]
                         merged = pd.concat([old[list(_METRICS)], fresh[list(_METRICS)]])
-                        if not _covered(merged, expected):
+                        if not sufficient(merged, expected, day):
                             raise ValueError(f"daily_basic {day}: incomplete existing rows require revision")
                     parts.append(fresh.sort_index().reset_index())
                     latest = max(day, latest) if latest else day
@@ -163,6 +194,8 @@ def backfill_daily_basic(
         "rows_after": before + added,
         "added_rows": added,
         "sessions": sessions,
+        "scope": "SH_SZ_complete" if require_sh_sz else "reference_98pct",
+        "unverified_bj_by_day": missing_bj,
         "fetched_sessions": fetched,
         "latest": latest.isoformat(),
         "non_null_pct": {col: round(n * 100 / (before + added), 2) for col, n in counts.items()},
