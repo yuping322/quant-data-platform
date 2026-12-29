@@ -6,7 +6,9 @@ import hashlib
 from datetime import date, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
@@ -38,7 +40,73 @@ def keys_for(frame, keys):
             )
         else:
             out[key] = out[key].astype("string").str.strip()
+            if key == "report_type":
+                out[key] = out[key].str.replace(r"\.0$", "", regex=True)
     return pd.MultiIndex.from_frame(out)
+
+
+def unseen(source, name, data, paths, identity, metrics, audit):
+    """Compare overlapping keys per shard, archiving changed candidates outside the live lake."""
+    data = data.reset_index(drop=True)
+    incoming = keys_for(data, identity)
+    taken = np.zeros(len(data), dtype=bool)
+    changes = {}
+    date_key = next((c for c in ("pub_date", "date", "fetch_date") if c in identity), None)
+    if date_key:
+        days = parse_date_series(data[date_key]).dt.date
+    for path in paths:
+        schema = pq.read_schema(path)
+        if name in SHAREHOLDER_DISCLOSURES and "pub_date" not in schema.names:
+            continue
+        filters = None
+        if date_key and pa.types.is_date(schema.field(date_key).type):
+            filters = [(date_key, ">=", days.min()), (date_key, "<=", days.max())]
+        cols = [c for c in metrics if c in schema.names and c not in identity]
+        old = pd.read_parquet(path, columns=[*identity, *cols], filters=filters)
+        if old.empty:
+            continue
+        if name in SHAREHOLDER_DISCLOSURES:
+            old = old.loc[parse_date_series(old.pub_date).ge(parse_date_series(old.report_date))]
+        old.index = keys_for(old, identity)
+        hit = incoming.isin(old.index)
+        taken |= hit
+        if not cols or not hit.any():
+            continue
+        # Older archives can contain repeated keys. Compare each genuine source value.
+        left = data.loc[hit, cols].copy()
+        left.index = incoming[hit]
+        left["_position"] = np.flatnonzero(hit)
+        pairs = left.join(old[cols].add_suffix("_old"), how="inner")
+        for col in cols:
+            x, y = pairs[col], pairs[col + "_old"]
+            if pd.api.types.is_numeric_dtype(x):
+                same = np.isclose(
+                    x.to_numpy(float, na_value=np.nan),
+                    pd.to_numeric(y, errors="coerce").to_numpy(float, na_value=np.nan),
+                    atol=1e-12,
+                    rtol=1e-10,
+                )
+            elif col.endswith("date"):
+                same = parse_date_series(x).eq(parse_date_series(y))
+            else:
+                same = x.astype("string").str.strip().eq(y.astype("string").str.strip()).fillna(False)
+            differing = pairs.loc[x.notna() & y.notna() & ~same, "_position"]
+            if len(differing):
+                changes.setdefault(col, set()).update(differing)
+    if changes:
+        changed = data.loc[sorted(set.union(*changes.values()))]
+        folder = source.parent / "disclosure_review" / "existing_keys" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(pd.util.hash_pandas_object(changed, index=False).values.tobytes()).hexdigest()
+        target = folder / f"{digest}.parquet"
+        if not target.exists():
+            write_atomic_parquet(changed, target)
+        audit.update(
+            existing_key_changes=len(changed),
+            changed_fields={k: len(v) for k, v in changes.items()},
+            review_file=target.relative_to(source.parent).as_posix(),
+        )
+    return data.loc[~taken]
 
 
 def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
@@ -113,36 +181,12 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         data["_source"] = origin
     data = data.drop_duplicates()
     previous = files_for(source, name)
+    audit = {}
     if previous:
-        # Never overlay minutes from different closing-auction conventions.
-        # Both minute adapters validate whole sessions before appending.
-        identity = [k for k in keys if k != "time"] if name in ("stock_minute", "index_minute") else keys
-        if name in SHAREHOLDER_DISCLOSURES:
-            # Old files carry no disclosure date and cannot establish any dated key.
-            # Leave them untouched and accept the first verifiable disclosure on replay.
-            dated = [
-                pd.read_parquet(path, columns=identity)
-                for path in previous
-                if "pub_date" in pq.read_schema(path).names
-            ]
-            known = pd.concat(dated, ignore_index=True) if dated else pd.DataFrame(columns=identity)
-            if not known.empty:
-                for col in ("report_date", "pub_date"):
-                    known[col] = parse_date_series(known[col])
-                known = known.loc[known.pub_date.ge(known.report_date)]
-        elif name == "daily_basic":
-            # Bound memory after a multi-year backfill. Filter only native date columns.
-            import pyarrow as pa
-
-            window = [("date", ">=", data.date.min()), ("date", "<=", data.date.max())]
-            slices = []
-            for path in previous:
-                filters = window if pa.types.is_date(pq.read_schema(path).field("date").type) else None
-                slices.append(pd.read_parquet(path, columns=identity, filters=filters))
-            known = pd.concat(slices, ignore_index=True)
-        else:
-            known = read(source, name, identity).drop_duplicates()
-        data = data.loc[~keys_for(data, identity).isin(keys_for(known, identity))]
+        # Minute feeds can use different closing conventions. Retain entire observed sessions.
+        minute = name in ("stock_minute", "index_minute")
+        identity = [k for k in keys if k != "time"] if minute else keys
+        data = unseen(source, name, data, previous, identity, [] if minute else metrics, audit)
     ambiguous = data.duplicated(keys, keep=False)
     rejected = int(ambiguous.sum()) + sum(date_issues.values())
     data = data[~ambiguous].sort_values(keys).reset_index(drop=True)
@@ -156,6 +200,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             raise ValueError("refuse overwrite")
         write_atomic_parquet(data, target, schema=schema)
     report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
+    if audit:
+        report.update(state="conflict", **audit)
     if date_issues:
         report["held_disclosure_dates"] = date_issues
     return report
@@ -319,7 +365,9 @@ def coverage(source: Path, feed, weekly, extra, rows):
             else ("stale" if latest < through - timedelta(days=age) else "within_limit")
         )
         item.setdefault("state", "cached")
-        if info.get("conflicting_rows_held") and not info.get("warning"):
+        if (info.get("conflicting_rows_held") or info.get("existing_key_changes")) and not info.get(
+            "warning"
+        ):
             item["state"] = "conflict"
         if item["freshness"] != "within_limit" or item["state"] in ("conflict", "unavailable", "failed"):
             print(f"::warning::{name} {item['state']} {column} {latest}, {item['freshness']}")

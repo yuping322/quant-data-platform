@@ -76,12 +76,20 @@ def _covered(frame, expected):
 
 
 def backfill_daily_basic(
-    source: Path, client: Any, *, start_year: int, end_year: int, observed: date
+    source: Path,
+    client: Any,
+    *,
+    start_year: int,
+    end_year: int,
+    observed: date,
+    start_date: date | None = None,
+    end_date: date | None = None,
 ) -> dict[str, Any]:
     """Use published stock sessions as the denominator, never today's static universe."""
-    stop = min(date(end_year, 12, 31), observed)
+    first = max(date(start_year, 1, 1), start_date or date.min)
+    stop = min(date(end_year, 12, 31), observed, end_date or date.max)
     prices = files_for(source, "stock_daily")
-    if not prices or date(start_year, 1, 1) > stop:
+    if not prices or first > stop:
         raise ValueError("daily_basic: missing stock_daily or invalid interval")
     previous = files_for(source, "daily_basic")
     contract = DEFAULT_CONTRACTS.get("daily_basic")
@@ -108,8 +116,8 @@ def backfill_daily_basic(
             ).fetchone()
             counts = dict(zip(_METRICS, values, strict=True))
 
-        for year in range(start_year, stop.year + 1):
-            start, end = date(year, 1, 1), min(stop, date(year, 12, 31))
+        for year in range(first.year, stop.year + 1):
+            start, end = max(first, date(year, 1, 1)), min(stop, date(year, 12, 31))
             bars = _year(db, "stock_daily", start, end)
             known = _year(db, "daily_basic", start, end) if previous else {}
             sessions += len(bars)

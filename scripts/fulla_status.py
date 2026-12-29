@@ -11,14 +11,19 @@ def scheduled_mode(mode, today, previous):
     saturday = today - timedelta(days=(today.weekday() - 5) % 7)
     first = saturday.replace(day=1)
     first += timedelta(days=(5 - first.weekday()) % 7)
-    pending = previous.get("retry_mode") if previous.get("wide_retry") else None
+    # New manifests replay only the affected branches. Preserve legacy wide retries.
+    wide = previous.get("wide_retry") and "retry_windows" not in previous
+    pending = previous.get("retry_mode") if wide else None
+    if (previous.get("retry_windows") or previous.get("disclosures")) and "retry_windows" in previous:
+        # A completed weekend run may already have recorded the new weekly / monthly checkpoint.
+        mode = "daily"
     if (
         previous.get("monthly", "") < first.isoformat()
         or (mode == "weekly" and first == saturday)
         or pending == "monthly"
     ):
         return "monthly"
-    if previous.get("wide_retry") or mode == "weekly" or previous.get("weekly", "") < saturday.isoformat():
+    if wide or mode == "weekly" or previous.get("weekly", "") < saturday.isoformat():
         return "weekly"
     return "daily"
 
@@ -32,7 +37,7 @@ def classify(items):
             fallback.append(name)
         state = item["state"]
         if (
-            state in {"unavailable", "failed", "deferred", "partial"}
+            state in {"unavailable", "failed", "deferred", "partial", "blocked"}
             or (state == "empty" and not item["rows"])
             or (item.get("freshness") in {"unknown", "stale"} and state not in {"cached", "not_due"})
         ):
@@ -64,6 +69,10 @@ def describe(report):
         reason = (
             item.get("error") or item.get("warning") or item.get("primary_error") or item.get("freshness", "")
         )
+        if item.get("blocked_by"):
+            reason = "blocked by " + ", ".join(item["blocked_by"])
+        elif item.get("existing_key_changes"):
+            reason = f"{item['existing_key_changes']} changed rows held in {item['review_file']}"
         scope = item.get("scope", "")
         lines.append(f"|{name}|{item['state']}|{item.get('latest', '-')}|{reason} {scope}|")
     lines.extend(["", "Missing from snapshot", ", ".join(missing) or "None", ""])

@@ -1,0 +1,272 @@
+"""Verify FullA release boundaries. The Actions concurrency group serializes live writers.
+
+Use "restore" with RELEASE_ARCHIVE=_backup/releases/<run>-<attempt> to recover
+a stopped compatibility transfer while the old snapshot is still active.
+Never change an active pointer here. Restore only versions named in the journal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
+
+SID = re.compile(r"snap_[0-9]{14}_[0-9a-f]{10}")
+SHARD = re.compile(r"[a-z]\w*/[a-z]\w*(?:/[A-Za-z0-9][\w.-]*)?\.parquet")
+POINTER = "snapshots/CURRENT"
+RECEIPT = "manifest.json"
+
+
+def remote(*args):
+    return subprocess.check_output(["rclone", *map(str, args), "--retries", "5"])
+
+
+def sid(raw):
+    name = raw.decode().strip()
+    if not SID.fullmatch(name):
+        raise ValueError("Invalid FullA snapshot id")
+    return name
+
+
+def snapshot(doc, name):
+    if doc["snapshot_id"] != name or doc["status"] != "COMMITTED" or not doc["partitions"]:
+        raise ValueError("Incorrect or incomplete snapshot")
+    files = doc["metadata"]["fulla_files"]
+    if not files or any(
+        not SHARD.fullmatch(p) or not re.fullmatch("[0-9a-f]{64}", h) for p, h in files.items()
+    ):
+        raise ValueError("Invalid shard inventory")
+    return files
+
+
+def validate_receipt(doc, raw):
+    receipt = json.loads(raw)
+    state = receipt["routine"]
+    if receipt["v2_snapshot_id"] != doc["snapshot_id"] or state["snapshot"] != doc["snapshot_id"]:
+        raise ValueError("Receipt baseline mismatch")
+    if {k: t["rows"] for k, t in state["coverage"].items() if t["rows"]} != doc["metadata"]["rows"]:
+        raise ValueError("Receipt row totals mismatch")
+    return state
+
+
+def healthy(lake, now, *, reader=remote):
+    """A backup is redundant only with verified day coverage AND a complete receipt."""
+    from qdata.contracts import DEFAULT_CONTRACTS
+    from scripts.fulla_health import verify_sessions
+    from scripts.fulla_status import classify, scheduled_mode
+
+    pointer = reader("cat", f"{lake}/{POINTER}")
+    name = sid(pointer)
+    doc = json.loads(reader("cat", f"{lake}/snapshots/{name}.json"))
+    snapshot(doc, name)
+    raw = reader("cat", f"{lake}/{RECEIPT}")
+    state = validate_receipt(doc, raw)
+    if set(state["coverage"]) != {c.name for c in DEFAULT_CONTRACTS.list()}:
+        return False
+    health = classify(state["coverage"])
+    pending = ("wide_retry", "disclosures", "retry_windows", "deferred", "disclosure_pages")
+    if health["retry"] or health["missing"] or any(state.get(key) for key in pending):
+        return False
+    # Friday's early-Saturday backup precedes the weekly primary at 10:17.
+    scheduled = now.date() - timedelta(days=int(now.weekday() == 5 and (now.hour, now.minute) < (10, 17)))
+    if scheduled_mode("daily", scheduled, state) != "daily":
+        return False
+    # verify_sessions considers sessions strictly before cutoff. Match fulla_sessions.update.
+    cutoff = now.date() + timedelta(days=int(now.hour >= 16))
+    days = verify_sessions(lake, doc, cutoff)
+    return (
+        days["stock_daily"] == state["through"]
+        and reader("cat", f"{lake}/{POINTER}") == pointer
+        and reader("cat", f"{lake}/{RECEIPT}") == raw
+    )
+
+
+def checkpoint_key(env):
+    """Only explicit, same-batch restarts can reuse raw data. Never print token-derived keys."""
+    batch = env["CHECKPOINT"]
+    if not re.fullmatch("[A-Za-z0-9_-]{1,60}", batch):
+        raise ValueError("Invalid checkpoint batch name")
+    keys = (
+        "GITHUB_SHA",
+        "TABLES",
+        "START_YEAR",
+        "END_YEAR",
+        "FULLA_START_DATE",
+        "FULLA_END_DATE",
+        "MAX_AUDIT_SYMBOLS",
+        "TUSHARE_TOKEN",
+    )
+    # A rerun after midnight may have new observations. Pin each origin day.
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    data = json.dumps([day, *[env[k] for k in keys]], allow_nan=False).encode()
+    return f"_staging/backfills/{batch}/{hashlib.sha256(data).hexdigest()}"
+
+
+def copy_files(source, dest, names, *, immutable=False):
+    if not names:
+        return
+    with TemporaryDirectory() as temp:
+        subset = Path(temp) / "files"
+        subset.write_text("".join(f"{name}\n" for name in sorted(names)))
+        opts = ["--files-from", subset, "--fast-list", "--transfers", "8"]
+        remote("copy", source, dest, "--checksum", *opts, *(["--immutable"] if immutable else []))
+        remote("check", source, dest, "--one-way", *opts)
+
+
+def check_files(folder, expected):
+    for path, digest in expected.items():
+        if hashlib.sha256((folder / path).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Shard digest mismatch for {path}")
+
+
+def check_base(lake, pointer, receipt):
+    if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != receipt:
+        raise ValueError("Production baseline changed")
+
+
+def stage(root, lake, archive, temp, *, report=None, preview=False):
+    """Archive old bytes before any mutation. Missing or unverified backups stop the release."""
+    pointer = (temp / "base-pointer").read_bytes()
+    base = sid(pointer)
+    before = (temp / "base-manifest.json").read_bytes()
+    check_base(lake, pointer, before)
+    target = sid((root / POINTER).read_bytes())
+    previous = json.loads((root / f"snapshots/{base}.json").read_bytes())
+    candidate = json.loads((root / f"snapshots/{target}.json").read_bytes())
+    old = snapshot(previous, base)
+    new = snapshot(candidate, target)
+    validate_receipt(previous, before)
+    validate_receipt(candidate, (root / RECEIPT).read_bytes())
+    allowed = set()
+    if report is not None:
+        if (
+            report["base_snapshot"] != base
+            or report["new_snapshot"] != target
+            or (not preview and report["publishable"] is not True)
+        ):
+            raise ValueError("Backfill report is invalid or not publishable")
+        allowed = set(report["replaced_tables"])
+    replaced = {k for k, value in old.items() if new.get(k) != value}
+    if any(k.split("/")[1].removesuffix(".parquet") not in allowed for k in replaced):
+        raise ValueError("Unapproved compatibility replacement")
+    if preview:
+        print(
+            f"Validated baseline {base}, candidate {target}, {len(replaced)} replacements, "
+            f"{len(new.keys() - old.keys())} additions"
+        )
+        return
+    data = f"{lake}/market_data"
+    backup = temp / "backup"
+    backup.mkdir()
+    (backup / "previous.json").write_bytes(before)
+    (backup / "candidate.json").write_bytes((root / RECEIPT).read_bytes())
+    (backup / "pointer").write_bytes(pointer)
+    if replaced:
+        copy_files(data, backup / "market_data", replaced)
+        check_files(backup / "market_data", {k: old[k] for k in replaced})
+    remote("copy", backup, archive, "--immutable", "--checksum")
+    remote("check", backup, archive, "--download")
+    check_base(lake, pointer, before)
+    # A transient failure after this point may require recovery of the compatibility tree.
+    (temp / "release-ready").touch()
+    if report is not None:
+        copy_files(root / "market_data", data, new.keys() - old.keys(), immutable=True)
+        copy_files(root / "market_data", data, replaced & new.keys())
+        for path in sorted(old.keys() - new.keys()):
+            remote("deletefile", f"{data}/{path}")
+        remote(
+            "check",
+            root / "market_data",
+            data,
+            "--fast-list",
+            "--exclude",
+            "_rollback*/**",
+            "--exclude",
+            "_backup*/**",
+            "--exclude",
+            "**/.*",
+        )
+
+
+def restore(lake, archive, temp):
+    """Recover after transfer failure. Never roll back a published CURRENT or an unrelated write."""
+    backup = temp / "restored"
+    remote("copy", archive, backup)
+    pointer = (backup / "pointer").read_bytes()
+    before = (backup / "previous.json").read_bytes()
+    after = (backup / "candidate.json").read_bytes()
+    if remote("cat", f"{lake}/{POINTER}") != pointer:
+        raise ValueError("Recovery refused because CURRENT moved")
+    current = remote("cat", f"{lake}/{RECEIPT}")
+    if current not in (before, after):
+        raise ValueError("Unrelated receipt change")
+
+    def files(raw):
+        name = sid(json.loads(raw)["v2_snapshot_id"].encode())
+        doc = json.loads(remote("cat", f"{lake}/snapshots/{name}.json"))
+        validate_receipt(doc, raw)
+        return snapshot(doc, name)
+
+    old, new = files(before), files(after)
+    if sid(pointer) != json.loads(before)["v2_snapshot_id"]:
+        raise ValueError("Recovery pointer mismatch")
+    data = f"{lake}/market_data"
+    replaced = {k: v for k, v in old.items() if new.get(k) != v}
+    check_files(backup / "market_data", replaced)
+    present = set(remote("lsf", data, "-R", "--files-only", "--fast-list").decode().splitlines())
+    # Never overwrite or delete bytes belonging to a third party.
+    for k in sorted((replaced.keys() | (new.keys() - old.keys())) & present):
+        digest = hashlib.sha256(remote("cat", f"{data}/{k}")).hexdigest()
+        if digest not in (old.get(k), new.get(k)):
+            raise ValueError("Unknown shard version during recovery")
+    check_base(lake, pointer, current)
+    copy_files(backup / "market_data", data, replaced)
+    for k in sorted((new.keys() - old.keys()) & present):
+        remote("deletefile", f"{data}/{k}")
+    if current != before:
+        remote("copyto", backup / "previous.json", f"{lake}/{RECEIPT}", "--checksum")
+    check_base(lake, pointer, before)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=["retry", "stage", "backfill", "restore", "checkpoint"])
+    parser.add_argument("--preview", action="store_true", help="Check the candidate without any writes")
+    args = parser.parse_args()
+    if args.preview and args.operation not in ("stage", "backfill"):
+        parser.error("--preview applies only to stage and backfill")
+    env = os.environ
+    lake = env["GDRIVE_LAKE_PATH"]
+    if args.operation == "retry":
+        try:
+            skip = healthy(lake, datetime.now(ZoneInfo("Asia/Shanghai")))
+        except Exception as exc:
+            print(f"::warning::Could not confirm published state ({type(exc).__name__}), running update")
+            skip = False
+        with Path(env["GITHUB_OUTPUT"]).open("a") as stream:
+            print("run=no" if skip else "run=yes", file=stream)
+        return
+    if args.operation == "checkpoint":
+        print(checkpoint_key(env))
+        return
+    temp = Path(env["RUNNER_TEMP"])
+    rel = env["RELEASE_ARCHIVE"]
+    if not re.fullmatch(r"_backup/releases/[0-9]+-[0-9]+", rel):
+        raise ValueError("Invalid release archive")
+    archive = f"{lake}/{rel}"
+    if args.operation == "restore":
+        restore(lake, archive, temp)
+    else:
+        report = json.loads(Path(env["REPORT_JSON"]).read_text()) if args.operation == "backfill" else None
+        stage(Path(env["LOCAL_LAKE_DIR"]), lake, archive, temp, report=report, preview=args.preview)
+
+
+if __name__ == "__main__":
+    main()

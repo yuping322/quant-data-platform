@@ -4,7 +4,7 @@ import argparse
 import json
 import re
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
@@ -21,9 +21,24 @@ def parse_datasets(value):
     return list(dict.fromkeys(names))
 
 
-def sample_files(files, datasets):
+def parse_disclosures(value):
+    names = list(dict.fromkeys(name.strip() for name in value.split(",")))
+    if not names or set(names) - set(fulla_cycle.WEEKLY_EXTRA_DATASETS):
+        raise ValueError("Invalid disclosure names")
+    return names
+
+
+def scope(datasets, disclosures):
+    parents = fulla_supplement.trial_plan(datasets) if datasets else []
+    reports = parse_disclosures(",".join(disclosures)) if disclosures else []
+    if not parents and not reports:
+        raise ValueError("Empty trial scope")
+    return list(dict.fromkeys([*reports, *parents]))
+
+
+def sample_files(files, datasets, disclosures=None):
     """Select the same sample locally and on the runner, including old single-file tables."""
-    plan = set(fulla_supplement.trial_plan(datasets))
+    plan = set(scope(datasets, disclosures))
     wanted = plan | {"stock_daily", "trading_calendar"}
     if plan.intersection(fulla_supplement.NEWS):
         wanted.add("news_flash")  # read-only lookback for the shared Sina feed
@@ -58,9 +73,12 @@ def sample_files(files, datasets):
     return sorted(selected)
 
 
-def trial(root, mode="weekly", datasets=None, manifest=None):
-    if datasets is None:
+def trial(root, mode="weekly", datasets=None, manifest=None, *, disclosures=None, announcement_date=None):
+    if announcement_date and not disclosures:
+        raise ValueError("Specify financial tables for an announcement date")
+    if datasets is None and disclosures is None:
         return _run(root, root, mode)
+    datasets = datasets or []
     source = root / "market_data"
     if manifest is None:
         files = [
@@ -75,16 +93,16 @@ def trial(root, mode="weekly", datasets=None, manifest=None):
     # Never append to the input shards or advance an existing CURRENT for a partial trial.
     with TemporaryDirectory() as tmp:
         stage = Path(tmp)
-        for rel in sample_files(files, datasets):
+        for rel in sample_files(files, datasets, disclosures):
             target = stage / "market_data" / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / rel, target)
             if manifest is not None and fulla_snapshot.digest(target) != files[rel]:
                 raise ValueError(f"FullA sample checksum mismatch: {rel}")
-        return _run(stage, root, mode, datasets, manifest)
+        return _run(stage, root, mode, datasets, manifest, disclosures, announcement_date)
 
 
-def _run(root, output, mode, datasets=None, manifest=None):
+def _run(root, output, mode, datasets=None, manifest=None, selected=None, announcement_date=None):
     source = root / "market_data"
     end = fulla_coverage.max_day(source, "stock_daily", "date")
     now = datetime.now(ZoneInfo("Asia/Shanghai")).date()
@@ -97,7 +115,7 @@ def _run(root, output, mode, datasets=None, manifest=None):
             TushareProvider(min_interval_sec=0.34, timeout=12, max_retries=2),
         )
         print("Reports", disclosures)
-        result = fulla_supplement.update(source, end, mode, now)
+        result = fulla_supplement.update(source, end, mode, now, disclosures=disclosures)
         minimum = 40
     else:
         calendar = fulla_coverage.read(source, "trading_calendar", ["date", "is_trading_day"])
@@ -106,7 +124,22 @@ def _run(root, output, mode, datasets=None, manifest=None):
         if not end or end > now or end.weekday() >= 5 or end not in set(sessions):
             raise ValueError("Unconfirmed stock_daily reference session")
         disclosures = {}
-        result = fulla_supplement.update(source, end, mode, now, datasets=datasets)
+        if selected:
+            if any(not fulla_coverage.files_for(source, name) for name in selected):
+                raise ValueError("Missing financial reference sample")
+            disclosures = fulla_cycle.weekly(
+                source,
+                end,
+                38 if mode == "monthly" else 16,
+                TushareProvider(min_interval_sec=0.34, timeout=12, max_retries=2),
+                datasets=selected,
+                announcement_date=announcement_date,
+            )
+        result = (
+            fulla_supplement.update(source, end, mode, now, datasets=datasets, disclosures=disclosures)
+            if datasets
+            else {}
+        )
         minimum = 2  # reference session and calendar; absent targets go into trial.json
     baseline = fulla_snapshot.build(root, source, minimum=minimum)
     if baseline != fulla_snapshot.build(root, source, minimum=minimum):
@@ -124,7 +157,7 @@ def _run(root, output, mode, datasets=None, manifest=None):
     }
     audit = fulla_coverage.coverage(source, feed, disclosures, result, rows)
     if datasets is not None:
-        plan = fulla_supplement.trial_plan(datasets)
+        plan = scope(datasets, selected)
         audit = {name: audit[name] for name in plan}
         rows = {name: audit[name]["rows"] for name in plan}
         for name in set(plan).intersection(fulla_coverage.APIS):
@@ -144,8 +177,9 @@ def _run(root, output, mode, datasets=None, manifest=None):
     }
     if datasets is not None:
         report.update(
-            requested=datasets,
-            archived_inputs=sorted(set(audit) - set(result)),
+            requested=[*(selected or []), *datasets],
+            announcement_date=str(announcement_date) if announcement_date else None,
+            archived_inputs=sorted(set(audit) - set(result) - set(disclosures)),
             source_snapshot=manifest["snapshot_id"] if manifest else None,
         )
     (output / "trial.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
@@ -173,12 +207,24 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("mode", choices=("weekly", "monthly"), nargs="?", default="weekly")
     parser.add_argument("--datasets", help="Comma-separated supplement names; omit for a full trial")
+    parser.add_argument("--disclosures", help="Comma-separated financial tables")
+    parser.add_argument(
+        "--announcement-date", type=date.fromisoformat, help="Single supplier announcement date"
+    )
     parser.add_argument("--manifest", type=Path, help="Verify focused sample against this snapshot JSON")
     args = parser.parse_args()
-    if args.manifest and args.datasets is None:
-        parser.error("--manifest requires --datasets")
+    if args.manifest and args.datasets is None and not args.disclosures:
+        parser.error("--manifest requires a scoped trial")
     try:
         names = parse_datasets(args.datasets) if args.datasets is not None else None
+        reports = parse_disclosures(args.disclosures) if args.disclosures is not None else None
     except ValueError as exc:
         parser.error(str(exc))
-    trial(args.root, args.mode, names, json.loads(args.manifest.read_text()) if args.manifest else None)
+    trial(
+        args.root,
+        args.mode,
+        names,
+        json.loads(args.manifest.read_text()) if args.manifest else None,
+        disclosures=reports,
+        announcement_date=args.announcement_date,
+    )

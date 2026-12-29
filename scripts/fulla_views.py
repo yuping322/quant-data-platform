@@ -1,5 +1,7 @@
 """Views of already collected, dated records. No synthetic dates or estimated holdings."""
 
+import re
+
 import pandas as pd
 
 from qdata.contracts import DEFAULT_CONTRACTS
@@ -109,14 +111,67 @@ def block_summary(trades, prices):
 
 def option_stats(source, start, end):
     info = read(source, "option_list")
-    info = info.sort_values("fetch_date").drop_duplicates("ts_code", keep="last").copy()
-    info["underlying_code"] = [
-        match_option_underlying(n, x) for n, x in zip(info.name, info.exchange, strict=True)
-    ]
     bars = recent(source, "option_daily", start, end)
-    f = bars.merge(info[["ts_code", "underlying_code", "call_put"]], on="ts_code", validate="m:1")
-    f = f.dropna(subset=["underlying_code", "volume", "open_interest"])
-    f = f[f.call_put.isin(["C", "P"])].copy()
+    return aggregate_options(info, bars)
+
+
+def _underlying(name, exchange, code):
+    # A quoted ETF identifier is unambiguous. A contract series code is not an ETF identifier.
+    suffix = {"SSE": "SH", "SZSE": "SZ", "SH": "SH", "SZ": "SZ"}.get(exchange)
+    match = re.fullmatch(r"(?:OP)?([15]\d{5})(?:\.(SH|SZ))?", str(code).strip())
+    if match and suffix:
+        expected = "SH" if match[1].startswith("5") else "SZ"
+        if suffix != expected or (match[2] and match[2] != suffix):
+            return None
+        return f"{match[1]}.{suffix}"
+    # Several distinct products include 50ETF in their abbreviated names.
+    # Avoid treating a STAR 50 product as the generic SSE 50 ETF.
+    if "科创" in name:
+        return None
+    return match_option_underlying(name, exchange)
+
+
+def aggregate_options(info, bars):
+    """Reconcile actual bars with static contract terms during their effective interval."""
+    info, bars = info.copy(), bars.copy()
+    bars["date"] = pd.to_datetime(bars.date)
+    if bars.duplicated(["ts_code", "date"]).any() or bars[["ts_code", "date"]].isna().any().any():
+        raise ValueError("option_daily: invalid or duplicate bar")
+    for col in ("list_date", "delist_date", "maturity_date"):
+        info[col] = pd.to_datetime(info.get(col), errors="coerce")
+    info["expiry"] = info[["delist_date", "maturity_date"]].min(axis=1)
+    info["underlying_code"] = [
+        _underlying(n, x, c)
+        for n, x, c in zip(
+            info.name.fillna(""),
+            info.exchange.fillna(""),
+            info.reindex(columns=["underlying"]).underlying,
+            strict=True,
+        )
+    ]
+    # Static terms may be observed after expiry. Never backdate the fetch_date
+    # or resolve conflicting records by blindly taking the newest snapshot.
+    terms = info[["ts_code", "exchange", "underlying_code", "call_put", "list_date", "expiry"]]
+    terms = terms.dropna(subset=["ts_code", "list_date", "expiry"]).drop_duplicates()
+    bars["_row"] = range(len(bars))
+    on = ["ts_code", "exchange"] if "exchange" in bars else ["ts_code"]
+    f = bars.merge(terms, on=on, how="left")
+    f = f.loc[f.date.between(f.list_date, f.expiry)].drop_duplicates(["_row", "underlying_code", "call_put"])
+    f = f.loc[~f.duplicated("_row", keep=False) & f.call_put.isin(["C", "P"])]
+    f = f.dropna(subset=["underlying_code", "volume", "open_interest", "amount"])
+    f = f.loc[f[["volume", "open_interest", "amount"]].ge(0).all(axis=1)]
+    unmatched = bars.loc[~bars._row.isin(f._row)]
+    missing = {day.date().isoformat(): len(group) for day, group in unmatched.groupby("date")}
+    absent = {}
+    for day, group in bars.groupby("date"):
+        active = terms.loc[(terms.list_date <= day) & (terms.expiry >= day), "ts_code"]
+        count = len(set(active) - set(group.ts_code))
+        if count:
+            stamp = day.date().isoformat()
+            absent[stamp] = count
+            missing[stamp] = missing.get(stamp, 0) + count
+    # Do not write biased PCRs for incomplete days. They can be retried.
+    f = f.loc[~f.date.isin(pd.to_datetime(list(missing)))].copy()
     f["call_volume"] = f.volume.where(f.call_put.eq("C"), 0.0)
     f["put_volume"] = f.volume.where(f.call_put.eq("P"), 0.0)
     stats = f.groupby(["date", "underlying_code"], as_index=False).agg(
@@ -128,6 +183,13 @@ def option_stats(source, start, end):
         put_volume=("put_volume", "sum"),
     )
     stats["pcr_volume"] = stats.put_volume / stats.call_volume.where(stats.call_volume.gt(0))
+    stats.attrs["coverage"] = {
+        "missing_codes": sorted(unmatched.ts_code.unique().tolist())[:50],
+        "unmatched_rows": len(unmatched),
+        "missing_by_day": missing,
+        "absent_bars_by_day": absent,
+        "raw_rows": len(bars),
+    }
     return stats
 
 

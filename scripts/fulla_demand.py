@@ -49,6 +49,7 @@ def plan(projects=None, datasets=None, *, required_only=False):
             "disclosure_trial": sorted(names.intersection(WEEKLY_EXTRA_DATASETS)),
             "supplement_trial": supplements,
             "trial_with_dependencies": trial,
+            "affected_views": fulla_supplement.affected_views(names),
             "backfill_supported": sorted(names.intersection(fulla_backfill.ALL_TABLES)),
         },
     }

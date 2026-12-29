@@ -20,19 +20,28 @@ on:
         required: false
         default: ""
         type: string
+      start_date:
+        description: "Optional YYYY-MM-DD for daily, shareholder and options tables"
+        type: string
+      end_date:
+        description: "Optional inclusive YYYY-MM-DD for daily, shareholder and options tables"
+        type: string
+      checkpoint:
+        description: "Optional batch ID. Saves pages to private Drive staging even in dry runs. Reuse same day, inputs and commit."
+        type: string
       max_audit_symbols:
         description: "Optional cap for per-symbol audit_opinion fallback (0 = all symbols)"
         required: false
         default: "0"
         type: string
       dry_run:
-        description: "Validate end-to-end on runner without modifying Google Drive"
+        description: "Never publish. Leave checkpoint blank for a fully read-only run"
         required: true
         default: true
         type: boolean
 
 concurrency:
-  group: routine-data-lake-update
+  group: ${{ inputs.dry_run && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
 
 permissions:
@@ -40,16 +49,29 @@ permissions:
 
 jobs:
   backfill:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'yuping322/quant-data-platform' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 345
 
     env:
+      CHECKPOINT: ${{ inputs.checkpoint }}
+      TABLES: ${{ inputs.tables }}
+      START_YEAR: ${{ inputs.start_year }}
+      END_YEAR: ${{ inputs.end_year }}
+      MAX_AUDIT_SYMBOLS: ${{ inputs.max_audit_symbols }}
+      FULLA_START_DATE: ${{ inputs.start_date }}
+      FULLA_END_DATE: ${{ inputs.end_date }}
+      RELEASE_ARCHIVE: _backup/releases/${{ github.run_id }}-${{ github.run_attempt }}
+      RCLONE_TPSLIMIT: "6"
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
 
     steps:
+      - name: Reject sampled publication
+        if: ${{ !inputs.dry_run }}
+        run: test "$MAX_AUDIT_SYMBOLS" = 0
+
       - name: Initialize workspace paths
         run: |
           echo "LOCAL_LAKE_DIR=${RUNNER_TEMP}/Shared_Quant_Market_Data_FullA" >> "$GITHUB_ENV"
@@ -58,6 +80,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
@@ -123,14 +146,26 @@ jobs:
             --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
           wait "$canonical_pid"
           rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
+          cp manifest.json "$RUNNER_TEMP/base-manifest.json"
+
+          python "$GITHUB_WORKSPACE/scripts/fulla_snapshot.py" verify "$LOCAL_LAKE_DIR"
+
+      - name: Load matching private pages for an explicit batch
+        id: cache
+        if: inputs.checkpoint != ''
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          prefix=$(python -m scripts.fulla_release checkpoint)
+          echo "::add-mask::$prefix"
+          echo "FULLA_STAGE=$prefix" >> "$GITHUB_ENV"
+          echo "FULLA_CHECKPOINT_DIR=$RUNNER_TEMP/pages" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/pages"
+          rclone mkdir "$GDRIVE_LAKE_PATH/$prefix"
+          rclone copy "$GDRIVE_LAKE_PATH/$prefix" "$RUNNER_TEMP/pages" --checksum --fast-list --include '*.parquet'
 
       - name: Run historical backfill and rebuild snapshot
         timeout-minutes: 100
-        env:
-          TABLES: ${{ inputs.tables }}
-          START_YEAR: ${{ inputs.start_year }}
-          END_YEAR: ${{ inputs.end_year }}
-          MAX_AUDIT_SYMBOLS: ${{ inputs.max_audit_symbols }}
         run: |
           set -euo pipefail
           args=(
@@ -143,6 +178,14 @@ jobs:
           if [ -n "${END_YEAR}" ]; then args+=(--end-year "$END_YEAR"); fi
           python -u -m scripts.fulla_backfill "${args[@]}"
 
+      - name: Preserve only completed private checkpoint pages, including after interrupted work
+        if: always() && steps.cache.outcome == 'success'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          rclone copy "$FULLA_CHECKPOINT_DIR" "$GDRIVE_LAKE_PATH/$FULLA_STAGE" --immutable --checksum --fast-list --include '*.parquet'
+          rclone check "$FULLA_CHECKPOINT_DIR" "$GDRIVE_LAKE_PATH/$FULLA_STAGE" --one-way --fast-list --include '*.parquet'
+
       - name: Verify portable snapshot without local catalog
         run: |
           set -euo pipefail
@@ -151,52 +194,53 @@ jobs:
           fi
           python scripts/fulla_snapshot.py verify "$LOCAL_LAKE_DIR"
 
+      - name: Check proposed backfill against the published baseline without publishing
+        if: inputs.dry_run
+        run: python -m scripts.fulla_release backfill --preview
+
       - name: Archive replaced tables, publish snapshot, and move CURRENT
         if: ${{ !inputs.dry_run }}
+        id: publish
         timeout-minutes: 55
         run: |
           set -euo pipefail
           args=(--fast-list --checkers 12 --tpslimit 6 --retries 5 --low-level-retries 12)
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
           sid=$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")
-          mapfile -t append_paths < <(python -c 'import json,sys; print(*json.load(open(sys.argv[1]))["appended_table_paths"],sep="\n",end="")' "$REPORT_JSON")
-          mapfile -t table_paths < <(python -c 'import json,sys; print(*json.load(open(sys.argv[1]))["replaced_table_paths"],sep="\n",end="")' "$REPORT_JSON")
-          mapfile -t legacy_files < <(python -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["replaced_files"]))' "$REPORT_JSON")
-          for rel in "${table_paths[@]}"; do
-            [[ "$rel" =~ ^(meta|event|quarterly|daily|macro)/[a-z_]+$ ]] || exit 1
-            rclone copy "$GDRIVE_LAKE_PATH/market_data/$rel" "$GDRIVE_LAKE_PATH/_backup/backfill_${sid}/$rel" "${args[@]}" || true
-          done
-          for relfile in "${legacy_files[@]}"; do
-            if [[ "$relfile" =~ ^(meta|event|quarterly|daily|macro)/[a-z_]+\.parquet$ ]]; then
-              rclone copyto "$GDRIVE_LAKE_PATH/market_data/$relfile" "$GDRIVE_LAKE_PATH/_backup/backfill_${sid}/$relfile" --retries 5 || true
-            fi
-          done
+          python - "$REPORT_JSON" <<'PYTHON'
+          import json, sys
+          if json.load(open(sys.argv[1]))["publishable"] is not True:
+              raise SystemExit("Refusing incomplete or sampled backfill")
+          PYTHON
           rclone copy "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" \
             "${args[@]}" --immutable --checksum --transfers 10
           rclone check "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" "${args[@]}" --one-way
           rclone copy "$LOCAL_LAKE_DIR/snapshots" "$GDRIVE_LAKE_PATH/snapshots" \
             --exclude "CURRENT" --immutable --checksum "${args[@]}"
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
-          for rel in "${append_paths[@]}"; do
-            [[ "$rel" == daily/daily_basic ]] || exit 1
-            rclone copy "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --immutable --checksum
-            rclone check "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --one-way
-          done
-          for rel in "${table_paths[@]}"; do
-            rclone sync "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}" --checksum
-            rclone check "$LOCAL_LAKE_DIR/market_data/$rel" "$GDRIVE_LAKE_PATH/market_data/$rel" "${args[@]}"
-          done
-          for relfile in "${legacy_files[@]}"; do
-            if [[ "$relfile" =~ ^(meta|event|quarterly|daily|macro)/[a-z_]+\.parquet$ ]]; then
-              rclone deletefile "$GDRIVE_LAKE_PATH/market_data/$relfile" || true
-            fi
-          done
+          python -m scripts.fulla_release backfill
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
-          rclone copyto "$LOCAL_LAKE_DIR/manifest.json" "$GDRIVE_LAKE_PATH/manifest.json" --retries 5
+          rclone cat "$GDRIVE_LAKE_PATH/manifest.json" | cmp - "$RUNNER_TEMP/base-manifest.json"
+          rclone copyto "$LOCAL_LAKE_DIR/manifest.json" "$GDRIVE_LAKE_PATH/manifest.json" --checksum --retries 5
           rclone cat "$GDRIVE_LAKE_PATH/manifest.json" | cmp - "$LOCAL_LAKE_DIR/manifest.json"
-          rclone copyto "$LOCAL_LAKE_DIR/snapshots/CURRENT" "$GDRIVE_LAKE_PATH/snapshots/CURRENT" --retries 5
+          rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
+          rclone copyto "$LOCAL_LAKE_DIR/snapshots/CURRENT" "$GDRIVE_LAKE_PATH/snapshots/CURRENT" --checksum --retries 5
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$LOCAL_LAKE_DIR/snapshots/CURRENT"
           echo "Published and verified backfill snapshot $sid"
+
+      - name: Restore compatibility files and receipt if CURRENT did not move
+        if: failure() && steps.publish.outcome == 'failure'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/release-ready" ]]; then
+            rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" > "$RUNNER_TEMP/observed"
+            if cmp -s "$RUNNER_TEMP/observed" "$RUNNER_TEMP/base-pointer"; then
+              python -m scripts.fulla_release restore
+            else
+              echo "::warning::CURRENT moved. Skipping automatic restore. Review $RELEASE_ARCHIVE"
+            fi
+          fi
 
       - name: Publish run summary
         if: always()

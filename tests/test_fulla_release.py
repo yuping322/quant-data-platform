@@ -1,0 +1,237 @@
+"""Fault-injection tests for the two FullA writers against a local Drive substitute."""
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import fulla_release as release
+
+OLD, NEW = ("snap_20261229121212_" + c * 10 for c in "ab")
+REPLACED = "quarterly/examples/2025.parquet"
+LEGACY = "quarterly/examples.parquet"
+ADD = "daily/another/2026_12_29.parquet"
+ORIGINAL = {LEGACY: b"legacy", REPLACED: b"old"}
+TARGET = {REPLACED: b"new", ADD: b"extra"}
+
+
+def tree(folder):
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def mock_drive(op, source, *args):
+    source = Path(source)
+    if op == "cat":
+        return source.read_bytes()
+    if op == "lsf":
+        return "\n".join(tree(source)).encode()
+    if op == "deletefile":
+        source.unlink()
+        return
+    dest = Path(args[0])
+    if op == "copyto":
+        shutil.copyfile(source, dest)
+        return
+    files = tree(source)
+    if "--files-from" in args:
+        names = Path(args[args.index("--files-from") + 1]).read_text().splitlines()
+        files = {k: files[k] for k in names}
+    if op == "check":
+        actual = tree(dest)
+        if "--one-way" in args:
+            actual = {k: actual[k] for k in files}
+        if actual != files:
+            raise ValueError("Transfer mismatch")
+        return
+    assert op == "copy"
+    for key, value in files.items():
+        path = dest / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if "--immutable" in args and path.exists():
+            assert path.read_bytes() == value
+        path.write_bytes(value)
+
+
+@pytest.fixture()
+def prepared(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "remote", mock_drive)
+    root = tmp_path / "candidate"
+    lake = tmp_path / "live"
+    for dest, name, shards in [(lake, OLD, ORIGINAL), (root, NEW, TARGET)]:
+        for path, data in shards.items():
+            file = dest / "market_data" / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        (dest / "snapshots").mkdir()
+        (dest / release.POINTER).write_text(name + "\n")
+        receipt = {
+            "v2_snapshot_id": name,
+            "routine": {"snapshot": name, "coverage": {"examples": {"rows": 3}}},
+        }
+        (dest / release.RECEIPT).write_text(json.dumps(receipt))
+        doc = {
+            "snapshot_id": name,
+            "status": "COMMITTED",
+            "partitions": [{"dataset": "examples"}],
+            "metadata": {
+                "rows": {"examples": 3},
+                "fulla_files": {k: hashlib.sha256(data).hexdigest() for k, data in shards.items()},
+            },
+        }
+        (dest / "snapshots" / f"{name}.json").write_text(json.dumps(doc))
+    for src, dst, name in [(root, lake, NEW), (lake, root, OLD)]:
+        shutil.copyfile(src / "snapshots" / f"{name}.json", dst / "snapshots" / f"{name}.json")
+    shutil.copyfile(lake / release.POINTER, tmp_path / "base-pointer")
+    shutil.copyfile(lake / release.RECEIPT, tmp_path / "base-manifest.json")
+    report = {"base_snapshot": OLD, "new_snapshot": NEW, "publishable": True, "replaced_tables": ["examples"]}
+    return root, lake, lake / "_backup/releases/1-1", tmp_path, report
+
+
+@pytest.mark.parametrize(
+    "problem", ["copy", "check", "digest", "pointer", "receipt", "race", "sample", "wrong", "unapproved"]
+)
+def test_unsafe_or_unverified_backup_never_modifies_live_files(prepared, monkeypatch, problem):
+    root, lake, archive, temp, report = prepared
+    if problem == "digest":
+        (lake / "market_data" / REPLACED).write_bytes(b"external")
+    elif problem == "pointer":
+        (lake / release.POINTER).write_text(NEW)
+    elif problem == "receipt":
+        (lake / release.RECEIPT).write_text("{}")
+    elif problem == "sample":
+        report["publishable"] = False
+    elif problem == "wrong":
+        report["base_snapshot"] = NEW
+    elif problem == "unapproved":
+        report["replaced_tables"] = []
+
+    def failing(op, src, *args):
+        if op in {"copy", "check"} and args[0] == archive:
+            if problem == op:
+                raise OSError("transfer interrupted")
+            if problem == "race" and op == "check":
+                (lake / release.POINTER).write_text(NEW)
+        return mock_drive(op, src, *args)
+
+    monkeypatch.setattr(release, "remote", failing)
+    before = tree(lake / "market_data")
+    with pytest.raises((ValueError, OSError)):
+        release.stage(root, lake, archive, temp, report=report)
+    assert not (temp / "release-ready").exists()
+    assert tree(lake / "market_data") == before
+
+
+@pytest.mark.parametrize("failure", ["manifest", "copy", "none"])
+def test_staged_interruption_recovered_idempotently(prepared, monkeypatch, failure):
+    root, lake, archive, temp, report = prepared
+
+    def interrupted(op, src, *args):
+        if op == "copy" and src == root / "market_data" and "--immutable" not in args:
+            raise OSError()
+        return mock_drive(op, src, *args)
+
+    if failure == "copy":
+        monkeypatch.setattr(release, "remote", interrupted)
+        with pytest.raises(OSError):
+            release.stage(root, lake, archive, temp, report=report)
+        monkeypatch.setattr(release, "remote", mock_drive)
+    else:
+        release.stage(root, lake, archive, temp, report=report)
+        assert tree(lake / "market_data") == TARGET
+        if failure == "manifest":
+            shutil.copyfile(root / release.RECEIPT, lake / release.RECEIPT)
+    assert (temp / "release-ready").exists()
+    assert tree(archive / "market_data") == ORIGINAL
+    for _ in range(2):
+        release.restore(lake, archive, temp)
+        assert tree(lake / "market_data") == ORIGINAL
+        assert (lake / release.POINTER).read_text() == OLD + "\n"
+        assert (lake / release.RECEIPT).read_bytes() == (temp / "base-manifest.json").read_bytes()
+
+
+@pytest.mark.parametrize("change", ["pointer", "receipt", "shard", "backup"])
+def test_recovery_never_overwrites_unknown_versions(prepared, change):
+    root, lake, archive, temp, report = prepared
+    release.stage(root, lake, archive, temp, report=report)
+    if change == "pointer":
+        (lake / release.POINTER).write_text(NEW + "\n")
+    elif change == "receipt":
+        (lake / release.RECEIPT).write_text("{}")
+    elif change == "shard":
+        (lake / "market_data" / ADD).write_bytes(b"external")
+    elif change == "backup":
+        (archive / "market_data" / LEGACY).write_bytes(b"corrupt")
+    before = tree(lake)
+    with pytest.raises(ValueError):
+        release.restore(lake, archive, temp)
+    assert tree(lake) == before
+
+
+def test_preview_only_reads_and_can_review_nonpublishable_samples(prepared, monkeypatch):
+    root, lake, archive, temp, report = prepared
+    report["publishable"] = False
+
+    def read_only(op, src, *args):
+        assert op == "cat"
+        return mock_drive(op, src, *args)
+
+    monkeypatch.setattr(release, "remote", read_only)
+    before = tree(temp)
+    release.stage(root, lake, archive, temp, report=report, preview=True)
+    assert tree(temp) == before
+    (root / release.RECEIPT).write_bytes((lake / release.RECEIPT).read_bytes())
+    with pytest.raises(ValueError, match="Receipt baseline mismatch"):
+        release.stage(root, lake, archive, temp, report=report, preview=True)
+
+
+def test_normal_writer_never_replaces_shards(prepared):
+    root, lake, archive, temp, _ = prepared
+    with pytest.raises(ValueError, match="Unapproved"):
+        release.stage(root, lake, archive, temp)
+
+
+def test_checkpoint_only_reusable_with_explicit_matching_parameters():
+    env = {
+        "CHECKPOINT": "batch_12",
+        "GITHUB_SHA": "abcdef",
+        "TABLES": "daily_basic",
+        "START_YEAR": "2015",
+        "END_YEAR": "",
+        "FULLA_START_DATE": "",
+        "FULLA_END_DATE": "",
+        "MAX_AUDIT_SYMBOLS": "0",
+        "TUSHARE_TOKEN": "example-credential",
+    }
+    key = release.checkpoint_key(env)
+    assert key.startswith("_staging/backfills/batch_12/")
+    assert env["TUSHARE_TOKEN"] not in key
+    assert release.checkpoint_key(dict(env, DRY_RUN="false")) == key
+    for name in env:
+        assert release.checkpoint_key({**env, name: env[name] + "2"}) != key
+    with pytest.raises(ValueError):
+        release.checkpoint_key(dict(env, CHECKPOINT="../unsafe"))
+
+
+def test_workflows_guard_every_publication_and_share_writer_lock():
+    groups = set()
+    for name in ["fulla-backfill", "routine-data-update"]:
+        path = Path(__file__).parents[1] / ".github/workflows" / f"{name}.yml"
+        workflow = yaml.safe_load(path.read_text())
+        groups.add(workflow["concurrency"]["group"])
+        steps = list(workflow["jobs"].values())[-1]["steps"]
+        publish = next(step for step in steps if step.get("id") == "publish")
+        assert "!inputs.dry_run" in publish["if"]
+        shell = publish["run"]
+        assert "|| true" not in shell and "rclone sync" not in shell
+        assert shell.index("fulla_release") < shell.index('cmp - "$RUNNER_TEMP/base-manifest.json"')
+        assert shell.index('cmp - "$LOCAL_LAKE_DIR/manifest.json"') < shell.rindex(
+            'cmp - "$RUNNER_TEMP/base-pointer"'
+        )
+        assert "release-ready" in steps[steps.index(publish) + 1]["run"]
+        for step in steps:
+            if "actions/upload-artifact" in step.get("uses", ""):
+                assert step["with"]["path"].endswith("_report.json")
+    assert len(groups) == 1 and "routine-data-lake-update" in groups.pop()

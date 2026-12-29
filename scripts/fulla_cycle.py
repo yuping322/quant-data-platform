@@ -1,4 +1,4 @@
-"""Gate the 15 FullA session feeds and the weekly disclosure refresh before publication."""
+"""Gate the 15 FullA session feeds and the disclosure refresh before publication."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,28 +37,72 @@ def validate_addition(name: str, frame: pd.DataFrame) -> None:
         raise ValueError(f"{name}: {errors}")
 
 
-def new_disclosures(name: str, folder: Path, data: pd.DataFrame) -> pd.DataFrame:
-    """Date cohorts are fetched by public announcement, grouped by actual report year."""
-    contract = DEFAULT_CONTRACTS.get(name)
-    keys = list(contract.storage_key)
+def new_disclosures(name: str, folder: Path, data: pd.DataFrame, *, audit=None) -> pd.DataFrame:
+    """Compare the entire publication identity. Keep distinct disclosure dates independent."""
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
     if data[keys].isna().any().any():
         raise ValueError(f"{name}: incomplete disclosure key")
-    incoming = data.drop_duplicates().copy()
-
-    def normalized_keys(frame: pd.DataFrame) -> pd.MultiIndex:
-        key = frame[keys].copy()
-        for col in keys:
-            if col.endswith("_date"):
-                key[col] = pd.to_datetime(key[col], errors="raise").dt.strftime("%Y-%m-%d")
-            else:
-                key[col] = key[col].astype(str).str.replace(r"\.0$", "", regex=True)
-        return pd.MultiIndex.from_frame(key)
-
-    existing = [pd.read_parquet(f, columns=keys) for f in folder.glob("*.parquet")]
-    if not existing:
+    files = sorted(folder.glob("*.parquet"))
+    if not files:
         raise ValueError(f"Missing history {name}")
-    taken = normalized_keys(pd.concat(existing, ignore_index=True))
-    return incoming.loc[~normalized_keys(incoming).isin(taken)]
+    fields = [] if audit is None else [c for c in data if c not in (*keys, "_revision_flag")]
+    return fulla_coverage.unseen(
+        folder.parents[1], name, data.drop_duplicates(), files, keys, fields, {} if audit is None else audit
+    )
+
+
+PAGE_SIZE = 5000
+
+
+def disclosure_day(provider, name, day, folder, checkpoint):
+    """Only publish a whole day. Resume verified full pages after an interrupted request."""
+    parts, seen = [], set()
+    offset = 0
+    folder = folder / "pages" / name / str(day)
+    for page in range(60):
+        if page < len(checkpoint):
+            fingerprint = checkpoint[page]
+            if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                raise ValueError("Invalid financial checkpoint")
+            path = folder / f"{fingerprint}.parquet"
+            if not path.exists() or fulla_snapshot.digest(path) != fingerprint:
+                del checkpoint[page:]
+                raise ValueError("Unverified financial page")
+            frame = pd.read_parquet(path)
+        else:
+            params = {"include_revision_flag": True}
+            if offset:
+                params.update(limit=PAGE_SIZE, offset=offset)
+            response = provider.fetch(ProviderRequest(dataset=name, start=day, end=day, parameters=params))
+            if response.error or response.data is None:
+                raise RuntimeError("Unavailable financial response")
+            frame = response.data
+        if frame.empty:
+            break
+        if offset and len(frame) > PAGE_SIZE:
+            raise ValueError("Ignored financial page size")
+        hashes = set(pd.util.hash_pandas_object(frame, index=False))
+        if seen.intersection(hashes):
+            raise ValueError("Repeated or overlapping financial pages")
+        seen.update(hashes)
+        parts.append(frame)
+        if len(frame) < PAGE_SIZE:
+            break
+        if page == len(checkpoint):
+            from tempfile import TemporaryDirectory
+
+            folder.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=folder) as temp:
+                saved = write_atomic_parquet(frame, Path(temp) / "page.parquet")
+                fingerprint = fulla_snapshot.digest(saved)
+                target = folder / f"{fingerprint}.parquet"
+                if not target.exists():
+                    os.link(saved, target)
+                checkpoint.append(fingerprint)
+        offset += len(frame)
+    else:
+        raise ValueError("Financial page budget")
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
 def resolve_revisions(frame, keys):
@@ -86,9 +131,25 @@ def resolve_revisions(frame, keys):
     return pd.concat(keep, ignore_index=True), held, resolved
 
 
-def weekly(root: Path, through: date, days: int, provider: Any, *, backlog=None) -> dict[str, Any]:
+def weekly(
+    root: Path,
+    through: date,
+    days: int,
+    provider: Any,
+    *,
+    backlog=None,
+    pages=None,
+    datasets=None,
+    announcement_date=None,
+) -> dict[str, Any]:
     report: dict[str, Any] = {}
-    for name in WEEKLY_EXTRA_DATASETS:
+    selected = WEEKLY_EXTRA_DATASETS if datasets is None else list(dict.fromkeys(datasets))
+    if not selected or set(selected) - set(WEEKLY_EXTRA_DATASETS) or days < 0 or (not days and not backlog):
+        raise ValueError("Invalid disclosure scope")
+    if announcement_date and announcement_date > through:
+        raise ValueError("Announcement date after reference session")
+    for name in selected:
+        checkpoints = dict((pages or {}).get(name, {}))
         frames = []
         review = root.parent / "disclosure_review" / name
         retry_days = {date.fromisoformat(d) for d in (backlog or {}).get(name, [])}
@@ -98,27 +159,31 @@ def weekly(root: Path, through: date, days: int, provider: Any, *, backlog=None)
             unresolved = new_disclosures(name, folder, pd.read_parquet(file))
             retry_days.update(date.fromisoformat(str(x)[:10]) for x in unresolved.pub_date)
         lookback = {through - timedelta(days=i) for i in range(days)}
-        dates = sorted(lookback | retry_days, reverse=True)
+        dates = [announcement_date] if announcement_date else sorted(lookback | retry_days, reverse=True)
         for index, day in enumerate(dates):
-            response = provider.fetch(
-                ProviderRequest(dataset=name, start=day, end=day, parameters={"include_revision_flag": True})
-            )
-            if response.error or response.data is None or len(response.data) >= 5000:
+            checkpoint = list(checkpoints.pop(str(day), []))
+            try:
+                frame = disclosure_day(provider, name, day, review.parent, checkpoint)
+            except Exception:
+                if checkpoint:
+                    checkpoints[str(day)] = checkpoint
                 failed.append(day.isoformat())
                 print(f"::warning::{name} unavailable or possibly truncated on {day}")
                 if len(failed) >= 3:
                     failed.extend(str(d) for d in dates[index + 1 :])
                     break
                 continue
-            if not response.data.empty:
-                frames.append(response.data)
+            if not frame.empty:
+                frames.append(frame)
         report[name] = {"appended": 0}
         if failed:
             report[name].update(warning="Disclosure dates pending", retry_days=failed)
+            if checkpoints:
+                report[name]["retry_pages"] = checkpoints
         if not frames:
             continue
         folder = root / "quarterly" / name
-        fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True))
+        fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True), audit=report[name])
         keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
         fresh, pending, resolved = resolve_revisions(fresh, keys)
         held = len(pending)
@@ -172,18 +237,33 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             shard = source / "daily" / name / (day.replace("-", "_") + ".parquet")
             validate_addition(name, pq.read_table(shard).to_pandas())
     extra = {}
-    if mode in ("weekly", "monthly") and not promote and not requested:
+    end = date.fromisoformat(feed["through"])
+    retry_only = bool(
+        mode == "daily"
+        and prior.get("through") == str(end)
+        and (prior.get("retry_windows") or prior.get("disclosures"))
+    )
+    if not promote and not requested and (not retry_only or prior.get("disclosures")):
         extra = weekly(
             source,
-            date.fromisoformat(feed["through"]),
-            38 if mode == "monthly" else 16,
+            end,
+            0 if retry_only else {"daily": 3, "weekly": 16, "monthly": 38}[mode],
             TushareProvider(min_interval_sec=0.3, timeout=12, max_retries=2),
             backlog=prior.get("disclosures"),
+            pages=prior.get("disclosure_pages"),
+            datasets=list(prior["disclosures"]) if retry_only else None,
         )
     supplement = {}
     if not promote and not requested:
         supplement = fulla_supplement.update(
-            source, date.fromisoformat(feed["through"]), mode, observed, priority=prior.get("deferred", [])
+            source,
+            end,
+            mode,
+            observed,
+            priority=prior.get("deferred", []),
+            retry_windows=prior.get("retry_windows"),
+            disclosures=extra,
+            retry_only=retry_only,
         )
     current = fulla_snapshot.build(root, source)
     if current != fulla_snapshot.build(root, source):
@@ -198,9 +278,9 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     audit = fulla_coverage.coverage(
         source, dict(feed, through=actual), extra, supplement, verification["by_table"]
     )
-    if requested or promote:
+    if requested or promote or retry_only:
         for name, info in prior.get("coverage", {}).items():
-            if name not in fulla_sessions.APIS:
+            if name not in fulla_sessions.APIS and name not in extra and name not in supplement:
                 audit[name] = dict(info, rows=audit[name]["rows"])
     health = classify(audit)
     summary = refresh_manifest(source, manifest, snapshot_id=current)
@@ -210,13 +290,20 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         state["coverage"] = audit
         deferred = set(prior.get("deferred", [])) - supplement.keys()
         state["deferred"] = sorted(deferred | {k for k, v in supplement.items() if v["state"] == "deferred"})
-        if mode in ("weekly", "monthly") and not promote and not requested:
-            state["wide_retry"] = sorted(
-                set(health["retry"] + health["missing"]) - set(fulla_supplement.DAILY)
+        if not promote and not requested:
+            windows = fulla_supplement.refresh_plan(
+                mode, end, retry_windows=prior.get("retry_windows"), retry_only=retry_only, disclosures=extra
             )
+            retry = set(health["retry"] + health["missing"]) & windows.keys()
+            state["retry_windows"] = {k: str(end - timedelta(days=windows[k])) for k in sorted(retry)}
+            state["wide_retry"] = sorted(retry - set(fulla_supplement.planned("daily")))
             state["retry_mode"] = mode if state["wide_retry"] else None
             state["disclosures"] = {k: v["retry_days"] for k, v in extra.items() if v.get("retry_days")}
-            state["weekly"] = str(observed)
+            state["disclosure_pages"] = {
+                k: v["retry_pages"] for k, v in extra.items() if v.get("retry_pages")
+            }
+            if mode in ("weekly", "monthly"):
+                state["weekly"] = str(observed)
             if mode == "monthly":
                 state["monthly"] = str(observed)
         doc = json.loads(manifest.read_text())

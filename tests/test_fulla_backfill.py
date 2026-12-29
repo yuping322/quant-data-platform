@@ -413,7 +413,8 @@ def test_fulla_backfill_workflow_safety_and_shell_syntax() -> None:
     assert "workflow_dispatch" in triggers
     assert "schedule" not in triggers
     assert triggers["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert doc["concurrency"]["group"] == "routine-data-lake-update"
+    assert "routine-data-lake-update" in doc["concurrency"]["group"]
+    assert "inputs.dry_run" in doc["concurrency"]["group"]
     assert doc["concurrency"]["cancel-in-progress"] is False
     for job in doc["jobs"].values():
         for step in job["steps"]:

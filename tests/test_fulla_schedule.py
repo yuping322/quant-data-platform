@@ -1,48 +1,95 @@
-"""Exercise the actual schedule decision with simulated GitHub responses."""
+"""Exercise the actual schedule decision with simulated lake receipts."""
 
 import json
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 import yaml
+
+from qdata.contracts import DEFAULT_CONTRACTS
+from scripts import fulla_health, fulla_release
 
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "routine-data-update.yml"
 
 
 @pytest.mark.parametrize(
-    ("cron", "primary"),
-    [("37 20 * * 1-5", "17 11 * * 1-5"), ("37 11 * * 6", "17 2 * * 6")],
-)
-@pytest.mark.parametrize(
     ("outcome", "expected"),
-    [("success", "no"), ("failure", "yes"), ("stale", "yes"), ("unavailable", "yes"), ("absent", "yes")],
+    [
+        ("success", True),
+        ("failed", False),
+        ("stale", False),
+        ("weekly", False),
+        ("monthly", False),
+        ("deferred", False),
+        ("missing", False),
+        ("moved", False),
+        ("disclosures", False),
+        ("retry_windows", False),
+        ("before_weekly", True),
+        ("after_weekly", False),
+    ],
 )
-def test_retry_only_after_missed_or_failed_primary(tmp_path, monkeypatch, cron, primary, outcome, expected):
-    doc = yaml.safe_load(WORKFLOW.read_text())
-    script = doc["jobs"]["decide"]["steps"][0]["run"]
-    code = script.split("<<'PYTHON'\n")[1].split("\nPYTHON")[0]
+def test_retry_only_after_missed_or_failed_primary(monkeypatch, outcome, expected):
+    sid = "snap_20261229101213_aabbccddee"
+    coverage = {c.name: {"rows": 1, "state": "ok"} for c in DEFAULT_CONTRACTS.list()}
+    state = {
+        "snapshot": sid,
+        "coverage": coverage,
+        "through": "2026-12-29",
+        "weekly": "2026-12-26",
+        "monthly": "2026-12-05",
+    }
+    now = datetime(2026, 12, 30, 4, 37)
+    if outcome in {"before_weekly", "after_weekly"}:
+        now = datetime(2027, 1, 2, 4 if outcome == "before_weekly" else 19, 37)
+    if outcome == "failed":
+        coverage["stock_daily"]["state"] = "failed"
+    if outcome == "missing":
+        del coverage["stock_daily"]
+    if outcome in {"weekly", "monthly"}:
+        state[outcome] = "2026-11-01"
+    if outcome in {"deferred", "disclosures", "retry_windows"}:
+        state[outcome] = ["pending"]
+    doc = {
+        "snapshot_id": sid,
+        "status": "COMMITTED",
+        "partitions": [{}],
+        "metadata": {"rows": dict.fromkeys(coverage, 1), "fulla_files": {"meta/test.parquet": "a" * 64}},
+    }
+    files = {
+        "lake/snapshots/CURRENT": sid.encode(),
+        "lake/snapshots/" + sid + ".json": json.dumps(doc).encode(),
+        "lake/manifest.json": json.dumps({"v2_snapshot_id": sid, "routine": state}).encode(),
+    }
+
+    def sessions(lake, doc, cutoff):
+        if outcome == "moved":
+            files["lake/snapshots/CURRENT"] = b"moved"
+        assert (cutoff - now.date()).days == int(now.hour >= 16)
+        return {"stock_daily": "2026-12-28" if outcome == "stale" else "2026-12-29"}
+
+    monkeypatch.setattr(fulla_health, "verify_sessions", sessions)
+    assert fulla_release.healthy("lake", now, reader=lambda cmd, path: files[path]) == expected
+
+
+def test_decision_errors_cannot_suppress_backup(tmp_path, monkeypatch):
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
-    monkeypatch.setenv("CRON", cron)
+    monkeypatch.setenv("GDRIVE_LAKE_PATH", "lake")
+    monkeypatch.setattr("sys.argv", ["fulla_release", "retry"])
 
-    def fake_api(*args, **kwargs):
-        if outcome == "unavailable":
-            raise subprocess.TimeoutExpired("gh", 45)
-        stamp = datetime.now(timezone.utc) - timedelta(days=2 if outcome == "stale" else 0)
-        row = {
-            "display_title": f"FullA v2 · {primary}",
-            "conclusion": "failure" if outcome == "failure" else "success",
-            "created_at": stamp.isoformat(),
-        }
-        return json.dumps({"workflow_runs": [] if outcome == "absent" else [row]})
+    def unavailable(*args):
+        raise OSError()
 
-    monkeypatch.setattr(subprocess, "check_output", fake_api)
-    exec(compile(code, str(WORKFLOW), "exec"), {})
-    assert output.read_text().strip() == f"run={expected}"
+    monkeypatch.setattr(fulla_release, "healthy", unavailable)
+    fulla_release.main()
+    assert output.read_text().strip() == "run=yes"
+    text = WORKFLOW.read_text()
+    assert "display_title" not in text and "needs.decide.outputs.run != 'no'" in text
+    assert text.count("37 20 * * 1-5") >= 2 and text.count("37 11 * * 6") >= 2
 
 
 def test_only_one_scheduled_writer_and_immutable_runtime():
@@ -60,8 +107,16 @@ def test_verified_release_is_the_default_for_all_events():
     job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]
     steps = job["steps"]
     checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
-    assert len(checkouts) == 1 and "if" not in checkouts[0]
-    ref = checkouts[0]["with"]["ref"]
+    verify, release, controls = checkouts
+    assert "inputs.verify_main && inputs.dry_run" in verify["if"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert "github.repository == 'yuping322/quant-data-platform'" in job["if"]
+    assert verify["with"]["ref"] == controls["with"]["ref"] == "${{ github.sha }}"
+    assert all(not s["with"]["persist-credentials"] for s in checkouts)
+    assert "!inputs.verify_main" in release["if"]
+    publish = next(s for s in steps if s.get("id") == "publish")
+    assert "!inputs.verify_main && !inputs.dry_run" in publish["if"]
+    ref = release["with"]["ref"]
     env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
     assert env["RESOLVED_REF"] == "routine-lake-v2-r4"
@@ -74,7 +129,7 @@ def test_scheduled_catch_up_and_retry_gate_after_publication():
     assert text.index("fulla_status --schedule") < text.index("scripts.fulla_cycle")
     assert text.index("Published and verified") < text.index("fulla_status --check")
     assert text.index("Upload run report artifact") < text.index("fulla_status --check")
-    assert "failure() && !inputs.dry_run" in text
+    assert text.index("fulla_status --check") < text.index("failure() && !inputs.dry_run")
     assert "scripts/fulla-constraints.txt" in text
 
 

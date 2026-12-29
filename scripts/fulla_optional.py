@@ -67,11 +67,13 @@ def reported(refresh, audit):
     if not codes:
         return pd.DataFrame()
     n = min(40 if audit else 20, len(codes))
-    offset = (refresh.observed.toordinal() // 7 * n) % len(codes)
+    stride = 1 if audit else 7
+    offset = (refresh.observed.toordinal() // stride * n) % len(codes)
     start = (pd.Timestamp(refresh.end) - pd.Timedelta(days=540 if audit else 215)).strftime("%Y%m%d")
     stop = refresh.window["end_date"]
     parts = []
-    for code in (codes + codes)[offset : offset + n]:
+    sample = (codes + codes)[offset : offset + n]
+    for code in sample:
         rows = refresh.pages(api, ts_code=code, start_date=start, end_date=stop)
         if rows.empty:
             continue
@@ -80,9 +82,15 @@ def reported(refresh, audit):
         ann = pd.to_datetime(rows.ann_date.astype("string"), format="%Y%m%d", errors="coerce")
         period = pd.to_datetime(rows.end_date.astype("string"), format="%Y%m%d", errors="coerce")
         parts.append(rows.loc[ann.le(pd.Timestamp(stop)) & ann.ge(period) & period.ge(pd.Timestamp(start))])
-    return (
+    result = (
         pd.concat(parts, ignore_index=True).assign(fetch_date=refresh.observed) if parts else pd.DataFrame()
     )
+    result.attrs["sample"] = {
+        "eligible": len(codes),
+        "requested": sample,
+        "reported": sorted(result.ts_code.unique().tolist()) if not result.empty else [],
+    }
+    return result
 
 
 def calendar_values(data):
@@ -218,7 +226,10 @@ def optional(refresh, name):
         filing = ["ts_code", "end_date", "ann_date"]
         if raw.duplicated([*filing, "holder_name"]).any():
             raise ValueError("ambiguous shareholder ranks")
+        raw = raw.assign(hold_amount=pd.to_numeric(raw.hold_amount, errors="raise"))
         raw = raw.assign(rank=raw.groupby(filing).hold_amount.rank(method="min", ascending=False))
+        # Ties receive the same rank. append() quarantines conflicting identities
+        # instead of using row order to invent a business key.
         return raw.rename(
             columns={
                 "ts_code": "symbol",

@@ -805,7 +805,14 @@ class TushareProvider(Provider):
         if dataset in fin_dispatch:
             endpoint, norm_fn = fin_dispatch[dataset]
             if trade_date:
-                raw = self._call(endpoint, ann_date=trade_date)
+                page = {
+                    key: request.parameters[key] for key in ("limit", "offset") if key in request.parameters
+                }
+                raw = self._call(endpoint, ann_date=trade_date, **page)
+                if page and not raw.empty and (
+                    "ann_date" not in raw or not raw.ann_date.astype(str).eq(trade_date).all()
+                ):
+                    raise ValueError("Financial page ignored announcement date")
             else:
                 raw = self._call(endpoint, start_date=start, end_date=end)
             if raw.empty:

@@ -12,6 +12,14 @@ on:
         description: Comma-separated supplements (e.g. shareholder,option_stats) or all for a full trial
         required: true
         default: all
+      disclosures:
+        type: string
+        description: Optional financial tables, comma-separated. With datasets=all only these tables run.
+        default: ''
+      announcement_date:
+        type: string
+        description: Optional YYYY-MM-DD with financial tables
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -33,6 +41,8 @@ jobs:
       - name: Read compatibility sample
         env:
           DATASETS: ${{ inputs.datasets }}
+          DISCLOSURES: ${{ inputs.disclosures }}
+          ANNOUNCEMENT_DATE: ${{ inputs.announcement_date }}
           RCLONE_TPSLIMIT: '6'
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -42,7 +52,8 @@ jobs:
           export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
           trap 'unlink "$RCLONE_CONFIG"' EXIT
           printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
-          if [[ "$DATASETS" == all ]]; then
+          if [[ -n "$ANNOUNCEMENT_DATE" && -z "$DISCLOSURES" ]]; then exit 1; fi
+          if [[ "$DATASETS" == all && -z "$DISCLOSURES" ]]; then
             rclone lsf "$LAKE/market_data" -R --files-only --fast-list > "$RUNNER_TEMP/list"
           else
             sid="$(rclone cat "$LAKE/snapshots/CURRENT")"
@@ -54,13 +65,15 @@ jobs:
           import sys, re, datetime, json, os
           from pathlib import Path
           from scripts.fulla_sessions import APIS
-          from scripts.fulla_trial import parse_datasets, sample_files
+          from scripts.fulla_trial import parse_datasets, parse_disclosures, sample_files
           root = Path(sys.argv[1])
-          if os.environ["DATASETS"] != "all":
+          if os.environ["DATASETS"] != "all" or os.environ["DISCLOSURES"]:
+              names = parse_datasets(os.environ["DATASETS"]) if os.environ["DATASETS"] != "all" else []
+              reports = parse_disclosures(os.environ["DISCLOSURES"]) if os.environ["DISCLOSURES"] else []
               doc = json.loads((root / "snapshot.json").read_text())
               if doc["snapshot_id"] != os.environ["SNAPSHOT_ID"] or doc["status"] != "COMMITTED":
                   raise ValueError("Invalid published manifest")
-              for path in sample_files(doc["metadata"]["fulla_files"], parse_datasets(os.environ["DATASETS"])):
+              for path in sample_files(doc["metadata"]["fulla_files"], names, reports):
                   print(path)
               sys.exit(0)
           files=(root/"list").read_text().splitlines()
@@ -79,12 +92,17 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           DATASETS: ${{ inputs.datasets }}
+          DISCLOSURES: ${{ inputs.disclosures }}
+          ANNOUNCEMENT_DATE: ${{ inputs.announcement_date }}
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
         run: |
           set -euo pipefail
           flags=()
-          if [[ "$DATASETS" != all ]]; then
-            flags=("--datasets=$DATASETS" --manifest "$RUNNER_TEMP/snapshot.json")
+          if [[ "$DATASETS" != all || -n "$DISCLOSURES" ]]; then
+            flags=(--manifest "$RUNNER_TEMP/snapshot.json")
+            if [[ "$DATASETS" != all ]]; then flags+=("--datasets=$DATASETS"); fi
+            if [[ -n "$DISCLOSURES" ]]; then flags+=("--disclosures=$DISCLOSURES"); fi
+            if [[ -n "$ANNOUNCEMENT_DATE" ]]; then flags+=("--announcement-date=$ANNOUNCEMENT_DATE"); fi
           fi
           python -u -m scripts.fulla_trial "$RUNNER_TEMP/test" "$MODE" "${flags[@]}"
 

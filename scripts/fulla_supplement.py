@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import time
-from datetime import timedelta
-from functools import lru_cache
+from datetime import date, timedelta
+from functools import cache, lru_cache
 
 import pandas as pd
 
 from qdata.providers import TushareProvider
-from scripts.fulla_coverage import LEGACY, append, max_day, read
+from scripts.fulla_coverage import APIS, LEGACY, META, append, files_for, max_day, read
 from scripts.fulla_derived import derive, recent
 from scripts.fulla_intraday import fallback
 from scripts.fulla_macro import fetch_macro
@@ -34,6 +34,27 @@ VIEWS = (
 NEWS = ("news_raw", "news_sources", "news_flash", "stock_news")
 NEWS_VIEWS = ("news_sentiment_daily", "industry_news_sentiment", "concept_sentiment")
 DAILY = (
+    "trading_calendar",
+    "stock_info",
+    "name_history",
+    "etf_list",
+    "industry",
+    "index_weight",
+    "index_components",
+    "option_list",
+    "option_daily",
+    "option_stats",
+    "shareholder",
+    "repurchase",
+    "top10_float_shareholders",
+    "top_shareholders",
+    "performance_express",
+    "equity_pledge",
+    "stock_pledge_detail",
+    "audit_opinion",
+    "shareholder_changes",
+    "performance_forecast",
+    "dragon_tiger_detail",
     "shibor_rate",
     "stock_suspend",
     "st_history",
@@ -87,10 +108,11 @@ SCOPE = {
     "news_sentiment_daily": "新浪标记个股 / 词典法",
     "concept_sentiment": "新浪快讯与已观测概念",
     "industry_news_sentiment": "申万一级 / 按已报道股票等权",
-    "audit_opinion": "每周轮换最多40只股票",
+    "audit_opinion": "每日轮换最多40只股票 / 非全市场",
     "fund_portfolio": "每周轮换最多20只股票或混合基金",
     "revenue_composition": "最近披露期结束的半年报或年报按产品统计",
     "bond_yield": "US Treasury",
+    "etf_share_flow": "仅有可核验公告日的份额",
     "stock_minute": "latest SSE 50",
     "index_minute": "tracked indices",
     "option_daily": "SSE and SZSE",
@@ -464,7 +486,13 @@ class Refresh:
         if name in ("etf_nav_premium", "etf_share_flow", "fund_nav"):
             return self.etf(name)
         if name == "option_list":
-            data = concat([self.pages("opt_basic", exchange=ex) for ex in ("SSE", "SZSE")])
+            parts = []
+            for exchange in ("SSE", "SZSE"):
+                contracts = self.pages("opt_basic", exchange=exchange)
+                if contracts.empty or not contracts.exchange.eq(exchange).all():
+                    raise ValueError("missing option exchange")
+                parts.append(contracts)
+            data = concat(parts)
             return data.rename(columns={"opt_code": "underlying"}).assign(
                 fetch_date=self.observed
             ), "opt_basic"
@@ -474,18 +502,20 @@ class Refresh:
         return self.cross_section(name)
 
     def etf(self, name):
+        from scripts.fulla_cross_market import etf_publication
+
         if name == "etf_share_flow":
             frame = normalized(self.batches("fund_share"), {"ts_code": "etf_code"})
             if frame.empty:
                 return frame, "fund_share"
-            frame["ann_date"] = frame.date
+            frame = etf_publication(frame, self.observed, shares=True)
         else:
             frame = normalized(
                 self.batches("fund_nav", "nav_date", market="E"), {"nav_date": "date", "ts_code": "etf_code"}
             )
             if frame.empty:
                 return frame, "fund_nav"
-            frame = frame[pd.to_datetime(frame.ann_date, errors="coerce").dt.date <= self.observed]
+            frame = etf_publication(frame, self.observed)
             if name == "fund_nav":
                 return frame.rename(
                     columns={"etf_code": "fund_code", "unit_nav": "nav", "accum_nav": "acc_nav"}
@@ -499,6 +529,49 @@ class Refresh:
         data = data[data.unit_nav > 0].copy()
         data["premium_rate"] = data.close / data.unit_nav - 1
         return data, "fund_nav"
+
+    def daily_basic(self):
+        """Validate the published stock denominator before fetching only uncovered sessions."""
+        from scripts.fulla_daily_basic import _METRICS, _covered
+
+        last = max_day(self.source, "daily_basic", "date")
+        start = min(self.start, last) if last else self.start
+        prices = recent(self.source, "stock_daily", start, self.end)
+        if prices.empty or prices.duplicated(["date", "symbol"]).any():
+            raise ValueError("invalid stock reference")
+        previous = {}
+        if last:
+            history = recent(self.source, "daily_basic", start, self.end)
+            previous = {
+                d: f.set_index("symbol").reindex(columns=_METRICS)
+                for d, f in history.groupby(pd.to_datetime(history.date).dt.date)
+            }
+        missing = {}
+        covered = []
+        parts = []
+        for day, bars in prices.groupby(pd.to_datetime(prices.date).dt.date):
+            expected = set(bars.symbol)
+            old = previous.get(day)
+            if _covered(old, expected):
+                covered.append(str(day))
+                continue
+            stamp = day.strftime("%Y%m%d")
+            raw = self.pages("daily_basic", trade_date=stamp)
+            if raw.empty or not raw.trade_date.astype(str).eq(stamp).all() or raw.ts_code.duplicated().any():
+                missing[str(day)] = len(expected)
+                continue
+            frame = normalize_daily_basic(raw)
+            current = frame.set_index("symbol").reindex(columns=_METRICS)
+            if old is not None:
+                current = pd.concat([old, current.loc[~current.index.isin(old.index)]])
+            if not _covered(current, expected):
+                missing[str(day)] = len(expected - set(current.index))
+                continue
+            parts.append(frame)
+        data = concat(parts)
+        data.attrs["covered"] = covered
+        data.attrs["coverage"] = {"missing_codes": [], "missing_by_day": missing}
+        return data
 
     def cross_section(self, name):
         endpoints = {
@@ -549,6 +622,18 @@ class Refresh:
             api, mapping = ranges[name]
             raw = self.pages(api, **self.window)
             frame = normalized(raw, mapping)
+            if name == "bond_yield":
+                try:
+                    from scripts.fulla_cross_market import domestic_yields
+
+                    cn = domestic_yields(self.start, self.end)
+                    if frame.empty:
+                        return cn, "eastmoney.cn"
+                    frame["date"] = pd.to_datetime(frame.date)
+                    frame = frame.merge(cn, on="date", how="outer", validate="1:1")
+                    return frame, "us_tycr+eastmoney.cn"
+                except Exception as exc:
+                    self.fallbacks[name] = "cn_" + error_kind(exc)
             if name == "shareholder_changes" and not frame.empty and "in_de" in frame.columns:
                 direction = frame["in_de"].astype("string").str.strip().str.upper()
                 frame["direction"] = direction
@@ -562,7 +647,10 @@ class Refresh:
             return frame, api
         api, mapping = endpoints[name]
         if name == "option_daily":
-            raw = concat([self.batches(api, exchange=ex) for ex in ("SSE", "SZSE")])
+            parts = [self.batches(api, exchange=ex) for ex in ("SSE", "SZSE")]
+            if any(p.empty or set(p.trade_date.astype(str)) != set(self.days) for p in parts):
+                raise ValueError("missing option exchange session")
+            raw = concat(parts)
         else:
             raw = self.batches(api)
         if raw.empty:
@@ -606,17 +694,16 @@ def error_kind(exc):
 
 
 def planned(mode):
-    if mode == "daily":
-        return list(DAILY)
-    return list(
-        dict.fromkeys(
-            [*sorted(LEGACY), *DAILY, *VIEWS, *STATEMENTS, *EXTRA, *OTHER, *OPTIONAL, "institution_holdings"]
+    requested = list(DAILY)
+    if mode != "daily":
+        requested.extend(
+            [*sorted(LEGACY), *VIEWS, *STATEMENTS, *EXTRA, *OTHER, *OPTIONAL, "institution_holdings"]
         )
-    )
+    return [n for n in _ordered(requested) if n not in APIS and n not in STATEMENTS.values()]
 
 
-# Only for explicitly scoped trials. Primary feeds and disclosure parents
-# are sample inputs, never extra live calls. The routine schedule is unchanged.
+# Trials, regular runs and retries all use this dependency graph.
+# Primary feeds and statement parents are archived inputs in this pass.
 TRIAL_PARENTS = {
     **{view: (source,) for view, source in STATEMENTS.items()},
     "index_components": ("index_weight",),
@@ -648,13 +735,17 @@ TRIAL_PARENTS = {
 
 def trial_plan(datasets):
     """Resolve a nonempty list of supplements, including archived inputs, parents first."""
-    from graphlib import TopologicalSorter
-
     if not isinstance(datasets, (tuple, list)) or not datasets or not all(datasets):
         raise ValueError("Expected nonempty FullA supplement names")
     unsupported = set(datasets) - set(planned("weekly"))
     if unsupported:
         raise ValueError(f"Unknown or unsupported FullA supplements: {sorted(unsupported)}")
+    return _ordered(datasets)
+
+
+def _ordered(datasets):
+    from graphlib import TopologicalSorter
+
     graph = {}
     queue = list(reversed(datasets))
     while queue:
@@ -665,15 +756,73 @@ def trial_plan(datasets):
     return list(TopologicalSorter(graph).static_order())
 
 
-def update(source, end, mode, observed, call=None, budget=None, priority=(), *, datasets=None):
-    names = planned(mode)
-    if datasets is not None:
-        if mode not in {"weekly", "monthly"} or priority:
-            raise ValueError("Scoped trials require weekly or monthly mode without retry priority")
-        from scripts.fulla_requirements import projections
+def affected_views(names):
+    """Transitive dependents in refresh order, without opening a provider."""
+    selected = set(names)
+    affected = []
+    for name in _ordered(list(TRIAL_PARENTS)):
+        if selected.intersection(TRIAL_PARENTS.get(name, ())):
+            affected.append(name)
+            selected.add(name)
+    return affected
 
-        names = [name for name in trial_plan(datasets) if name in names]
-        _, demand = projections()
+
+LOOKBACK = {"weekly": 10, "monthly": 31, "daily": 3}
+
+
+def refresh_plan(
+    mode, end, *, priority=(), datasets=None, retry_windows=None, retry_only=False, disclosures=None
+):
+    """Only failed branches inherit the original lookback, including their dependencies."""
+    if datasets is not None and (mode not in {"weekly", "monthly"} or priority or retry_windows):
+        raise ValueError("Scoped trials require weekly or monthly mode without retry priority")
+    scope = planned("weekly")
+    names = planned(mode) if datasets is None else trial_plan(datasets)
+    if retry_only:
+        names = []
+    if datasets is None:
+        names.extend(n for n, src in STATEMENTS.items() if (disclosures or {}).get(src, {}).get("appended"))
+    windows = {n: LOOKBACK[mode] for n in names if n in scope}
+    first = []
+    for name, start in (retry_windows or {}).items():
+        for parent in trial_plan([name]):
+            if parent in scope:
+                days = (end - date.fromisoformat(start)).days
+                windows[parent] = max(windows.get(parent, LOOKBACK["daily"]), days)
+                first.append(parent)
+    first.extend(n for n in priority if n in windows)
+    order = dict.fromkeys([*(_ordered(first) if first else []), *names])
+    return {n: windows[n] for n in order if n in windows}
+
+
+def update(
+    source,
+    end,
+    mode,
+    observed,
+    call=None,
+    budget=None,
+    priority=(),
+    *,
+    datasets=None,
+    retry_windows=None,
+    retry_only=False,
+    disclosures=None,
+):
+    from scripts.fulla_requirements import projections
+
+    windows = refresh_plan(
+        mode,
+        end,
+        priority=priority,
+        datasets=datasets,
+        retry_windows=retry_windows,
+        retry_only=retry_only,
+        disclosures=disclosures,
+    )
+    if not windows:
+        return {}
+    _, demand = projections()
     if budget is None:
         budget = 2100 if mode == "monthly" else 1200
     if call is None:
@@ -685,31 +834,70 @@ def update(source, end, mode, observed, call=None, budget=None, priority=(), *, 
             raise TimeoutError("supplement budget")
         return call(*args, **kwargs)
 
-    fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], bounded)
-    if priority:
-        # Keep dependencies before views even when resuming a timed-out batch.
-        deps = {
-            "option_stats": ["option_list", "option_daily"],
-            "institution_holdings": ["fund_portfolio"],
-            "theme_meta": ["concept_list"],
-            "theme_stock": ["concept_list", "concept_member"],
-            "concept_member": ["concept_list"],
-            "index_components": ["index_weight"],
-            **{n: list(NEWS) for n in NEWS_VIEWS},
-            **{n: [*PERIODS, "shibor_rate"] for n in ("macro_series", "macro_indicator")},
-        }
-        first = [k for n in names if n in priority for k in [*deps.get(n, []), n] if k in names]
-        names = list(dict.fromkeys([*first, *names]))
     result = {}
-    for name in names:
+    shared = lru_cache(maxsize=96)(bounded)
+
+    @cache
+    def window(days):
+        return Refresh(source, end, observed, days, shared)
+
+    @cache
+    def available(parent):
+        if parent in windows:
+            state = result[parent]["state"]
+            return state in {"ok", "not_due", "cached"} or (state == "empty" and parent == "stock_suspend")
+        if parent in APIS:
+            return max_day(source, parent, "date") == end
+        if (disclosures or {}).get(parent, {}).get("warning"):
+            return False
+        latest = max_day(source, parent, "pub_date")
+        return latest is not None and end - timedelta(days=120) <= latest <= end
+
+    for name, days in windows.items():
         if time.monotonic() - start > budget:
             result[name] = {"state": "deferred"}
             print(f"::warning::{name} outside time budget")
             continue
+        fetch = window(days)
         try:
-            frame, origin = fetch.inputs(name)
-            report = append(source, name, frame, origin)
-            if datasets is not None and name in demand and not frame.empty:
+            missing = [parent for parent in TRIAL_PARENTS.get(name, ()) if not available(parent)]
+            if missing:
+                result[name] = {"state": "blocked", "blocked_by": missing}
+                print(f"::warning::{name} blocked by {missing}")
+                continue
+            # Skip same-day metadata already written by the primary run. The concept
+            # feed rotates weekly, so daily sentiment can reuse a recent observation.
+            if mode == "daily" and name in META and name not in (retry_windows or {}):
+                latest = max_day(source, name, "fetch_date")
+                reusable = (
+                    name in {"concept_list", "concept_member"}
+                    and not {"theme_stock", "theme_meta", "concept_member"}.intersection(retry_windows or {})
+                    and max_day(source, "concept_member", "fetch_date") is not None
+                    and max_day(source, "concept_member", "fetch_date") >= observed - timedelta(days=6)
+                )
+                age = 6 if reusable else 0
+                if latest and observed - timedelta(days=age) <= latest <= observed:
+                    result[name] = {"state": "cached", "source": "archive", "added": 0}
+                    continue
+            if name == "daily_basic" and datasets is None and files_for(source, "stock_daily"):
+                frame, origin = fetch.daily_basic(), "daily_basic"
+            else:
+                frame, origin = fetch.inputs(name)
+            if name == "etf_share_flow" and not frame.empty and frame.ann_date.isna().any():
+                unknown = frame.ann_date.isna()
+                report = append(source, name, frame.loc[~unknown], origin)
+                report.update(
+                    state="unverified", warning="Unverified announcement date", undated=int(unknown.sum())
+                )
+            else:
+                report = append(source, name, frame, origin)
+            if name == "daily_basic" and frame.attrs.get("covered"):
+                report.update(covered_sessions=frame.attrs["covered"])
+                if report["state"] == "empty":
+                    report["state"] = "ok"
+            if "sample" in frame.attrs:
+                report["sample"] = frame.attrs["sample"]
+            if name in demand and not frame.empty:
                 # Count only the actual provider response, before historical rows can mask a regression.
                 fields = demand[name]["fields"]
                 report["sample_fields"] = {
@@ -723,6 +911,8 @@ def update(source, end, mode, observed, call=None, budget=None, priority=(), *, 
                     report["state"] = "partial"
             if name in SCOPE:
                 report["scope"] = SCOPE[name]
+            if name == "bond_yield" and origin != "us_tycr":
+                report["scope"] = origin
             if name == "call_auction":
                 report["scope"] = (
                     "上证50开盘撮合 逐笔09:25或分时09:30快照"
