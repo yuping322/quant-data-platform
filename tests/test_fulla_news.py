@@ -1,0 +1,125 @@
+import hashlib
+import json
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from qdata.contracts import DEFAULT_CONTRACTS
+from scripts import fulla_news as news
+from scripts.fulla_coverage import append, read
+
+TODAY = date(2026, 1, 2)
+
+
+def _row(article, stamp, body):
+    return {"id": article, "create_time": stamp, "rich_text": body, "ext": "{}"}
+
+
+@pytest.fixture
+def feed(monkeypatch):
+    tagged = _row(4, "2026-01-01 23:59:59", "【标题】测试")
+    tagged["docurl"] = "https://example.com/story"
+    tagged["ext"] = json.dumps(
+        {
+            "stocks": [
+                {"symbol": key} for key in ("sh600030", "sz000001", "sh000001", "sz159999", "hk12345")
+            ],
+            "stocks_new": [{"symbol": key} for key in ("sh600030", "bj920001", "sh510300", "sz399001")],
+        }
+    )
+    shared = _row(3, "2026-01-01 14:15:16", "sh600000")
+    pages = [
+        [_row(5, "2026-01-02 00:00:00", "today"), tagged, shared],
+        [dict(shared), _row(2, "2025-12-31 00:00:00", "sh600000"), _row(1, "2025-12-30 23:59:59", "older")],
+    ]
+    calls = []
+
+    def get(session, url, *, params, timeout):
+        page = params["page"]
+        calls.append(page)
+        assert url == news._URL and params["page_size"] == params["pagesize"] == 3
+        assert params["zhibo_id"] == 152 and timeout
+        data = {"list": pages[page - 1], "page_info": {"page": page, "totalPage": 1}}
+        payload = {"result": {"status": {"code": 0}, "data": {"feed": data}}}
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(news.time, "sleep", lambda n: None)
+    monkeypatch.setattr(news, "_PAGE_SIZE", 3)
+    monkeypatch.setattr(news, "_MAX_PAGES", 2)
+    return pages, calls
+
+
+def test_complete_days_and_tagged_shares_only(feed, tmp_path):
+    frames = news.fetch_news(TODAY)
+    assert feed[1] == [1, 2]
+    assert set(frames) == {"news_flash", "news_raw", "news_sources", "stock_news"}
+    flashes = frames["news_flash"]
+    assert flashes.source_id.tolist() == ["sina:4", "sina:3", "sina:2"]
+    assert flashes.pub_time.tolist() == ["23:59:59", "14:15:16", "00:00:00"]
+    assert set(flashes.pub_date) == {date(2026, 1, 1), date(2025, 12, 31)}
+    links = frames["stock_news"]
+    assert set(links.symbol) == {"000001.SZ", "600030.SH", "920001.BJ"}
+    assert links.source_id.eq("sina:4").all()
+    assert links.url.eq("https://example.com/story").all()
+    raw = frames["news_raw"]
+    assert len(raw) == 2
+    assert raw.title.iloc[0] == "标题" and raw.title.isna().sum() == 1
+    assert raw.content_hash.iloc[0] == hashlib.sha256(raw.content.iloc[0].encode()).hexdigest()
+    assert raw.pub_ts.dt.date.tolist() == raw.date.tolist()
+    assert raw.first_seen_at.notna().all()
+    assert raw.source_id.eq(frames["news_sources"].source_id.item()).all()
+    for name, frame in frames.items():
+        assert not frame.duplicated(list(DEFAULT_CONTRACTS.get(name).storage_key)).any()
+        assert append(tmp_path, name, frame, "sina")["added"] == len(frame)
+    replay = news.fetch_news(TODAY)
+    for name, frame in replay.items():
+        assert append(tmp_path, name, frame, "sina")["added"] == 0
+    assert read(tmp_path, "news_raw").first_seen_at.eq(raw.first_seen_at.iloc[0]).all()
+
+
+@pytest.mark.parametrize("fault", ["short", "repeat", "conflict", "stale", "missing_day", "budget", "order"])
+def test_incomplete_download_never_returns_partial_results(feed, monkeypatch, fault):
+    pages, _ = feed
+    if fault == "short":
+        pages[1].pop()
+    elif fault == "repeat":
+        pages[1] = pages[0]
+    elif fault == "conflict":
+        pages[1][0]["rich_text"] = "changed"
+    elif fault == "stale":
+        pages[0][0]["create_time"] = "2026-01-01 23:59:59"
+    elif fault == "missing_day":
+        pages[1][1]["create_time"] = "2025-12-30 23:59:59"
+    elif fault == "budget":
+        monkeypatch.setattr(news, "_MAX_PAGES", 1)
+    elif fault == "order":
+        pages[1].reverse()
+    with pytest.raises(ValueError, match="Sina"):
+        news.fetch_news(TODAY)
+
+
+def test_transient_timeout_retries_the_same_page(feed, monkeypatch):
+    original = requests.Session.get
+    failures = []
+
+    def get(session, url, **kwargs):
+        page = kwargs["params"]["page"]
+        if page == 2 and not failures:
+            failures.append(page)
+            raise requests.Timeout()
+        return original(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert len(news.fetch_news(TODAY)["news_flash"]) == 3
+    assert failures == [2] and feed[1] == [1, 2]
+
+
+def test_budget_prevents_more_network_requests(feed, monkeypatch):
+    steps = iter([0, 1, 400])
+    monkeypatch.setattr(news.time, "monotonic", lambda: next(steps))
+    with pytest.raises(TimeoutError):
+        news.fetch_news(TODAY)
+    assert feed[1] == [1]

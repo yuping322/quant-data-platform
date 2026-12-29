@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -51,6 +51,10 @@ MIN_ROWS = {
 }
 
 
+class ExpiredCalendar(ValueError):
+    """The cached calendar does not cover the requested cutoff."""
+
+
 def sessions(root, today, requested):
     files = [
         root / "meta/trading_calendar.parquet",
@@ -59,7 +63,7 @@ def sessions(root, today, requested):
     frame = pd.concat([pd.read_parquet(path) for path in files], ignore_index=True)
     dates = pd.to_datetime(frame.date)
     if dates.max().date() < today:
-        raise ValueError("Trading calendar expired")
+        raise ExpiredCalendar("Trading calendar expired")
     opened = frame.is_trading_day.astype(str).str.lower().isin(["1", "true", "1.0"])
     days = sorted(
         set(dates[opened & (dates.dt.day_of_week < 5) & (dates.dt.date <= today)].dt.strftime("%Y-%m-%d"))
@@ -69,20 +73,69 @@ def sessions(root, today, requested):
     return days
 
 
+def _extend_calendar(root, today, observed, pro):
+    # A weekly extension may have missed the release of next year's calendar.
+    # Use the same validation and immutable shard format before selecting sessions.
+    from qdata.providers import TushareProvider
+    from scripts.fulla_coverage import append
+    from scripts.fulla_supplement import Refresh
+
+    provider = TushareProvider(pro_api=pro, min_interval_sec=0.34)
+    refresh = Refresh(root, today, observed, 0, provider._call)
+    frame, origin = refresh.inputs("trading_calendar")
+    dates = pd.to_datetime(frame.date)
+    if dates.duplicated().any() or dates.max().date() < today:
+        raise ExpiredCalendar("Calendar extension did not uniquely cover the cutoff")
+    result = append(root, "trading_calendar", frame, origin)
+    if result["state"] != "ok" or result["added"] != len(frame):
+        raise ExpiredCalendar("Failed to append the complete calendar extension")
+    print(f"Extended trading calendar through {dates.max().date()}", flush=True)
+    return result
+
+
 class EmptyBatch(ValueError):
     """A valid provider response with no session records."""
 
 
-def batch(pro, api, day, **params):
+def _fetch_pages(pro, api, day, params):
     stamp = day.replace("-", "")
+    request = getattr(pro, api)
+    frame = request(trade_date=stamp, **params)
+    if frame is None or frame.empty:
+        raise EmptyBatch(f"{api} empty for {day}")
+    # The SDK discards pagination metadata. Probe round-number responses at
+    # common row limits and reject ignored offsets instead of storing a prefix.
+    size = 1000
+    if len(frame) % size == 0:
+        parts = [frame]
+        offset = len(frame)
+        seen = {tuple(frame.iloc[0].astype(str))}
+        for _ in range(20):
+            page = request(trade_date=stamp, offset=offset, limit=size, **params)
+            if page is None:
+                raise ValueError(f"{api} invalid page for {day}")
+            if page.empty:
+                break
+            first = tuple(page.iloc[0].astype(str))
+            if first in seen or len(page) > size or not page.columns.equals(frame.columns):
+                raise ValueError(f"{api} invalid pagination for {day}")
+            parts.append(page)
+            seen.add(first)
+            offset += len(page)
+            if len(page) < size:
+                break
+        else:
+            raise ValueError(f"{api} too many pages for {day}")
+        frame = pd.concat(parts, ignore_index=True)
+    if not frame.trade_date.astype(str).str.replace("-", "", regex=False).eq(stamp).all():
+        raise ValueError(f"{api} unexpected date for {day}")
+    return frame
+
+
+def batch(pro, api, day, **params):
     for attempt in range(3):
         try:
-            frame = getattr(pro, api)(trade_date=stamp, **params)
-            if frame is None or frame.empty:
-                raise EmptyBatch(f"{api} empty for {day}")
-            if not frame.trade_date.astype(str).str.replace("-", "", regex=False).eq(stamp).all():
-                raise ValueError(f"{api} unexpected date for {day}")
-            return frame
+            return _fetch_pages(pro, api, day, params)
         except Exception:
             if attempt == 2:
                 raise
@@ -241,22 +294,33 @@ def transform(name, raw, day, fetch):
     return f
 
 
-def update(root: Path, mode: str, requested: str | None, days: int):
+def update(root: Path, mode: str, requested: str | None, days: int, *, as_of: date | None = None):
     from functools import lru_cache
 
     import tushare as ts
 
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     today = now.date() - timedelta(days=int(now.hour < 16))
-    calendar = sessions(root, today, requested)
+    if as_of is not None:
+        today = min(today, as_of)
     pro = ts.pro_api(os.environ["TUSHARE_TOKEN"], timeout=25)
     pro._DataApi__http_url = "https://api.waditu.com/dataapi"
+    extension = None
+    try:
+        calendar = sessions(root, today, requested)
+    except ExpiredCalendar:
+        if requested:
+            raise
+        extension = _extend_calendar(root, today, now.date(), pro)
+        calendar = sessions(root, today, requested)
 
     @lru_cache(maxsize=10)
     def fetch(api, day):
         return batch(pro, api, day)
 
     report = {"ok": True, "mode": mode, "through": requested or calendar[-1], "tables": {}}
+    if extension:
+        report["calendar_extension"] = extension
     for name, api in APIS.items():
         directory = root / "daily" / name
         counts, sample = coverage(directory)
@@ -264,7 +328,8 @@ def update(root: Path, mode: str, requested: str | None, days: int):
         due = calendar[:-1] if name == "margin_trading" else calendar
         if requested:
             due = [requested]
-        window = days if mode == "weekly" else 22 if mode == "monthly" else 1
+        # A later shard does not prove earlier sessions were delivered.
+        window = max(days, {"daily": 5, "weekly": 10, "monthly": 22}[mode])
         targets = sorted(set(due[-window:]) | {d for d in due if d > latest})
         if name == "north_money" and not requested:
             targets = targets[-max(window, 5) :]

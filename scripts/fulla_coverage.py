@@ -48,7 +48,9 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     schema = {f.name: f.dtype for f in contract.fields}
     if name == "eco_calendar":
         schema.update({key + "_raw": "string" for key in ("value", "pre_value", "fore_value")})
-    if name in ("audit_opinion", "fund_portfolio", "revenue_composition"):
+    if name == "analyst_forecast":
+        schema.update(forecast_year="int64")
+    if name in ("audit_opinion", "fund_portfolio", "revenue_composition", "institution_holdings"):
         schema.update(ann_date="date", fetch_date="date")
     data = frame[[c for c in frame if c in schema]].copy()
     if name == "convert_bond_list":
@@ -78,7 +80,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         "theme_meta",
     }:
         raise ValueError("missing observation")
-    if metrics:
+    if metrics and name not in {"concept_member", "institutional_research"}:
         data = data.loc[~data[metrics].isna().all(axis=1)].copy()
         if data.empty:
             raise ValueError("missing observation")
@@ -174,12 +176,16 @@ def coverage(source: Path, feed, weekly, extra, rows):
         count = rows.get(name, 0)
         item = {"rows": count, **info}
         out[name] = item
+        if name in weekly and "appended" in info:
+            item.update(state="ok", added=info["appended"])
+        if info.get("warning"):
+            item["state"] = "unavailable"
         if not count:
             item.setdefault("state", "not_cached")
             continue
         if name in APIS:
             item.update(latest=feed["tables"][name]["through"], state="checked")
-            if name == "north_money" and feed.get("unavailable"):
+            if name == "north_money" and item["latest"] < feed["through"]:
                 item["state"] = "no_connect_observation"
             continue
         column = EVENT.get(name, "fetch_date" if name in META else "date")
@@ -189,6 +195,16 @@ def coverage(source: Path, feed, weekly, extra, rows):
             age = 120
         elif name in EVENT or name == "gdp_data":
             age = 160
+        elif name == "foreign_trade":
+            age = 90
+        elif name == "institution_holdings":
+            column = "report_date"
+            age = 150
+        elif name == "analyst_forecast":
+            column = "report_date"
+            age = 14
+        elif name in ("stock_news", "news_flash"):
+            column = "pub_date"
         elif name == "trading_calendar":
             age = -45
         elif name in ("audit_opinion", "revenue_composition", "fund_portfolio"):
@@ -248,8 +264,6 @@ def coverage(source: Path, feed, weekly, extra, rows):
         item.setdefault("state", "cached")
         if info.get("conflicting_rows_held"):
             item["state"] = "conflict"
-        if info.get("warning"):
-            item["state"] = "unavailable"
         if item["freshness"] != "within_limit" or item["state"] in ("conflict", "unavailable", "failed"):
             print(f"::warning::{name} {item['state']} {column} {latest}, {item['freshness']}")
     return out

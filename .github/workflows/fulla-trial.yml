@@ -50,3 +50,11 @@ jobs:
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
         run: python -u -m scripts.fulla_trial "$RUNNER_TEMP/test"
+
+      - name: Save trial counts and per-source diagnostics
+        uses: actions/upload-artifact@v6
+        with:
+          name: fulla-trial-report
+          path: ${{ runner.temp }}/test/trial.json
+          if-no-files-found: error
+          retention-days: 14

@@ -1,5 +1,6 @@
 import importlib.util
-from datetime import date
+import sys
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,6 +38,114 @@ def test_empty_batch_is_bounded(monkeypatch):
     with pytest.raises(ValueError, match="empty"):
         fulla.batch(SimpleNamespace(daily=daily), "daily", "2026-12-21")
     assert calls == [{"trade_date": "20261221"}] * 3
+
+
+def test_fetch_continues_after_full_pages():
+    calls = []
+
+    def daily(trade_date, offset=0, limit=5000):
+        calls.append((offset, limit))
+        codes = range(offset, min(6002, offset + limit))
+        return pd.DataFrame({"trade_date": trade_date, "ts_code": codes})
+
+    frame = fulla.batch(SimpleNamespace(daily=daily), "daily", "2026-12-21")
+    assert calls == [(0, 5000), (5000, 1000), (6000, 1000)]
+    assert list(frame.ts_code) == list(range(6002))
+
+
+@pytest.mark.parametrize("bad_page", ["repeated", "wrong_date", "none", "wrong_columns"])
+def test_bad_pagination_never_returns_first_page(monkeypatch, bad_page):
+    monkeypatch.setattr(fulla.time, "sleep", lambda _: None)
+
+    def daily(trade_date, offset=0, **kwargs):
+        if offset and bad_page == "none":
+            return None
+        if offset and bad_page == "wrong_date":
+            return pd.DataFrame({"trade_date": ["20261222"], "ts_code": [1001]})
+        if offset and bad_page == "wrong_columns":
+            return pd.DataFrame({"trade_date": [trade_date], "different": [1001]})
+        return pd.DataFrame({"trade_date": trade_date, "ts_code": range(1000)})
+
+    with pytest.raises(ValueError, match="daily"):
+        fulla.batch(SimpleNamespace(daily=daily), "daily", "2026-12-21")
+
+
+@pytest.fixture
+def frozen_runner(monkeypatch, tmp_path):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 5, 19, tzinfo=tz)
+
+    pro = SimpleNamespace()
+    monkeypatch.setattr(fulla, "datetime", Clock)
+    monkeypatch.setattr(fulla, "APIS", {})
+    monkeypatch.setenv("TUSHARE_TOKEN", "fake")
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda *args, **kwargs: pro))
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [date(2026, 12, 31)], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    return pro
+
+
+def test_expired_calendar_bootstraps_before_session_selection(tmp_path, frozen_runner):
+    calls = []
+    old = tmp_path / "meta/trading_calendar.parquet"
+    before = old.read_bytes()
+
+    def trade_cal(**kwargs):
+        calls.append(kwargs)
+        return pd.DataFrame(
+            {
+                "cal_date": ["20270105", "20270104", "20270103", "20270102", "20270101"],
+                "is_open": [1, 1, 0, 0, 0],
+            }
+        )
+
+    frozen_runner.trade_cal = trade_cal
+    result = fulla.update(tmp_path, "daily", None, 5)
+    assert result["through"] == "2027-01-05" and result["calendar_extension"]["added"] == 5
+    assert old.read_bytes() == before
+    assert fulla.sessions(tmp_path, date(2027, 1, 5), None) == ["2026-12-31", "2027-01-04", "2027-01-05"]
+    assert "calendar_extension" not in fulla.update(tmp_path, "daily", None, 5)
+    assert len(calls) == 1 and calls[0]["start_date"] == "20270101"
+
+
+@pytest.mark.parametrize("dates", [["20270101"], ["20270101", "20270105"]])
+def test_incomplete_new_calendar_fails_closed(tmp_path, frozen_runner, dates):
+    frozen_runner.trade_cal = lambda **kwargs: pd.DataFrame({"cal_date": dates, "is_open": 1})
+    with pytest.raises(ValueError, match=r"[Cc]alendar"):
+        fulla.update(tmp_path, "daily", None, 5)
+    assert not (tmp_path / "meta/trading_calendar").exists()
+
+
+def test_catch_up_skipped_session_and_cap_replay(tmp_path, monkeypatch, frozen_runner):
+    dates = pd.bdate_range("2026-12-23", "2026-12-31")
+    pd.DataFrame({"date": dates, "is_trading_day": True}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    monkeypatch.setattr(fulla, "APIS", {"adj_factor": "adj_factor"})
+    monkeypatch.setitem(fulla.MIN_ROWS, "adj_factor", 1)
+    directory = tmp_path / "daily/adj_factor"
+    directory.mkdir(parents=True)
+    pd.DataFrame({"date": dates.delete([1, 3]), "symbol": "A", "adj_factor": 1.0}).to_parquet(
+        directory / "2026_12.parquet"
+    )
+    calls = []
+
+    def adj_factor(trade_date):
+        calls.append(trade_date)
+        return pd.DataFrame({"trade_date": [trade_date], "ts_code": ["A"], "adj_factor": [1.0]})
+
+    frozen_runner.adj_factor = adj_factor
+    for mode in ["daily", "daily", "weekly"]:
+        feed = fulla.update(tmp_path, mode, None, 5, as_of=date(2026, 12, 31))
+        assert feed["through"] == "2026-12-31"
+        if mode == "daily":
+            assert calls == ["20261228"]
+    assert calls == ["20261228", "20261224"]
+    assert set(fulla.coverage(directory)[0]) == set(dates.strftime("%Y-%m-%d"))
 
 
 def test_append_preserves_schema_and_history(tmp_path, monkeypatch):

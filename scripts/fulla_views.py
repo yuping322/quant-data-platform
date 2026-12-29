@@ -143,3 +143,16 @@ def derive_more(source, name, start, end):
             recent(source, "block_trade", start, end), recent(source, "stock_daily", start, end)
         )
     raise KeyError(name)
+
+
+def institutional_funds(source, end):
+    """Disclosed fund positions only. Preserve the actual announcement and observation dates."""
+    data = read(source, "fund_portfolio")
+    if data.empty:
+        return data
+    announced = pd.to_datetime(data.ann_date, errors="coerce")
+    period = pd.to_datetime(data.date, errors="coerce")
+    included = announced.between(period, pd.Timestamp(end)) & data.shares.notna()
+    return data.loc[included].rename(
+        columns={"fund_code": "institution_code", "shares": "holding_shares", "date": "report_date"}
+    )

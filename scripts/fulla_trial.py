@@ -1,5 +1,6 @@
 """Exercise refresh and materialization against disposable Drive samples."""
 
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -16,12 +17,20 @@ def trial(root):
     end = fulla_coverage.max_day(source, "stock_daily", "date")
     now = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     print("Reference", end)
-    print("Reports", fulla_cycle.weekly(source, end, 10, TushareProvider(min_interval_sec=0.34)))
+    disclosures = fulla_cycle.weekly(source, end, 10, TushareProvider(min_interval_sec=0.34))
+    print("Reports", disclosures)
     result = fulla_supplement.update(source, end, "weekly", now)
     baseline = fulla_snapshot.build(root, source)
     assert baseline == fulla_snapshot.build(root, source)
     verified = fulla_snapshot.verify(root, source)
     print("Sample verified", baseline, verified["tables"])
+    report = {
+        "through": str(end),
+        "weekly": disclosures,
+        "supplement": result,
+        "tables": verified["by_table"],
+    }
+    (root / "trial.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     for name, info in result.items():
         if info["state"] in ("failed", "empty", "conflict"):
             print("Check", name, info)

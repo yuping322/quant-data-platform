@@ -11,8 +11,10 @@ import pandas as pd
 from qdata.providers import TushareProvider
 from scripts.fulla_coverage import LEGACY, append, max_day, read
 from scripts.fulla_derived import derive, recent
+from scripts.fulla_intraday import fallback
+from scripts.fulla_macro import fetch_macro
 from scripts.fulla_optional import OPTIONAL, euro_cross_rates, optional
-from scripts.fulla_views import OTHER, STATEMENTS, derive_more
+from scripts.fulla_views import OTHER, STATEMENTS, derive_more, institutional_funds
 
 VIEWS = (
     "index_components",
@@ -29,6 +31,8 @@ VIEWS = (
     "macro_indicator",
     "macro_series",
 )
+NEWS = ("news_raw", "news_sources", "news_flash", "stock_news")
+NEWS_VIEWS = ("news_sentiment_daily", "industry_news_sentiment", "concept_sentiment")
 DAILY = (
     "shibor_rate",
     "stock_suspend",
@@ -37,7 +41,6 @@ DAILY = (
     "etf_nav_premium",
     "fund_nav",
     "daily_basic",
-    "call_auction",
     "index_valuation",
     "limit_down_pool",
     "limit_up_pool",
@@ -46,6 +49,14 @@ DAILY = (
     "index_spot",
     "currency_exchange_rate",
     "bond_yield",
+    "crude_oil",
+    "stock_announcement",
+    "stock_hot_rank",
+    "call_auction",
+    "index_minute",
+    "stock_minute",
+    *NEWS,
+    *NEWS_VIEWS,
 )
 EXTRA = (
     "industry",
@@ -62,7 +73,9 @@ EXTRA = (
     "dragon_tiger_detail",
     "north_holdings",
     "analyst_report",
-    "stock_announcement",
+    "insider_trade",
+    "major_contract",
+    "analyst_forecast",
     "foreign_trade",
 )
 PERIODS = {
@@ -79,7 +92,6 @@ PERIODS = {
     ),
     "social_financing": ("sf_month", {"inc_month": "total_amount"}),
     "gdp_data": ("cn_gdp", {}),
-    "foreign_trade": ("external", {"exp": "export_amount", "imp": "import_amount"}),
 }
 
 
@@ -99,6 +111,9 @@ def concat(parts):
 class Refresh:
     def __init__(self, source, end, observed, days, call):
         self.source = source
+        self.news = None
+        self.news_failed = False
+        self.fallbacks = {}
         self.end = end
         self.observed = observed
         self.period = days
@@ -156,6 +171,51 @@ class Refresh:
         return concat(frames)
 
     def inputs(self, name):
+        if name in NEWS:
+            from scripts.fulla_news import fetch_news
+
+            if self.news is None and not self.news_failed:
+                try:
+                    self.news = fetch_news(self.observed)
+                except Exception:
+                    self.news_failed = True
+            if self.news_failed:
+                if name in ("news_raw", "news_sources"):
+                    self.fallbacks[name] = "sina_unavailable"
+                    return optional(self, name)
+                raise RuntimeError("news unavailable")
+            return self.news[name], "sina.7x24"
+        if name in NEWS_VIEWS:
+            from scripts.fulla_news_views import news_view
+
+            return news_view(self.source, name, self.observed), "fulla.sina.rules.v1"
+        if name == "institution_holdings":
+            return institutional_funds(self.source, self.end), "fulla.fund_portfolio"
+        if name in ("crude_oil", "foreign_trade"):
+            span = 500 if name == "foreign_trade" else 31
+            return fetch_macro(name, self.end - timedelta(days=span), self.end)
+        if name in ("insider_trade", "major_contract", "analyst_forecast", "stock_announcement"):
+            from scripts.fulla_events import fetch_event
+
+            if name == "stock_announcement":
+                try:
+                    frame, origin = self.cross_section(name)
+                    if not frame.empty:
+                        return frame, origin
+                    self.fallbacks[name] = "empty"
+                except Exception as exc:
+                    self.fallbacks[name] = error_kind(exc)
+            return fetch_event(name, self.start, self.end, self.observed)
+        if name in ("index_minute", "stock_minute", "call_auction"):
+            try:
+                frame, origin = self.cross_section(name) if name == "call_auction" else optional(self, name)
+                if not frame.empty:
+                    return frame, origin
+                self.fallbacks[name] = "empty"
+            except Exception as exc:
+                self.fallbacks[name] = error_kind(exc)
+            return fallback(self, name)
+
         if name == "currency_exchange_rate":
             return euro_cross_rates(self.start, self.end), "ecb.reference"
         if name in STATEMENTS or name in OTHER:
@@ -456,6 +516,37 @@ class Refresh:
         return f, api
 
 
+def error_kind(exc):
+    kind = type(exc).__name__
+    if any(term in str(exc) for term in ("没有访问", "权限", "无权")):
+        kind = "permission"
+    elif "频率" in str(exc) or "每分钟" in str(exc):
+        kind = "rate_limit"
+    elif type(exc) is ValueError and str(exc) in (
+        "missing key columns",
+        "missing observation",
+        "null key",
+        "pagination ignored",
+        "page budget",
+        "ignored date",
+        "partial weights",
+        "missing index",
+        "partial listing",
+    ):
+        kind = str(exc)
+    return kind
+
+
+def planned(mode):
+    if mode == "daily":
+        return list(DAILY)
+    return list(
+        dict.fromkeys(
+            [*sorted(LEGACY), *DAILY, *VIEWS, *STATEMENTS, *EXTRA, *OTHER, *OPTIONAL, "institution_holdings"]
+        )
+    )
+
+
 def update(source, end, mode, observed, call=None, budget=1200):
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
@@ -467,9 +558,7 @@ def update(source, end, mode, observed, call=None, budget=1200):
         return call(*args, **kwargs)
 
     fetch = Refresh(source, end, observed, {"weekly": 10, "monthly": 31, "daily": 3}[mode], bounded)
-    names = list(DAILY)
-    if mode != "daily":
-        names = list(dict.fromkeys([*sorted(LEGACY), *DAILY, *VIEWS, *STATEMENTS, *EXTRA, *OTHER, *OPTIONAL]))
+    names = planned(mode)
     result = {}
     for name in names:
         if time.monotonic() - start > budget:
@@ -479,6 +568,25 @@ def update(source, end, mode, observed, call=None, budget=1200):
         try:
             frame, origin = fetch.inputs(name)
             report = append(source, name, frame, origin)
+            if "coverage" in frame.attrs:
+                report.update(frame.attrs["coverage"])
+                if report["missing_codes"]:
+                    report["state"] = "partial"
+            scope = {
+                "institution_holdings": "仅已公告的基金持仓样本",
+                "analyst_forecast": "采集日当年 EPS 预测",
+                "crude_oil": "WTI Cushing USD/bbl",
+                "foreign_trade": "中国月度商品进出口 / 千美元",
+                "call_auction": "上证50当日可核验的09:25成交"
+                if name in fetch.fallbacks
+                else "Tushare opening",
+                "stock_news": "新浪快讯明确标记的 A 股",
+                "news_sentiment_daily": "新浪标记个股 / 词典法",
+                "concept_sentiment": "新浪快讯与已观测概念",
+                "industry_news_sentiment": "申万一级 / 按已报道股票等权",
+            }
+            if name in scope:
+                report["scope"] = scope[name]
             if name in (
                 "bond_yield",
                 "stock_minute",
@@ -507,23 +615,9 @@ def update(source, end, mode, observed, call=None, budget=1200):
             print("Supplement", name, result[name], flush=True)
         except Exception as exc:
             # Never include SDK exception text: upstream error messages may contain credentials.
-            kind = type(exc).__name__
-            if any(term in str(exc) for term in ("没有访问", "权限", "无权")):
-                kind = "permission"
-            elif "频率" in str(exc) or "每分钟" in str(exc):
-                kind = "rate_limit"
-            elif type(exc) is ValueError and str(exc) in (
-                "missing key columns",
-                "missing observation",
-                "null key",
-                "pagination ignored",
-                "page budget",
-                "ignored date",
-                "partial weights",
-                "missing index",
-                "partial listing",
-            ):
-                kind = str(exc)
+            kind = error_kind(exc)
             result[name] = {"state": "failed", "error": kind}
             print(f"::warning::{name} refresh failed ({kind}), kept history", flush=True)
+        if name in fetch.fallbacks:
+            result[name]["primary_error"] = fetch.fallbacks[name]
     return result
