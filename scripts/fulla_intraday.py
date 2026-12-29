@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import time
@@ -132,50 +133,86 @@ def minutes(code, field, sessions):
     return verified
 
 
-def auction(code, sessions):
-    """Match an actual 09:25 execution with the dated opening print, never infer it from OHLC."""
-    symbol = normalize_cn_symbol(code)[2]
+def opening_tick(symbol, price, units, amount):
+    """A dated snapshot may be available after the live tick page has rolled over."""
     response = get("https://stock.gtimg.cn/data/index.php", appn="detail", action="data", c=symbol, p=0)
     prefix = f"v_detail_data_{symbol}="
     if not response.text.strip().startswith(prefix):
         raise ValueError("unexpected tick header")
     page, trades = json.loads(response.text.strip().removeprefix(prefix).rstrip(";"))
-    idx, stamp, price, _, lots, amount, _ = trades.split("|", 1)[0].split("/")
-    if page != 0 or idx != "0" or not re.fullmatch(r"09:25:[0-5]\d", stamp):
-        raise ValueError("no opening execution")
+    idx, stamp, p, _, v, a, _ = trades.split("|", 1)[0].split("/")
+    # The tick page uses rounded lots on both boards. Confirm the integer
+    # shares against the reported turnover and the dated snapshot's units.
+    shares = round(float(a) / price)
+    snapshot_volume = units if symbol.startswith("sh688") else units * 100
+    if (
+        page != 0
+        or idx != "0"
+        or not re.fullmatch(r"09:25:[0-5]\d", stamp)
+        or float(p) != price
+        or shares <= 0
+        or int(v) != (shares + 50) // 100
+        or abs(shares * price - float(a)) > 0.501
+        or (shares != snapshot_volume if symbol.startswith("sh688") else int(v) != units)
+        or abs(float(a) + (snapshot_volume - shares) * price - amount) > 0.011
+    ):
+        raise ValueError("unconfirmed execution timestamp")
+    return stamp, shares, float(a)
+
+
+def auction(code, sessions, opens=None):
+    """Tencent labels the opening match 0930, separate from the first continuous minute.
+
+    Only attach the exact 09:25 timestamp if the live page still agrees. On
+    rollover retain the snapshot time and require an independent unadjusted open.
+    """
+    symbol = normalize_cn_symbol(code)[2]
     daily = get("https://web.ifzq.gtimg.cn/appstock/app/day/query", code=symbol).json()
-    matches = []
-    for d in daily["data"][symbol]["data"]:
-        if d["date"] not in sessions or not d["data"]:
+    days = daily["data"][symbol]["data"]
+    latest = max(d["date"] for d in days)
+    if len({d["date"] for d in days}) != len(days):
+        raise ValueError("duplicate opening dates")
+    records = []
+    for d in days:
+        day = d["date"]
+        if day not in sessions or not d["data"]:
             continue
         t, p, v, a = d["data"][0].split()[:4]
+        price, units, amount = float(p), int(v), float(a)
+        # STAR Market quotes use shares, the SSE main board uses 100-share lots.
+        volume = units if code.startswith("688") else units * 100
         if (
-            t == "0930"
-            and float(p) == float(price)
-            and int(v) == int(lots)
-            and abs(float(a) - float(amount)) < 1
+            t != "0930"
+            or not np.isfinite([price, amount]).all()
+            or volume <= 0
+            or price <= 0
+            or amount <= 0
+            or abs(price * volume - amount) > 1
         ):
-            matches.append(d["date"])
-    volume = int(lots) * 100
-    if (
-        len(matches) != 1
-        or volume <= 0
-        or float(price) <= 0
-        or abs(float(price) * volume - float(amount)) > 1
-    ):
-        raise ValueError("unconfirmed auction date or units")
-    return pd.DataFrame(
-        [
+            continue
+        if opens is not None and opens.get((code, day)) != price:
+            continue
+        stamp = None
+        if day == latest:
+            with contextlib.suppress(
+                OverflowError, IndexError, ValueError, TypeError, AttributeError, requests.RequestException
+            ):
+                stamp, volume, amount = opening_tick(symbol, price, units, amount)
+        if not stamp and opens is None:
+            continue
+        records.append(
             {
                 "symbol": code,
-                "date": matches[0],
-                "time": stamp,
-                "price": float(price),
+                "date": day,
+                "time": stamp or "09:30:00",
+                "price": price,
                 "volume": volume,
-                "amount": float(amount),
+                "amount": amount,
             }
-        ]
-    )
+        )
+    if not records:
+        raise ValueError("unconfirmed opening match")
+    return pd.DataFrame(records)
 
 
 def fallback(refresh, name):
@@ -183,7 +220,15 @@ def fallback(refresh, name):
     field = "symbol" if stocks else "index_code"
     codes = universe(refresh, stocks)
     is_auction = name == "call_auction"
-    sessions = refresh.days if is_auction else minute_sessions(refresh)
+    sessions = minute_sessions(refresh)
+    opens = None
+    if is_auction:
+        from scripts.fulla_derived import recent
+
+        bars = recent(refresh.source, "stock_daily", pd.Timestamp(sessions[0]).date(), refresh.end)
+        bars = bars.loc[bars.adjust.eq("none") & bars.symbol.isin(codes)].copy()
+        bars["date"] = pd.to_datetime(bars.date).dt.strftime("%Y%m%d")
+        opens = bars.set_index(["symbol", "date"], verify_integrity=True).open.round(2).to_dict()
     pieces = []
     missing = []
     started = time.monotonic()
@@ -191,7 +236,7 @@ def fallback(refresh, name):
         if time.monotonic() - started > 150:
             raise TimeoutError("intraday time budget")
         try:
-            part = auction(code, sessions) if is_auction else minutes(code, field, sessions)
+            part = auction(code, sessions, opens) if is_auction else minutes(code, field, sessions)
             if pd.to_datetime(part.date).max().date() < refresh.end:
                 missing.append(code)
             pieces.append(part)
@@ -202,13 +247,11 @@ def fallback(refresh, name):
     if not pieces:
         raise ValueError("no verified intraday records")
     frame = pd.concat(pieces, ignore_index=True)
-    origin = "tencent.opening_tick" if is_auction else "sina.minute"
+    origin = "tencent.opening_print" if is_auction else "sina.minute"
     if not is_auction:
         minute_coverage(refresh, frame, codes, field, sessions)
         return frame, origin
-    frame.attrs["coverage"] = {
-        "expected_codes": len(codes),
-        "latest_codes": len(codes) - len(missing),
-        "missing_codes": missing,
-    }
+    frame["date"] = pd.to_datetime(frame.date, format="%Y%m%d").dt.date
+    minute_coverage(refresh, frame, codes, field, sessions[-1:])
+    frame.attrs["coverage"]["snapshot_times"] = int(frame.time.eq("09:30:00").sum())
     return frame, origin

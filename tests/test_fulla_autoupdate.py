@@ -173,3 +173,56 @@ def test_health_reconciles_receipt_and_previous_weekly_failure(monkeypatch):
     state["snapshot"] = "old"
     with pytest.raises(ValueError, match="CURRENT"):
         check_receipt(doc, data)
+
+
+@pytest.mark.parametrize(
+    ("code", "units", "amount", "shares"),
+    [
+        ("600030.SH", 1836, "4674456.20", 183600),
+        ("688981.SH", 126957, "3232325.22", 126957),
+    ],
+)
+def test_dated_opening_snapshot_after_tick_rollover(monkeypatch, code, units, amount, shares):
+    symbol = "sh" + code.split(".")[0]
+    data = [
+        {"date": "20261229", "data": ["0930 25.46 0 0.00"]},
+        {"date": "20261228", "data": [f"0930 25.46 {units} {amount}"]},
+    ]
+
+    def get(url, **kwargs):
+        assert "day/query" in url
+        return SimpleNamespace(json=lambda: {"data": {symbol: {"data": data}}})
+
+    monkeypatch.setattr(fulla_intraday, "get", get)
+    opens = {(code, "20261228"): 25.46}
+    frame = fulla_intraday.auction(code, ["20261228"], opens)
+    assert frame.volume.item() == shares and frame.time.item() == "09:30:00"
+    with pytest.raises(ValueError):
+        fulla_intraday.auction(code, ["20261228"], {(code, "20261228"): 25.47})
+    data[1]["data"] = [f"0931 25.46 {units} {amount}"]
+    with pytest.raises(ValueError):
+        fulla_intraday.auction(code, ["20261228"], opens)
+
+
+def test_live_opening_odd_lots_reconciled(monkeypatch):
+    def get(url, **kwargs):
+        if "gtimg.cn/data" in url:
+            return SimpleNamespace(text='v_detail_data_sh600030=[0,"0/09:25:02/25.46/0/1836/4675220/B"];')
+        record = {"date": "20261229", "data": ["0930 25.46 1836 4674456.20"]}
+        return SimpleNamespace(json=lambda: {"data": {"sh600030": {"data": [record]}}})
+
+    monkeypatch.setattr(fulla_intraday, "get", get)
+    frame = fulla_intraday.auction("600030.SH", ["20261229"], {("600030.SH", "20261229"): 25.46})
+    assert frame.volume.item() == 183630 and frame.amount.item() == 4675220
+    assert frame.time.item() == "09:25:02"
+
+
+def test_failed_monthly_refresh_is_retried_at_full_scope():
+    from scripts.fulla_status import check, scheduled_mode
+
+    state = {"monthly": "2026-12-26", "weekly": "2026-12-26", "wide_retry": ["foreign_trade"]}
+    assert scheduled_mode("daily", date(2026, 12, 28), state) == "weekly"
+    state["retry_mode"] = "monthly"
+    assert scheduled_mode("daily", date(2026, 12, 28), state) == "monthly"
+    with pytest.raises(SystemExit, match="no_data"):
+        check({"coverage": {"no_data": {"state": "conflict", "rows": 0}}})

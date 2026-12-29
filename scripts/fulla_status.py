@@ -11,9 +11,14 @@ def scheduled_mode(mode, today, previous):
     saturday = today - timedelta(days=(today.weekday() - 5) % 7)
     first = saturday.replace(day=1)
     first += timedelta(days=(5 - first.weekday()) % 7)
-    if previous.get("monthly", "") < first.isoformat() or (mode == "weekly" and first == saturday):
+    pending = previous.get("retry_mode") if previous.get("wide_retry") else None
+    if (
+        previous.get("monthly", "") < first.isoformat()
+        or (mode == "weekly" and first == saturday)
+        or pending == "monthly"
+    ):
         return "monthly"
-    if mode == "weekly" or previous.get("weekly", "") < saturday.isoformat():
+    if previous.get("wide_retry") or mode == "weekly" or previous.get("weekly", "") < saturday.isoformat():
         return "weekly"
     return "daily"
 
@@ -69,8 +74,9 @@ def check(report):
     health = classify(report["coverage"])
     for name in health["review"]:
         print(f"::warning::{name} {report['coverage'][name]['state']}")
-    if health["retry"]:
-        raise SystemExit("Incomplete refresh, retry needed for " + ", ".join(health["retry"]))
+    pending = sorted(set(health["retry"] + health["missing"]))
+    if pending:
+        raise SystemExit("Incomplete refresh, retry needed for " + ", ".join(pending))
 
 
 def published_mode(manifest, sid, mode, today=None):

@@ -573,7 +573,9 @@ def planned(mode):
     )
 
 
-def update(source, end, mode, observed, call=None, budget=1200, priority=()):
+def update(source, end, mode, observed, call=None, budget=None, priority=()):
+    if budget is None:
+        budget = 2100 if mode == "monthly" else 1200
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
     start = time.monotonic()
@@ -616,7 +618,9 @@ def update(source, end, mode, observed, call=None, budget=1200, priority=()):
                 report["scope"] = SCOPE[name]
             if name == "call_auction":
                 report["scope"] = (
-                    "上证50当日可核验的09:25成交" if name in fetch.fallbacks else "Tushare opening"
+                    "上证50开盘撮合 逐笔09:25或分时09:30快照"
+                    if name in fetch.fallbacks
+                    else "Tushare opening"
                 )
             if origin == "calendar_not_due":
                 report["state"] = "not_due"

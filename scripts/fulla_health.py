@@ -164,9 +164,7 @@ def check_receipt(doc, manifest):
 
     state = manifest.get("routine", {})
     if not state:
-        # Legacy releases never emitted this receipt. The session hash check still runs.
-        print("::warning::No automated refresh receipt in this snapshot")
-        return
+        raise ValueError("No automated refresh receipt in this snapshot")
     if state.get("snapshot") != doc["snapshot_id"] or manifest.get("v2_snapshot_id") != doc["snapshot_id"]:
         raise ValueError("Refresh receipt does not match CURRENT")
     coverage = state["coverage"]

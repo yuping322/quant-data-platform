@@ -177,7 +177,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             source,
             date.fromisoformat(feed["through"]),
             38 if mode == "monthly" else 16,
-            TushareProvider(min_interval_sec=0.3),
+            TushareProvider(min_interval_sec=0.3, timeout=12, max_retries=2),
             backlog=prior.get("disclosures"),
         )
     supplement = {}
@@ -194,17 +194,27 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     for name, stats in verification["latest"].items():
         if stats["day"] != feed["tables"][name]["through"]:
             raise ValueError(f"{name}: read path has stale rows")
-    audit = fulla_coverage.coverage(source, feed, extra, supplement, verification["by_table"])
+    actual = feed["tables"]["stock_daily"]["through"]
+    audit = fulla_coverage.coverage(
+        source, dict(feed, through=actual), extra, supplement, verification["by_table"]
+    )
+    if requested or promote:
+        for name, info in prior.get("coverage", {}).items():
+            if name not in fulla_sessions.APIS:
+                audit[name] = dict(info, rows=audit[name]["rows"])
     health = classify(audit)
     summary = refresh_manifest(source, manifest, snapshot_id=current)
-    if not promote and not requested:
+    if (not promote and not requested) or prior:
         # Advisory retry state is valid only for its own published snapshot.
-        state = dict(prior, snapshot=current, through=feed["through"], health=health)
+        state = dict(prior, snapshot=current, through=actual, health=health)
         state["coverage"] = audit
         deferred = set(prior.get("deferred", [])) - supplement.keys()
         state["deferred"] = sorted(deferred | {k for k, v in supplement.items() if v["state"] == "deferred"})
-        if mode in ("weekly", "monthly"):
-            state["wide_retry"] = sorted(set(health["retry"]) - set(fulla_supplement.DAILY))
+        if mode in ("weekly", "monthly") and not promote and not requested:
+            state["wide_retry"] = sorted(
+                set(health["retry"] + health["missing"]) - set(fulla_supplement.DAILY)
+            )
+            state["retry_mode"] = mode if state["wide_retry"] else None
             state["disclosures"] = {k: v["retry_days"] for k, v in extra.items() if v.get("retry_days")}
             state["weekly"] = str(observed)
             if mode == "monthly":
