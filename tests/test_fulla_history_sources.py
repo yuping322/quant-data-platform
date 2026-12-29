@@ -120,3 +120,15 @@ def test_reject_ignored_offset_and_missing_page():
 def test_bad_rows_fail_closed(row):
     with pytest.raises(ValueError):
         history.industries(Source({(A, "Y"): [row]}), "2010-01-01", "2025-12-31")
+
+
+def test_quarantine_non_equities_and_unreliable_spells():
+    source = Source(
+        {
+            (A, "Y"): [member(), member(symbol="00001.HK"), member(symbol="000002.SZ")],
+            (B, "N"): [member(end="bad")],
+        }
+    )
+    result = history.industries(source, "2020-01-01", "2025-12-31")
+    assert result.symbol.tolist() == ["000002.SZ"]
+    assert result.attrs["quarantined_rows"] == 3

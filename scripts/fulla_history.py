@@ -156,6 +156,7 @@ def build(root, base, days, sectors, quotes, minimum=4000):
         "observed_at": now.isoformat(),
         "historical_reconstruction": True,
         "minimum_members": min(coverage),
+        "quarantined_membership_rows": sectors.attrs.get("quarantined_rows", 0),
         "minimum_valuations": int(counts.min()),
         "sha256": hashes,
         "turnover_unit": "percentage_points",

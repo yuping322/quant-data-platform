@@ -124,23 +124,26 @@ def industries(pro, start: str, end: str) -> pd.DataFrame:
     data = data[_COLUMNS].copy()
     for key in ("symbol", "industry_l1"):
         data[key] = data[key].astype("string").str.strip()
-    if (
-        data.symbol.isna().any()
-        or not data.symbol.str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)").all()
-        or data.industry_l1.isna().any()
-        or data.industry_l1.eq("").any()
-    ):
-        raise ValueError("invalid SW member")
+    # SW may also return non-A-share identifiers. Never infer their exchange.
+    received = len(data)
+    data = data.loc[data.symbol.str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False)].copy()
+    invalid = data.industry_l1.isna() | data.industry_l1.eq("")
     for key in ("in_date", "out_date"):
         values = data[key].replace(r"^\s*$", pd.NA, regex=True)
         parsed = parse_date_series(values, errors="coerce")
-        if (values.notna() & parsed.isna()).any():
-            raise ValueError(f"invalid {key}")
+        invalid |= values.notna() & parsed.isna()
         data[key] = parsed.astype("datetime64[ns]")
-    if data.in_date.isna().any() or (data.out_date < data.in_date).any():
-        raise ValueError("invalid SW membership interval")
+    invalid |= data.in_date.isna() | (data.out_date < data.in_date)
+    # Quarantine the whole symbol so a discarded change cannot prolong another spell.
+    excluded = data.loc[invalid, "symbol"].unique()
+    data = data.loc[~data.symbol.isin(excluded)]
+    if data.empty:
+        raise ValueError("no valid A-share membership")
+    rejected = received - len(data)
     data = data.drop_duplicates().sort_values(["symbol", "in_date"])
     result = pd.DataFrame(_resolve(data.itertuples(index=False, name=None)), columns=_COLUMNS)
     result = result.astype({"in_date": "datetime64[ns]", "out_date": "datetime64[ns]"})
     keep = (result.in_date <= last) & (result.out_date.isna() | (result.out_date >= first))
-    return result.loc[keep].reset_index(drop=True)
+    clean = result.loc[keep].reset_index(drop=True)
+    clean.attrs["quarantined_rows"] = rejected
+    return clean
