@@ -1,0 +1,67 @@
+name: FullA historical revisions
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '12 3 6 * *'
+permissions:
+  contents: read
+concurrency:
+  group: fulla-history-writer
+  cancel-in-progress: false
+jobs:
+  backfill:
+    if: github.repository == 'yuping322/quant-data-platform' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install pinned writer
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
+          python -m pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
+      - name: Build, verify and publish independent historical archive
+        id: write
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+          RCLONE_TPSLIMIT: '6'
+        run: |
+          set -euo pipefail
+          umask 077
+          export WORK="$RUNNER_TEMP/history"
+          mkdir "$WORK"
+          export RCLONE_CONFIG="$WORK/config"
+          trap 'unlink "$RCLONE_CONFIG"; if [[ -f "$WORK/log" ]]; then unlink "$WORK/log"; fi' EXIT
+          printf '%s\n' "$CONF" > "$RCLONE_CONFIG"
+          unset CONF
+          python -m scripts.fulla_history > "$WORK/log" 2>&1
+          unset TUSHARE_TOKEN
+          echo 'phase=archive' >> "$GITHUB_OUTPUT"
+          cd "$WORK/archive"
+          sid=$(cat snapshots/CURRENT)
+          [[ "$sid" =~ ^snap_[0-9]{14}_[0-9a-f]{10}$ ]]
+          root="$LAKE/history"
+          dest="$root/releases/$sid"
+          {
+            rclone copy canonical "$dest/canonical" --immutable --transfers 4
+            rclone check canonical "$dest/canonical" --download
+            rclone copyto "snapshots/$sid.json" "$dest/manifest.json" --immutable
+            rclone cat "$dest/manifest.json" | cmp - "snapshots/$sid.json"
+            hash=$(sha256sum "snapshots/$sid.json" | cut -d' ' -f1)
+            printf '{"id":"%s","sha256":"%s"}\n' "$sid" "$hash" > pointer
+            rclone copyto pointer "$root/CURRENT.json" --ignore-times
+            rclone cat "$root/CURRENT.json" | cmp - pointer
+          } >> "$WORK/log" 2>&1
+          echo 'phase=verified' >> "$GITHUB_OUTPUT"
+      - name: Report public status only
+        if: always()
+        env:
+          STATUS: ${{ steps.write.outputs.phase || 'setup' }}
+        run: echo "History · $STATUS" >> "$GITHUB_STEP_SUMMARY"
