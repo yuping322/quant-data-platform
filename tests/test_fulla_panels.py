@@ -260,6 +260,10 @@ def test_multi_panel_run_rebuild_and_bj_gap_accounting(tmp_path):
     pd.concat([frame, pd.DataFrame({"symbol": ["000003.BJ"], "date": [DAY]})]).assign(
         adjust="none", close=10.0
     ).to_parquet(source / "daily/stock_daily.parquet", index=False)
+    (source / "meta").mkdir()
+    pd.DataFrame({"date": [DAY], "is_trading_day": [True]}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
     bf.fulla_snapshot.build(tmp_path, source, minimum=1)
 
     def pages(api, **kwargs):
@@ -293,5 +297,5 @@ def test_multi_panel_run_rebuild_and_bj_gap_accounting(tmp_path):
 
     report = run()
     assert report["publishable"] and report["results"][0]["missing_bj_rows"] == 1
-    assert report["verification"]["rows"] == 6
+    assert report["verification"]["rows"] == 7 and report["reference_sessions"] == 1
     assert run()["new_snapshot"] == report["new_snapshot"]

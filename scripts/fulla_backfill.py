@@ -40,6 +40,7 @@ from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_snapshot
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_daily_basic import backfill_daily_basic
+from scripts.fulla_gaps import PRIMARY, backfill_primary, check_reference
 from scripts.fulla_panels import backfill_money_flow, backfill_options, backfill_shareholder
 from scripts.routine_update import refresh_manifest
 
@@ -64,6 +65,7 @@ STATEMENTS = {
 EXTERNAL_TABLES = ("etf_nav_premium", "etf_share_flow", "fund_nav", "bond_yield", "currency_exchange_rate")
 ALL_TABLES = (
     *DEFAULT_TABLES,
+    *PRIMARY,
     "daily_basic",
     "financial_income",
     "financial_cashflow",
@@ -431,9 +433,14 @@ def backfill_fina_indicator(
     schema = _table_schema("fina_indicator")
     before_pct = _non_null_pct(existing, ("roe_waa", "dt_eps", "profit_dedt", "ocf_to_profit"))
     parts: list[pd.DataFrame] = []
+    missing_periods = []
     for period in quarter_periods(start_year, end_year, observed):
         raw = client.pages("fina_indicator_vip", period=period, limit=5000)
         if not raw.empty:
+            raw = raw.loc[raw.end_date.astype("string").str.replace("-", "", regex=False).eq(period)]
+        if raw.empty:
+            missing_periods.append(period)
+        else:
             parts.append(_normalize_fina_indicator(raw))
     fetched = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     combined = _enrich_quarterly(
@@ -449,6 +456,7 @@ def backfill_fina_indicator(
     replaced, table_path = _write_by_year(source, "fina_indicator", combined, "report_date", schema)
     return {
         "table": "fina_indicator",
+        "missing_periods": missing_periods,
         "status": "empty" if fetched.empty else "ok",
         "table_path": table_path,
         "rows_before": rows_before,
@@ -476,12 +484,14 @@ def backfill_financial_balance(
     metrics = tuple(c for c in schema if c not in (*DEFAULT_CONTRACTS.get(name).storage_key, "_source"))
     before_pct = _non_null_pct(existing, metrics)
     parts: list[pd.DataFrame] = []
+    missing_periods = []
     for period in quarter_periods(start_year, end_year, observed):
         raw = client.pages(api, period=period, limit=5000)
         if not raw.empty:
             raw = raw.loc[raw.end_date.astype("string").str.replace("-", "", regex=False).eq(period)]
-            if raw.empty:
-                continue
+        if raw.empty:
+            missing_periods.append(period)
+        else:
             if "report_type" not in raw or raw[["report_type", "ts_code"]].isna().any().any():
                 raise ValueError(f"{api}: missing report identity")
             parts.append(normalize(raw).assign(_source=api))
@@ -503,6 +513,7 @@ def backfill_financial_balance(
     return {
         "table": name,
         "status": "ok" if not fetched.empty else "empty",
+        "missing_periods": missing_periods,
         "unavailable_fields": [c for c in metrics if c not in fetched or not fetched[c].notna().any()],
         "table_path": table_path,
         "rows_before": rows_before,
@@ -892,13 +903,21 @@ def run_backfill(
             )
         )
 
+    primary = (
+        backfill_primary(source, client, start, stop, tables) if set(tables).intersection(PRIMARY) else []
+    )
+    reference_days = None
+    if set(tables).intersection({"daily_basic", "money_flow", "option_daily", "option_stats"}) and files_for(
+        source, "trading_calendar"
+    ):
+        reference_days = check_reference(source, start, stop)
     if "money_flow" in tables:
         results.append(backfill_money_flow(source, client, start, stop))
     replaced_tables = [r["table"] for r in results]
     replaced_table_paths = sorted({r["table_path"] for r in results})
     replaced_files = sorted({p for r in results for p in r.get("replaced_files", [])})
 
-    appended = []
+    appended = primary
     if set(tables).intersection(EXTERNAL_TABLES):
         from scripts.fulla_cross_market import backfill_external
 
@@ -937,7 +956,7 @@ def run_backfill(
         bounds = (
             {"start": start, "end": stop} if name in ("money_flow", "option_daily", "option_stats") else {}
         )
-        if name in ("money_flow", "option_daily"):
+        if name in (*PRIMARY, "money_flow", "option_daily"):
             bounds["start"] = bounds["end"] = result["last_session"]
         q = ro.query(DataQuery(name, columns=(), all_revisions=True, **bounds))
         if q.status != ResultStatus.COMPLETE:
@@ -981,7 +1000,13 @@ def run_backfill(
 
     return {
         "base_snapshot": base_sid,
-        "publishable": max_audit_symbols == 0 and all(r["status"] == "ok" for r in results),
+        "reference_sessions": reference_days,
+        "publishable": max_audit_symbols == 0
+        and all(r["status"] == "ok" and not r.get("missing_periods") for r in results)
+        and (
+            reference_days is not None
+            or not set(tables).intersection({"daily_basic", "money_flow", "option_daily", "option_stats"})
+        ),
         "start_date": start.isoformat(),
         "end_date": stop.isoformat(),
         "checkpoint_hits": getattr(client, "hits", 0),

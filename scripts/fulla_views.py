@@ -138,7 +138,7 @@ def aggregate_options(info, bars):
     if bars.duplicated(["ts_code", "date"]).any() or bars[["ts_code", "date"]].isna().any().any():
         raise ValueError("option_daily: invalid or duplicate bar")
     for col in ("list_date", "delist_date", "maturity_date"):
-        info[col] = pd.to_datetime(info.get(col), errors="coerce")
+        info[col] = pd.to_datetime(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
     info["expiry"] = info[["delist_date", "maturity_date"]].min(axis=1)
     info["underlying_code"] = [
         _underlying(n, x, c)
