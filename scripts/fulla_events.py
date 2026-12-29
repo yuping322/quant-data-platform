@@ -37,7 +37,11 @@ def _request(session, url, params, deadline):
             time.sleep(2**attempt)
 
 
-def _pages(name, start, end):
+class _UnstableNotice(ValueError):
+    """A moving notice window must be read again from its first page."""
+
+
+def _pages(name, start, end, *, deadline=None):
     notice = name == "stock_announcement"
     if notice:
         params = {
@@ -65,7 +69,8 @@ def _pages(name, start, end):
             field = order.split(",")[0]
             params["filter"] = f"({field}>='{start}')({field}<='{end}')"
 
-    budget = time.monotonic() + 180
+    budget = time.monotonic() + 180 if deadline is None else deadline
+    articles = set()
     rows, seen = [], set()
     total = None
     size = 100 if notice else 500
@@ -97,9 +102,17 @@ def _pages(name, start, end):
                 or not isinstance(chunk, list)
                 or len(chunk) != min(size, total - len(rows))
             ):
+                if notice:
+                    raise _UnstableNotice("incomplete page")
                 raise ValueError("incomplete page")
             if total > 150 * size:
                 raise ValueError("page budget")
+            if notice:
+                for item in chunk:
+                    key = (item["art_code"], tuple(sorted(c["stock_code"] for c in item["codes"])))
+                    if key in articles:
+                        raise _UnstableNotice("overlapping notice pages")
+                    articles.add(key)
             if chunk:
                 stamp = tuple(str(value) for value in chunk[0].values())
                 if stamp in seen:
@@ -110,6 +123,31 @@ def _pages(name, start, end):
                 return rows
             time.sleep(0.15)
     raise ValueError("page budget")
+
+
+def _notices(start, end):
+    """Keep the short stable-window fast path. Never stitch pages from different attempts."""
+    deadline = time.monotonic() + 180
+    first = max(start, end - timedelta(days=2))
+    try:
+        return _pages("stock_announcement", first, end, deadline=deadline)
+    except _UnstableNotice:
+        pass
+    rows = []
+    for offset in range((end - first).days + 1):
+        day = first + timedelta(days=offset)
+        for attempt in range(3):
+            try:
+                batch = _pages("stock_announcement", day, day, deadline=deadline)
+                if any(str(item["notice_date"])[:10] != day.isoformat() for item in batch):
+                    raise ValueError("ignored notice date")
+                rows.extend(batch)
+                break
+            except _UnstableNotice:
+                if attempt == 2:
+                    raise
+                time.sleep(2**attempt)
+    return rows
 
 
 def _announcements(rows):
@@ -153,7 +191,7 @@ def fetch_event(name: str, start: date, end: date, observed: date) -> tuple[pd.D
     """Fetch dated events or a current-year EPS estimate as sampled on observed."""
     if start > end or end > observed:
         raise ValueError("invalid event window")
-    rows = _pages(name, start, end)
+    rows = _notices(start, end) if name == "stock_announcement" else _pages(name, start, end)
     origin = "eastmoney." + ("ann" if name == "stock_announcement" else REPORTS[name][0])
     if not rows:
         return pd.DataFrame(), origin

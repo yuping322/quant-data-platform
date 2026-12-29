@@ -137,3 +137,55 @@ def test_transient_retry_and_budget(monkeypatch):
         with pytest.raises(TimeoutError):
             events._request(client, events.REPORT_URL, {}, 0)
     assert len(attempts) == 2
+
+
+def test_moving_notices_retry_only_unstable_dates_and_discard_old_pages(monkeypatch):
+    calls = []
+    deadlines = set()
+
+    def request(session, url, params, deadline):
+        first, last = params["begin_time"], params["end_time"]
+        page = params["page_index"]
+        calls.append((first, last, page))
+        deadlines.add(deadline)
+        moving = first != last or (first == END.isoformat() and calls.count((first, last, 1)) == 1)
+        total = (101 if page == 1 else 102) if moving else 1
+        items = [
+            {
+                "art_code": f"AN{i}",
+                "codes": [{"stock_code": "000001", "ann_type": "A"}],
+                "notice_date": first,
+                "title": "stale" if moving else "verified",
+            }
+            for i in range(100 if moving and page == 1 else 1)
+        ]
+        return {
+            "success": 1,
+            "data": {"page_index": page, "page_size": 100, "total_hits": total, "list": items},
+        }
+
+    monkeypatch.setattr(events, "_request", request)
+    monkeypatch.setattr(events.time, "sleep", lambda _: None)
+    frame, _ = events.fetch_event("stock_announcement", START, END, OBSERVED)
+    assert frame.title.tolist() == ["verified"] * 3
+    assert len(deadlines) == 1
+    assert calls.count(("2026-12-23", "2026-12-23", 1)) == 1
+    assert calls.count(("2026-12-25", "2026-12-25", 1)) == 2
+
+
+def test_persistent_notice_overlap_is_not_a_successful_empty_day(monkeypatch):
+    attempts = []
+
+    def request(session, url, params, deadline):
+        attempts.append(1)
+        item = {"art_code": "AN1", "codes": []}
+        return {
+            "success": 1,
+            "data": {"page_index": 1, "page_size": 100, "total_hits": 2, "list": [item, item]},
+        }
+
+    monkeypatch.setattr(events, "_request", request)
+    monkeypatch.setattr(events.time, "sleep", lambda _: None)
+    with pytest.raises(ValueError, match="overlapping notice pages"):
+        events.fetch_event("stock_announcement", START, END, OBSERVED)
+    assert len(attempts) == 4
