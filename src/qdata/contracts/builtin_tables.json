@@ -98,6 +98,8 @@
     "schema": {
       "symbol": "string",
       "report_date": "date",
+      "announce_date": "date",
+      "ann_date": "date",
       "auditor": "string",
       "opinion_type": "string",
       "_source": "string"
@@ -781,6 +783,8 @@
       "pledge_shares": "float64",
       "pledge_ratio": "float64",
       "total_pledge_ratio": "float64",
+      "is_release": "string",
+      "release_date": "date",
       "_source": "string"
     },
     "primary_key": [
@@ -954,7 +958,11 @@
       "ap_turnover": "float64",
       "cash_ratio": "float64",
       "equity_to_asset": "float64",
-      "free_cash_flow": "float64"
+      "free_cash_flow": "float64",
+      "roe_waa": "float64",
+      "dt_eps": "float64",
+      "profit_dedt": "float64",
+      "ocf_to_profit": "float64"
     },
     "primary_key": [
       "symbol",
@@ -2573,6 +2581,8 @@
       "change_ratio": "float64",
       "change_reason": "string",
       "after_shares": "float64",
+      "avg_price": "float64",
+      "direction": "string",
       "_source": "string"
     },
     "primary_key": [
@@ -2880,7 +2890,9 @@
       "pledge_shares": "float64",
       "pledge_ratio": "float64",
       "total_shares_pledged": "float64",
-      "total_shares": "float64"
+      "total_shares": "float64",
+      "is_release": "string",
+      "release_date": "date"
     },
     "primary_key": [
       "symbol",

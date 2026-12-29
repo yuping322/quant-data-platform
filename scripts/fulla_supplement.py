@@ -517,7 +517,18 @@ class Refresh:
         if name in ranges:
             api, mapping = ranges[name]
             raw = self.pages(api, **self.window)
-            return normalized(raw, mapping), api
+            frame = normalized(raw, mapping)
+            if name == "shareholder_changes" and not frame.empty and "in_de" in frame.columns:
+                direction = frame["in_de"].astype("string").str.strip().str.upper()
+                frame["direction"] = direction
+                if "change_shares" in frame.columns:
+                    raw_shares = pd.to_numeric(frame["change_shares"], errors="coerce")
+                    is_de = direction.eq("DE").fillna(False)
+                    is_in = direction.eq("IN").fillna(False)
+                    signed = raw_shares.where(~is_de, -raw_shares.abs())
+                    signed = signed.where(~is_in, raw_shares.abs())
+                    frame["change_shares"] = signed
+            return frame, api
         api, mapping = endpoints[name]
         if name == "option_daily":
             raw = concat([self.batches(api, exchange=ex) for ex in ("SSE", "SZSE")])

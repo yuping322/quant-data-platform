@@ -230,14 +230,17 @@ def optional(refresh, name):
         ), api
     if name == "audit_opinion":
         raw = reported(refresh, audit=True)
-        return raw.rename(
+        out = raw.rename(
             columns={
                 "ts_code": "symbol",
                 "end_date": "report_date",
                 "audit_result": "opinion_type",
                 "audit_agency": "auditor",
             }
-        ), "fina_audit"
+        )
+        if "ann_date" in out.columns and "announce_date" not in out.columns:
+            out["announce_date"] = out["ann_date"]
+        return out, "fina_audit"
     if name == "revenue_composition":
         # Product breakdowns are commonly available in half-year and annual reports.
         # Select a period after the filing window, not the last few calendar days.
@@ -275,13 +278,22 @@ def optional(refresh, name):
     if name in ("equity_pledge", "stock_pledge_detail"):
         raw = refresh.pages("pledge_detail", **refresh.window)
         if not raw.empty:
-            raw["pledge_shares"] = raw.pledge_amount * 10000
+            raw = raw.copy()
+            if "pledge_amount" in raw.columns:
+                raw["pledge_shares"] = pd.to_numeric(raw["pledge_amount"], errors="coerce") * 10000
+            if "pledged_amount" in raw.columns:
+                raw["total_shares_pledged"] = pd.to_numeric(raw["pledged_amount"], errors="coerce") * 10000
+            if "p_total_ratio" in raw.columns:
+                raw["pledge_ratio"] = pd.to_numeric(raw["p_total_ratio"], errors="coerce") / 100.0
+            if "h_total_ratio" in raw.columns:
+                raw["total_pledge_ratio"] = pd.to_numeric(raw["h_total_ratio"], errors="coerce") / 100.0
         return raw.rename(
             columns={
                 "ts_code": "symbol",
                 "ann_date": "announce_date",
                 "holder_name": "pledgor",
                 "pledgor": "pledgee",
+                "end_date": "release_date",
             }
         ), "pledge_detail"
     raise KeyError(name)
