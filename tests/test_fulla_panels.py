@@ -207,15 +207,43 @@ def test_ambiguous_events_never_coarsely_collapsed(tmp_path):
             "change_vol": [100, 200],
         }
     )
-    with pytest.raises(ValueError, match="ambiguous event"):
-        bf.backfill_shareholder_changes(
-            tmp_path,
-            SimpleNamespace(pages=lambda *a, **kw: raw),
-            start_year=2024,
-            end_year=2024,
-            observed=OBSERVED,
-        )
-    assert read(tmp_path, "shareholder_changes").empty
+    res = bf.backfill_shareholder_changes(
+        tmp_path / "market_data",
+        SimpleNamespace(pages=lambda *a, **kw: raw),
+        start_year=2024,
+        end_year=2024,
+        observed=OBSERVED,
+    )
+    assert res["conflicting_rows_held"] == 2
+    assert read(tmp_path / "market_data", "shareholder_changes").empty
+    assert list((tmp_path / "disclosure_review/shareholder_changes").glob("*.parquet"))
+
+    mixed = pd.concat(
+        [
+            raw,
+            pd.DataFrame(
+                {
+                    "ts_code": ["000002.SZ"],
+                    "ann_date": ["20240329"],
+                    "holder_name": ["B"],
+                    "in_de": ["DE"],
+                    "change_vol": [50],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    res2 = bf.backfill_shareholder_changes(
+        tmp_path / "market_data",
+        SimpleNamespace(pages=lambda *a, **kw: mixed),
+        start_year=2024,
+        end_year=2024,
+        observed=OBSERVED,
+    )
+    assert res2["conflicting_rows_held"] == 2
+    saved = read(tmp_path / "market_data", "shareholder_changes")
+    assert saved["symbol"].tolist() == ["000002.SZ"]
+    assert saved["change_shares"].tolist() == [-50.0]
 
 
 def test_rank_shareholders_by_disclosure(tmp_path):

@@ -462,6 +462,67 @@ def test_backfill_keeps_distinct_filing_dates_and_rejects_ambiguous_revisions(tm
     saved = cov.read(source, "financial_balance").sort_values("pub_date")
     assert saved.bonds_payable.tolist() == [5, 7]
     assert saved.total_assets.tolist() == [100, 200]
-    with pytest.raises(ValueError, match="Ambiguous"):
-        backfill(pd.concat([raw, raw.iloc[:1].assign(bond_payable=80)]))
+
+    # Unflagged conflicting same-day duplicate is quarantined without modifying saved rows.
+    conflict_res = backfill(pd.concat([raw, raw.iloc[:1].assign(bond_payable=80)]))
+    assert conflict_res["revisions_resolved"] == 0
+    assert conflict_res["conflicting_rows_held"] == 2
+    assert list((tmp_path / "disclosure_review/financial_balance").glob("*.parquet"))
     pd.testing.assert_frame_equal(saved, cov.read(source, "financial_balance").sort_values("pub_date"))
+
+    # Explicitly flagged update_flag="0" vs "1" pair resolves cleanly to the revision.
+    flagged = pd.concat(
+        [
+            raw.iloc[:1].assign(update_flag="0", bond_payable=5),
+            raw.iloc[:1].assign(update_flag="1", bond_payable=80),
+            raw.iloc[1:2].assign(update_flag="0"),
+        ],
+        ignore_index=True,
+    )
+    resolved_res = backfill(flagged)
+    assert resolved_res["revisions_resolved"] == 1
+    assert resolved_res["conflicting_rows_held"] == 0
+
+
+def test_backfill_fina_indicator_resolves_update_flag_and_holds_unflagged_conflicts(tmp_path: Path) -> None:
+    source = tmp_path / "market_data"
+    folder = source / "quarterly/fina_indicator"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["000001.SZ", "000002.SZ"],
+            "report_date": [date(2024, 12, 31), date(2024, 12, 31)],
+            "pub_date": [date(2025, 3, 20), date(2025, 3, 25)],
+            "roe": [10.0, 20.0],
+        }
+    ).to_parquet(folder / "2024.parquet")
+
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ", "000002.SZ"],
+            "end_date": ["20241231"] * 4,
+            "ann_date": ["20250320", "20250320", "20250325", "20250325"],
+            "update_flag": ["0", "1", "1", "1"],
+            "roe_waa": [11.0, 12.5, 19.0, 21.0],
+            "dt_eps": [1.1, 1.3, 2.0, 2.5],
+            "profit_dedt": [100.0, 120.0, 200.0, 250.0],
+            "ocf_to_profit": [90.0, 95.0, 80.0, 85.0],
+        }
+    )
+    res = bf.backfill_fina_indicator(
+        source,
+        FakeBackfillClient({"fina_indicator_vip": raw}),
+        start_year=2024,
+        end_year=2024,
+        observed=date(2026, 12, 28),
+    )
+    assert res["status"] == "ok"
+    assert res["revisions_resolved"] == 1
+    assert res["conflicting_rows_held"] == 2
+    assert list((tmp_path / "disclosure_review/fina_indicator").glob("*.parquet"))
+    fi = cov.read(source, "fina_indicator").set_index("symbol")
+    assert fi.loc["000001.SZ", "roe_waa"] == pytest.approx(12.5)
+    assert fi.loc["000001.SZ", "dt_eps"] == pytest.approx(1.3)
+    assert fi.loc["000001.SZ", "profit_dedt"] == pytest.approx(120.0)
+    assert fi.loc["000001.SZ", "ocf_to_profit"] == pytest.approx(95.0)
+    assert pd.isna(fi.loc["000002.SZ", "roe_waa"])
