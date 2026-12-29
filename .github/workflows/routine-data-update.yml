@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Update mode (daily / weekly / monthly)"
+        description: "Update mode (all requires verify_main and dry_run)"
         required: true
         default: "daily"
         type: choice
@@ -19,6 +19,7 @@ on:
           - daily
           - weekly
           - monthly
+          - all
       date:
         description: "Optional specific date YYYY-MM-DD (leave empty for auto incremental)"
         required: false
@@ -92,7 +93,7 @@ jobs:
       github.ref == 'refs/heads/main' && needs.decide.outputs.run != 'no'
     name: Update Shared_Quant_Market_Data_FullA
     runs-on: ubuntu-latest
-    timeout-minutes: 315
+    timeout-minutes: 355
 
     env:
       RELEASE_ARCHIVE: _backup/releases/${{ github.run_id }}-${{ github.run_attempt }}
@@ -102,6 +103,10 @@ jobs:
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
 
     steps:
+      - name: Reject all-mode production updates
+        if: inputs.mode == 'all' && (!inputs.verify_main || !inputs.dry_run)
+        run: exit 1
+
       - name: Reject unsafe validation parameters
         if: inputs.verify_main && (github.event_name != 'workflow_dispatch' || !inputs.dry_run || inputs.date || inputs.candidate)
         run: |
@@ -244,13 +249,17 @@ jobs:
           echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
       - name: Build and validate portable FullA snapshot
-        timeout-minutes: 95
+        timeout-minutes: 155
         env:
           REQUEST_DATE: ${{ inputs.date }}
           CANDIDATE: ${{ inputs.candidate }}
           MODE: ${{ steps.resolve.outputs.mode }}
         run: |
           set -euo pipefail
+          if [[ "$MODE" == all ]]; then
+            python -u -m scripts.fulla_qualification
+            exit 0
+          fi
           args=(--mode "$MODE")
           if [[ -n "$REQUEST_DATE" ]]; then args+=(--date "$REQUEST_DATE"); fi
           if [[ -n "$CANDIDATE" ]]; then
@@ -262,7 +271,7 @@ jobs:
           python scripts/fulla_snapshot.py verify "$LOCAL_LAKE_DIR"
 
       - name: Validate main candidate against the published baseline without any writes
-        if: inputs.verify_main && inputs.dry_run
+        if: inputs.verify_main && inputs.dry_run && inputs.mode != 'all'
         run: python -m scripts.fulla_release stage --preview
 
       - name: Load release controls from this workflow commit
@@ -335,7 +344,7 @@ jobs:
           fi
 
       - name: Publish run summary
-        if: always()
+        if: always() && inputs.mode != 'all'
         run: |
           if [ -n "${REPORT_JSON:-}" ] && [ -f "${REPORT_JSON}" ]; then
             {
@@ -364,7 +373,7 @@ jobs:
       # Core verification errors stop before publication. After a verified publish,
       # let a degraded supplement fail this run so the backup schedule retries it.
       - name: Check individual sources for retry
-        if: success() && !inputs.date && !inputs.candidate
+        if: success() && !inputs.date && !inputs.candidate && inputs.mode != 'all'
         run: python -m scripts.fulla_status --check "$REPORT_JSON"
 
       - name: Open or update failure alert issue
