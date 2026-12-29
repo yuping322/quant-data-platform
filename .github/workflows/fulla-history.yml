@@ -1,6 +1,11 @@
 name: FullA historical revisions
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate without publishing
+        type: boolean
+        default: true
   schedule:
     - cron: '12 3 6 * *'
 permissions:
@@ -32,6 +37,7 @@ jobs:
           CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
           RCLONE_TPSLIMIT: '6'
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           umask 077
@@ -49,6 +55,10 @@ jobs:
           [[ "$sid" =~ ^snap_[0-9]{14}_[0-9a-f]{10}$ ]]
           root="$LAKE/history"
           dest="$root/releases/$sid"
+          if [[ "$DRY_RUN" == true ]]; then
+            echo 'phase=validated' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           {
             rclone copy canonical "$dest/canonical" --immutable --transfers 4
             rclone check canonical "$dest/canonical" --download
@@ -56,6 +66,8 @@ jobs:
             rclone cat "$dest/manifest.json" | cmp - "snapshots/$sid.json"
             hash=$(sha256sum "snapshots/$sid.json" | cut -d' ' -f1)
             printf '{"id":"%s","sha256":"%s"}\n' "$sid" "$hash" > pointer
+            base=$(jq -er '.metadata.base_snapshot' "snapshots/$sid.json")
+            [[ "$(rclone cat "$LAKE/snapshots/CURRENT")" == "$base" ]]
             rclone copyto pointer "$root/CURRENT.json" --ignore-times
             rclone cat "$root/CURRENT.json" | cmp - pointer
           } >> "$WORK/log" 2>&1

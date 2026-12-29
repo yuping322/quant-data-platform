@@ -87,6 +87,13 @@ def _resolve(records):
             candidates = bounded or active
             latest = max(r[2] for r in candidates)
             names = {r[1] for r in candidates if r[2] == latest}
+            if (
+                len(names) > 1
+                and all(isinstance(n, tuple) for n in names)
+                and len({n[0] for n in names}) == 1
+            ):
+                # Disagreement on L2 alone does not invalidate the parent industry.
+                names = {(next(iter(names))[0], None)}
             if len(names) != 1:
                 # Preserve an explicit coverage gap rather than choosing by vendor row order.
                 continue
@@ -99,7 +106,7 @@ def _resolve(records):
 
 
 def industries(pro, start: str, end: str) -> pd.DataFrame:
-    """Return whole SW L1 intervals intersecting [start, end], including open-ended memberships."""
+    """Return whole SW L1/L2 intervals intersecting [start, end], including open memberships."""
     first, last = pd.Timestamp(date.fromisoformat(start)), pd.Timestamp(date.fromisoformat(end))
     if first > last:
         raise ValueError("reversed history range")
@@ -121,7 +128,8 @@ def industries(pro, start: str, end: str) -> pd.DataFrame:
     )
     if not set(_COLUMNS) <= set(data):
         raise ValueError("missing SW history columns")
-    data = data[_COLUMNS].copy()
+    has_l2 = "l2_name" in data
+    data = data[_COLUMNS + (["l2_name"] if has_l2 else [])].copy()
     for key in ("symbol", "industry_l1"):
         data[key] = data[key].astype("string").str.strip()
     # SW may also return non-A-share identifiers. Never infer their exchange.
@@ -140,8 +148,17 @@ def industries(pro, start: str, end: str) -> pd.DataFrame:
     if data.empty:
         raise ValueError("no valid A-share membership")
     rejected = received - len(data)
+    if has_l2:
+        child = data.pop("l2_name").astype("string").str.strip().replace("", pd.NA)
+        data = data.copy()
+        data["industry_l1"] = list(
+            zip(data.industry_l1, child.astype(object).where(child.notna(), None), strict=True)
+        )
     data = data.drop_duplicates().sort_values(["symbol", "in_date"])
     result = pd.DataFrame(_resolve(data.itertuples(index=False, name=None)), columns=_COLUMNS)
+    if has_l2:
+        result["industry_l2"] = result.industry_l1.map(lambda v: v[1])
+        result["industry_l1"] = result.industry_l1.map(lambda v: v[0])
     result = result.astype({"in_date": "datetime64[ns]", "out_date": "datetime64[ns]"})
     keep = (result.in_date <= last) & (result.out_date.isna() | (result.out_date >= first))
     clean = result.loc[keep].reset_index(drop=True)

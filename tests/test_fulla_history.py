@@ -44,3 +44,14 @@ def test_reconstruction_archive(tmp_path):
         folder = tmp_path / item["path"]
         assert (folder / "_COMMITTED").read_text().strip() == doc["metadata"]["sha256"][item["dataset"]]
         assert (folder / "data.parquet").exists()
+    members["industry_l2"] = ["Bank", None]
+    previous = members.copy()
+    previous["in_date"] = pd.Timestamp("2016-01-01")
+    previous["out_date"] = pd.Timestamp(day)
+    with pytest.raises(ValueError, match="intervals"):
+        build(tmp_path, "base", [day], pd.concat([previous, members]), values, 2)
+    previous["out_date"] -= pd.Timedelta(days=1)
+    sid = build(tmp_path, "base", [day], pd.concat([previous, members]), values, 2)
+    doc = json.loads((tmp_path / "snapshots" / (sid + ".json")).read_text())
+    assert doc["metadata"]["minimum_l2_members"] == 1
+    assert doc["metadata"]["industry_first_effective"] == "2016-01-01"

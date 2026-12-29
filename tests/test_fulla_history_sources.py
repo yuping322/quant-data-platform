@@ -132,3 +132,21 @@ def test_quarantine_non_equities_and_unreliable_spells():
     result = history.industries(source, "2020-01-01", "2025-12-31")
     assert result.symbol.tolist() == ["000002.SZ"]
     assert result.attrs["quarantined_rows"] == 3
+
+
+def test_l2_effective_changes_and_ambiguous_children():
+    source = Source(
+        {
+            (A, "N"): [
+                {**member(start="20150101", end="20191231"), "l2_name": "甲"},
+                {**member(start="20200101", end="20210501"), "l2_name": "乙"},
+                {**member(start="20200101", end="20210501"), "l2_name": "丙"},
+            ],
+            (A, "Y"): [{**member(start="20210502"), "l2_name": "丁"}],
+        }
+    )
+    frame = history.industries(source, "2016-01-01", "2026-01-01")
+    assert frame.industry_l1.tolist() == ["银行"] * 3
+    assert frame.industry_l2.fillna("").tolist() == ["甲", "", "丁"]
+    assert frame.out_date.iloc[1] == pd.Timestamp("2021-05-01")
+    assert frame.in_date.iloc[2] == pd.Timestamp("2021-05-02")
