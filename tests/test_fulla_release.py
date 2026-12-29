@@ -288,3 +288,33 @@ def test_checkpoint_parts_reconstruct_only_the_requested_ranges(monkeypatch):
     for invalid in [parts[:1], parts[::-1], parts * 2, [], [parts[0], {**parts[1], "start": "2022-01-02"}]]:
         with pytest.raises(ValueError):
             release.checkpoint_parts({**env, "CHECKPOINT_PARTS": json.dumps(invalid)})
+
+
+def test_sealed_scope_is_limited_to_previous_day_and_closed_sessions(monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    yesterday = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+    monkeypatch.setattr(release, "_page_commit", lambda env: env["CHECKPOINT_COMMIT"])
+    env = {
+        "TABLES": "daily_basic",
+        "CHECKPOINT": "batch",
+        "CHECKPOINT_COMMIT": "a" * 40,
+        "START_YEAR": "2020",
+        "END_YEAR": "2021",
+        "FULLA_START_DATE": "2020-01-01",
+        "FULLA_END_DATE": "2021-12-31",
+        "MAX_AUDIT_SYMBOLS": "0",
+        "TUSHARE_TOKEN": "example",
+    }
+    prior = release.checkpoint_key(env, archive_day=str(yesterday))
+    assert prior != release.checkpoint_key(env)
+    for changed in [
+        {"TABLES": "option_stats"},
+        {"CHECKPOINT_COMMIT": ""},
+        {"FULLA_END_DATE": str(yesterday)},
+    ]:
+        with pytest.raises(ValueError):
+            release.checkpoint_key({**env, **changed}, archive_day=str(yesterday))
+    with pytest.raises(ValueError):
+        release.checkpoint_key(env, archive_day=str(yesterday - timedelta(days=1)))

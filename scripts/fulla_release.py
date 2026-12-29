@@ -127,7 +127,7 @@ def _page_commit(env):
     return previous
 
 
-def checkpoint_key(env):
+def checkpoint_key(env, *, archive_day=None):
     """Only explicit, same-batch restarts can reuse raw data. Never print token-derived keys."""
     batch = env["CHECKPOINT"]
     if not re.fullmatch("[A-Za-z0-9_-]{1,60}", batch):
@@ -142,7 +142,18 @@ def checkpoint_key(env):
         "TUSHARE_TOKEN",
     )
     # A rerun after midnight may have new observations. Pin each origin day.
-    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    day = today.isoformat()
+    if archive_day:
+        source_day = date.fromisoformat(archive_day)
+        if (
+            env["TABLES"] != "daily_basic"
+            or not env.get("CHECKPOINT_COMMIT")
+            or not today - timedelta(days=1) <= source_day <= today
+            or date.fromisoformat(env["FULLA_END_DATE"]) >= source_day
+        ):
+            raise ValueError("Only closed daily_basic sessions from a recent sealed batch may be reused")
+        day = source_day.isoformat()
     data = json.dumps([day, _page_commit(env), *[env[k] for k in keys]], allow_nan=False).encode()
     return f"_staging/backfills/{batch}/{hashlib.sha256(data).hexdigest()}"
 
@@ -158,7 +169,11 @@ def checkpoint_parts(env):
     last = date.fromisoformat(env["FULLA_END_DATE"])
     keys = []
     for item in parts:
-        if not isinstance(item, dict) or set(item) != {"batch", "sha", "start", "end"} or not item["sha"]:
+        if (
+            not isinstance(item, dict)
+            or set(item) - {"sealed_day"} != {"batch", "sha", "start", "end"}
+            or not item["sha"]
+        ):
             raise ValueError("Invalid page source")
         start, stop = date.fromisoformat(item["start"]), date.fromisoformat(item["end"])
         if start != first or not start <= stop <= last:
@@ -172,7 +187,12 @@ def checkpoint_parts(env):
             "FULLA_START_DATE": str(start),
             "FULLA_END_DATE": str(stop),
         }
-        keys.append(checkpoint_key(spec))
+        if "sealed_day" in item:
+            if not item["sealed_day"] or len(parts) != 1:
+                raise ValueError("Only a single sealed daily_basic archive can cross midnight")
+            keys.append("sealed:" + checkpoint_key(spec, archive_day=item["sealed_day"]))
+        else:
+            keys.append(checkpoint_key(spec))
         first = stop + timedelta(days=1)
     if first != last + timedelta(days=1):
         raise ValueError("Incomplete page window list")

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
@@ -74,11 +77,60 @@ def unpack(pages, bundles):
     return len(seen)
 
 
+def _daily_key(day, offset):
+    query = [1, "daily_basic", {"trade_date": day.strftime("%Y%m%d"), "limit": 5000, "offset": offset}]
+    return hashlib.sha256(
+        json.dumps(query, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def import_complete_days(pages, bundles, start, stop):
+    """Do not mix pages from different days within the same historical response."""
+    import pyarrow.parquet as pq
+
+    if not list(bundles.glob("*.zip")) or start > stop:
+        raise ValueError("Missing sealed historical archive or invalid dates")
+    count = 0
+    with TemporaryDirectory(dir=pages.parent) as stage:
+        root = Path(stage)
+        unpack(root, bundles)
+        files = {p.name.split(".")[0]: p for p in root.rglob("*.parquet")}
+        for i in range((stop - start).days + 1):
+            day = start + timedelta(days=i)
+            selected = []
+            for offset in range(0, 20000, 5000):
+                key = _daily_key(day, offset)
+                source = files.get(key)
+                if not source or list((pages / key[:2]).glob(f"{key}.*.parquet")):
+                    break
+                rows = pq.read_metadata(source).num_rows
+                if not 0 < rows <= 5000:
+                    raise ValueError("Invalid page count")
+                selected.append(source)
+                if rows < 5000:
+                    for path in selected:
+                        target = pages / path.relative_to(root)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(path, target)
+                        count += 1
+                    break
+    return count
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("pack", "unpack"))
+    parser.add_argument("command", choices=("pack", "unpack", "sealed"))
     parser.add_argument("pages", type=Path)
     parser.add_argument("bundles", type=Path)
     args = parser.parse_args()
-    op = pack if args.command == "pack" else unpack
-    print(args.command, op(args.pages, args.bundles), "verified pages")
+    if args.command == "sealed":
+        total = import_complete_days(
+            args.pages,
+            args.bundles,
+            date.fromisoformat(os.environ["FULLA_START_DATE"]),
+            date.fromisoformat(os.environ["FULLA_END_DATE"]),
+        )
+    else:
+        op = pack if args.command == "pack" else unpack
+        total = op(args.pages, args.bundles)
+    print(args.command, total, "verified pages")

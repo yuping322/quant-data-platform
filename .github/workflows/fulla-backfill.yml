@@ -189,14 +189,19 @@ jobs:
           fi
           args=(--checksum --fast-list --transfers 12 --checkers 12 --retries 5)
           while IFS= read -r scope; do
+            mode=unpack
+            if [[ "$scope" == sealed:* ]]; then
+              mode=sealed
+              scope="${scope#sealed:}"
+            fi
             echo "::add-mask::$scope"
             remote="$GDRIVE_LAKE_PATH/$scope"
             incoming=$(mktemp -d)
             rclone copy "$remote" "$incoming" "${args[@]}" --max-depth 1 --include '*.zip'
-            if ! compgen -G "$incoming/*.zip" >/dev/null; then
+            if [[ "$mode" == unpack ]] && ! compgen -G "$incoming/*.zip" >/dev/null; then
               rclone copy "$remote" "$RUNNER_TEMP/pages" "${args[@]}" --immutable --include '*.parquet'
             fi
-            python -m scripts.fulla_page_archive unpack "$RUNNER_TEMP/pages" "$incoming"
+            python -m scripts.fulla_page_archive "$mode" "$RUNNER_TEMP/pages" "$incoming"
           done < "$RUNNER_TEMP/scopes"
 
       - name: Run historical backfill and rebuild snapshot
