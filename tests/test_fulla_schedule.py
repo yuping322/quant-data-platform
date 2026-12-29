@@ -119,8 +119,8 @@ def test_verified_release_is_the_default_for_all_events():
     ref = release["with"]["ref"]
     env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
-    assert env["RESOLVED_REF"] == "routine-lake-v2-r4"
-    assert env["EXPECTED_SHA"] == "d8d6b28faf059262ac31859a917932b92080e5fb"
+    assert env["RESOLVED_REF"] == "routine-lake-v2-r5"
+    assert env["EXPECTED_SHA"] == "8b949822a52ddfcae9c86a1911d9dfb300f53735"
     assert job["timeout-minutes"] > sum(s.get("timeout-minutes", 0) for s in steps)
 
 

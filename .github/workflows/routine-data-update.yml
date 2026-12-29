@@ -136,14 +136,14 @@ jobs:
         if: ${{ !inputs.verify_main }}
         uses: actions/checkout@v5
         with:
-          ref: refs/tags/routine-lake-v2-r4
+          ref: refs/tags/routine-lake-v2-r5
           persist-credentials: false
 
       - name: Log checked-out release
         if: ${{ !inputs.verify_main }}
         env:
-          RESOLVED_REF: routine-lake-v2-r4
-          EXPECTED_SHA: d8d6b28faf059262ac31859a917932b92080e5fb
+          RESOLVED_REF: routine-lake-v2-r5
+          EXPECTED_SHA: 8b949822a52ddfcae9c86a1911d9dfb300f53735
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
