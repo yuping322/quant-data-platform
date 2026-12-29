@@ -129,3 +129,38 @@ def test_exchange_delisting_and_forecast_year_are_queryable(tmp_path):
     assert str(dates["510000.SH"])[:10] == "2026-11-02" and pd.isna(dates["510001.SH"])
     got = client.query(DataQuery("analyst_forecast", columns=("forecast_year",)))
     assert got.data.forecast_year.item() == 2026
+
+
+def test_shareholder_bad_dates_held_without_losing_valid_disclosures(tmp_path):
+    source = tmp_path / "market_data"
+    folder = source / "quarterly/shareholder"
+    folder.mkdir(parents=True)
+    frame = pd.DataFrame(
+        {
+            "symbol": ["A", "B", "C", "D"],
+            "report_date": date(2026, 12, 20),
+            "pub_date": ["20261218", "20261221", None, "invalid"],
+            "num_shareholders": [10, 20, 30, 40],
+        }
+    )
+    # The original archive has string dates, including unknown and misordered values.
+    frame.iloc[[0, 2, 3]].to_parquet(folder / "legacy.parquet", index=False)
+    expected = {
+        "state": "conflict",
+        "added": 1,
+        "held": 3,
+        "held_disclosure_dates": {"undated": 2, "before_report": 1},
+    }
+    assert cache.append(source, "shareholder", frame, "fixture") == expected
+    assert cache.append(source, "shareholder", frame, "fixture") == {**expected, "added": 0}
+    sid = fulla_snapshot.build(tmp_path, source, minimum=1)
+    client = open_client(tmp_path, snapshot=sid)
+    query = DataQuery("shareholder", all_revisions=True)
+    assert len(client.query(query).data) == 4
+    for all_revisions in (False, True):
+        result = client.query(
+            DataQuery(
+                "shareholder", knowledge_time="2026-12-24", columns=("symbol",), all_revisions=all_revisions
+            )
+        )
+        assert result.data.symbol.tolist() == ["B"]

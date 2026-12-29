@@ -592,6 +592,8 @@ def error_kind(exc):
         "missing key columns",
         "missing observation",
         "null key",
+        "shareholder disclosure predates report",
+        "ambiguous shareholder ranks",
         "pagination ignored",
         "page budget",
         "ignored date",

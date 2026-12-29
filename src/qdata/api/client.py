@@ -19,8 +19,9 @@ import pandas as pd
 
 from qdata.catalog import Catalog, is_temporal_partition
 from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
+from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.storage import CanonicalStore, normalize_root_path
-from qdata.time_utils import _is_int_yyyymmdd
+from qdata.time_utils import _is_int_yyyymmdd, parse_date_series
 from qdata.transforms import apply_adjustment, as_of, factor_anchor
 
 from .coverage import CoverageResolver, missing_fields, missing_instruments
@@ -373,6 +374,13 @@ class DataClient:
                 f"{query.dataset} requires {available!r} for point-in-time reads but the "
                 "published partitions do not contain it"
             )
+        if query.dataset in SHAREHOLDER_DISCLOSURES:
+            # Older imports may report a publication before the holdings were measured.
+            # Retain those records for raw inspection only, never for a dated decision.
+            if "report_date" not in frame:
+                raise InvalidQueryError(f"{query.dataset} requires report_date for point-in-time reads")
+            valid = parse_date_series(frame[available]).ge(parse_date_series(frame["report_date"]))
+            frame = frame.loc[valid]
         if query.all_revisions:
             # Caller explicitly asked for all revisions known as of knowledge_time.
             return as_of(frame, query.knowledge_time, available_at=available, business_key=())

@@ -18,6 +18,7 @@ from typing import Any, Literal
 from .models import AdjustmentPolicy, DatasetContract, QualityPolicy
 
 CNY = "CNY"
+SHAREHOLDER_DISCLOSURES = frozenset({"shareholder", "top_shareholders", "top10_float_shareholders"})
 
 # dataset -> field -> annotations applied on top of the projected contract.
 FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
@@ -240,7 +241,7 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "report_date": {"description": "Date to which the shareholder observation refers"},
             "pub_date": {"description": "Actual disclosure date, without an intraday timestamp"},
         }
-        for table in ("shareholder", "top_shareholders", "top10_float_shareholders")
+        for table in sorted(SHAREHOLDER_DISCLOSURES)
     },
     "margin_trading": {
         "symbol": {"description": "Exchange-local instrument code"},

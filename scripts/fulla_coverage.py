@@ -10,11 +10,11 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
+from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.storage._parquet import write_atomic_parquet
+from qdata.time_utils import parse_date_series
 from scripts.fulla_sessions import APIS
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS
-
-SHAREHOLDER_DISCLOSURES = {"shareholder", "top_shareholders", "top10_float_shareholders"}
 
 
 def files_for(source: Path, name: str) -> list[Path]:
@@ -82,10 +82,17 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         or (data.price <= 0).any()
     ):
         raise ValueError("invalid opening match")
+    date_issues = {}
+    if name in SHAREHOLDER_DISCLOSURES:
+        missing = data[["pub_date", "report_date"]].isna().any(axis=1)
+        early = parse_date_series(data.pub_date).lt(parse_date_series(data.report_date))
+        if missing.any() or early.any():
+            date_issues = {"undated": int(missing.sum()), "before_report": int(early.sum())}
+            data = data.loc[~(missing | early)].copy()
+            if data.empty:
+                raise ValueError("null key" if missing.any() else "shareholder disclosure predates report")
     if data[keys].isna().any().any():
         raise ValueError("null key")
-    if name in SHAREHOLDER_DISCLOSURES and data.pub_date.lt(data.report_date).any():
-        raise ValueError("shareholder disclosure predates report")
     metrics = [
         c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date")
     ]
@@ -119,6 +126,10 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
                 if "pub_date" in pq.read_schema(path).names
             ]
             known = pd.concat(dated, ignore_index=True) if dated else pd.DataFrame(columns=identity)
+            if not known.empty:
+                for col in ("report_date", "pub_date"):
+                    known[col] = parse_date_series(known[col])
+                known = known.loc[known.pub_date.ge(known.report_date)]
         elif name == "daily_basic":
             # Bound memory after a multi-year backfill. Filter only native date columns.
             import pyarrow as pa
@@ -133,7 +144,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             known = read(source, name, identity).drop_duplicates()
         data = data.loc[~keys_for(data, identity).isin(keys_for(known, identity))]
     ambiguous = data.duplicated(keys, keep=False)
-    rejected = int(ambiguous.sum())
+    rejected = int(ambiguous.sum()) + sum(date_issues.values())
     data = data[~ambiguous].sort_values(keys).reset_index(drop=True)
     if not data.empty:
         layer = previous[0].relative_to(source).parts[0] if previous else contract.metadata["storage_layer"]
@@ -144,7 +155,10 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         if target.exists():
             raise ValueError("refuse overwrite")
         write_atomic_parquet(data, target, schema=schema)
-    return {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
+    report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
+    if date_issues:
+        report["held_disclosure_dates"] = date_issues
+    return report
 
 
 # Age limits are conservative warnings, not proof that a source published new records.
