@@ -566,6 +566,7 @@ def _normalize_financial_balance(df: pd.DataFrame) -> pd.DataFrame:
         "lt_borr": "long_term_debt",
         "st_borr": "short_term_loan",
         "non_cur_liab_due_1y": "noncurrent_liab_1y",
+        "bond_payable": "bonds_payable",
         "fix_assets": "fixed_assets",
         "notes_receiv": "notes_receivable",
         "accounts_receiv": "accounts_receivable",
@@ -619,14 +620,21 @@ def _normalize_fina_indicator(df: pd.DataFrame) -> pd.DataFrame:
     out["report_date"] = _iso_date_series(df["end_date"])
     out["pub_date"] = _pub_date_series(df)
     for col in (
-        "eps", "bps", "roe", "roa", "grossprofit_margin", "netprofit_margin",
-        "debt_to_assets", "current_ratio", "quick_ratio", "ocf_to_or",
-        "or_yoy", "op_yoy", "netprofit_yoy", "equity_yoy", "assets_yoy",
+        "eps", "dt_eps", "bps", "roe", "roe_waa", "roa", "grossprofit_margin", "netprofit_margin",
+        "debt_to_assets", "current_ratio", "quick_ratio", "ocf_to_or", "ocf_to_profit",
+        "or_yoy", "op_yoy", "netprofit_yoy", "profit_dedt", "equity_yoy", "assets_yoy",
         "assets_turnover", "ar_turnover", "inv_turnover", "cash_ratio",
     ):
         if col in df.columns:
             dst = "inventory_turnover" if col == "inv_turnover" else col
             out[dst] = _num(df, col)
+    for src, dst in (
+        ("assets_turn", "assets_turnover"),
+        ("ar_turn", "ar_turnover"),
+        ("inv_turn", "inventory_turnover"),
+    ):
+        if src in df.columns and dst not in out.columns:
+            out[dst] = _num(df, src)
     if "dt_netprofit_yoy" in df.columns and "netprofit_cut_yoy" not in out.columns:
         out["netprofit_cut_yoy"] = _num(df, "dt_netprofit_yoy")
     return out

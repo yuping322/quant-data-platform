@@ -149,10 +149,25 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "eps": {"unit": "currency_per_share", "currency": CNY, "description": "Earnings per share"},
         "bps": {"unit": "currency_per_share", "currency": CNY, "description": "Book value per share"},
         "roe": {"unit": "percent", "description": "Return on equity in percent"},
+        "roe_waa": {"unit": "percent", "description": "Weighted average return on equity in percent"},
         "roa": {"unit": "percent", "description": "Return on assets in percent"},
         "grossprofit_margin": {"unit": "percent", "description": "Gross profit margin in percent"},
         "netprofit_margin": {"unit": "percent", "description": "Net profit margin in percent"},
         "debt_to_assets": {"unit": "percent", "description": "Debt to total assets ratio in percent"},
+        "dt_eps": {
+            "unit": "currency_per_share",
+            "currency": CNY,
+            "description": "Diluted earnings per share",
+        },
+        "profit_dedt": {
+            "unit": "currency",
+            "currency": CNY,
+            "description": "Net profit deducting non-recurring items",
+        },
+        "ocf_to_profit": {
+            "unit": "percent",
+            "description": "Operating cash flow to net profit ratio in percent",
+        },
         "free_cash_flow": {"unit": "currency", "currency": CNY, "description": "Free cash flow"},
     },
     "money_flow": {

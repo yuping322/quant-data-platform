@@ -84,7 +84,9 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         raise ValueError("invalid opening match")
     if data[keys].isna().any().any():
         raise ValueError("null key")
-    metrics = [c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date")]
+    metrics = [
+        c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date")
+    ]
     # These keys themselves encode a membership, a named theme or a visit.
     if not metrics and name not in {
         "index_components",
