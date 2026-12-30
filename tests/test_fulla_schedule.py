@@ -119,8 +119,8 @@ def test_verified_release_is_the_default_for_all_events():
     ref = release["with"]["ref"]
     env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
-    assert env["RESOLVED_REF"] == "routine-lake-v2-r5"
-    assert env["EXPECTED_SHA"] == "8b949822a52ddfcae9c86a1911d9dfb300f53735"
+    assert env["RESOLVED_REF"] == "routine-lake-v2-r6"
+    assert env["EXPECTED_SHA"] == "8252c994c76709a5e6a173583da01eaccab73ec1"
     decision = yaml.safe_load(WORKFLOW.read_text())["jobs"]["decide"]["steps"]
     assert decision[0]["with"]["ref"] == ref
     assert decision[1]["env"]["EXPECTED_SHA"] == env["EXPECTED_SHA"]
