@@ -126,3 +126,11 @@ def test_unit_conversion_and_unique_source():
         pd.DataFrame({"volume": [3]}), source, DEFAULT_CONTRACTS.get("stock_daily")
     )
     assert converted.volume.item() == 300
+
+
+def test_mixed_python_dates_and_offsets_preserve_local_boundaries():
+    from qdata.time_utils import parse_shanghai_series
+
+    mixed = pd.Series(["2025-01-01T17:00Z", date(2025, 1, 3), "2025-01-03T18:12:00-05:00"])
+    actual = parse_shanghai_series(mixed, errors="raise")
+    assert actual.tolist() == [datetime(2025, 1, 2, 1), datetime(2025, 1, 3), datetime(2025, 1, 4, 7, 12)]

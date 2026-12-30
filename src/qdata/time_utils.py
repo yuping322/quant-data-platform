@@ -50,6 +50,10 @@ def _format_yyyymmdd(value: object) -> object:
 
 
 def _sanitize_object_value(value: object) -> object:
+    # Pandas 2.x can raise inside its C parser when a Python date follows
+    # an offset-bearing ISO string. Keep the offset and parse like types.
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, np.integer, float, np.floating)):
@@ -104,7 +108,7 @@ def parse_datetime_series(
         has_numeric = any(
             isinstance(v, (bool, int, np.integer, float, np.floating)) for v in non_na
         )
-        if has_numeric:
+        if has_numeric or (ser.dtype == object and pd.api.types.infer_dtype(non_na) == "mixed"):
             if errors == "raise" and any(
                 isinstance(v, (bool, int, np.integer, float, np.floating))
                 and not _is_int_yyyymmdd(v)
