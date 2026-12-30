@@ -368,3 +368,26 @@ def test_market_position_archive_rejects_altered_daily_proof(monkeypatch):
     monkeypatch.setattr(events.subprocess, "check_output", lambda *args, **kwargs: b"{}")
     with pytest.raises(ValueError, match="integrity"):
         events.archived_positions("test:lake", ["2025-03-31"])
+
+
+def test_surface_rolling_uses_only_missing_sessions_without_skipping_gaps(tmp_path, monkeypatch):
+    from scripts import fulla_views
+
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [PERIOD, DAY, LATER], "is_trading_day": [True] * 3}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    append(
+        tmp_path,
+        "etf_option_iv_surface",
+        pd.DataFrame({"date": [DAY], "underlying_code": "510300.SH", "atm_iv": 0.3}),
+        "history",
+    )
+
+    def verify(source, start, end, *, surface):
+        assert start == end and start != DAY and surface
+        return pd.DataFrame({"date": [start], "atm_iv": 0.2})
+
+    monkeypatch.setattr(fulla_views, "_reconciled_stats", verify)
+    frame = fulla_views.new_surfaces(tmp_path, PERIOD, LATER)
+    assert frame.date.tolist() == [PERIOD, LATER] and frame.attrs["sealed_rows"] == 1

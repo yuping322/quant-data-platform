@@ -331,13 +331,40 @@ def aggregate_options(info, bars):
     return stats
 
 
+def new_surfaces(source, start, end):
+    """Refresh missing sessions only. Explicit rebuilds recheck every archived contract."""
+    from datetime import date
+
+    from scripts.fulla_gaps import calendar
+
+    name = "etf_option_iv_surface"
+    previous = read(source, name, ["date"])
+    sealed = parse_date_series(previous.date, errors="raise").dt.strftime("%Y-%m-%d")
+    days = calendar(source, start, end)
+    stored = set(sealed)
+    groups = []
+    pending = []
+    for day in days:
+        if day not in stored:
+            pending.append(date.fromisoformat(day))
+        elif pending:
+            groups.append(pending)
+            pending = []
+    if pending:
+        groups.append(pending)
+    parts = [_reconciled_stats(source, group[0], group[-1], surface=True) for group in groups]
+    result = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    result.attrs["sealed_rows"] = int(sealed.isin(days).sum())
+    return result
+
+
 def derive_more(source, name, start, end):
     if name in STATEMENTS:
         return statement_view(source, name, end)
     if name == "share_structure":
         return structure(recent(source, "stock_valuation", start, end))
     if name == "etf_option_iv_surface":
-        return sealed_view(source, name, _reconciled_stats(source, start, end, surface=True))
+        return new_surfaces(source, start, end)
     if name == "option_stats":
         return option_stats(source, start, end)
     if name == "block_deal_summary":
