@@ -1,6 +1,7 @@
 """Exercise the actual schedule decision with simulated lake receipts."""
 
 import json
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -173,12 +174,32 @@ def test_drive_request_rates_bounded_across_simultaneous_downloads():
         assert "--tpslimit 4 " in reader and "--transfers 8 " in reader
         assert reader.index("trap 'if kill") < reader.index('wait "$canonical_pid"')
         assert "snapshots/receipts/$sid.json" in reader
-        assert sum(s.get("timeout-minutes", 0) for s in steps) < 325
         publisher = next(s for s in steps if s.get("id") == "publish")
         restore = steps[steps.index(publisher) + 1]
         assert f"+ {job['timeout-minutes']} * 60" in steps[0]["run"]
-        reserve = int(publisher["run"].split("< ", 1)[1].split()[0])
-        assert reserve >= publisher["timeout-minutes"] + restore["timeout-minutes"] + 5
+        for heavy in (False, True) if name == "fulla-backfill" else (False,):
+            def resolve(value, group=1 if heavy else 2):
+                return re.sub(
+                    r"\$\{\{ inputs\.transfer_heavy && (\d+) \|\| (\d+) \}\}",
+                    lambda m: m.group(group),
+                    str(value),
+                )
+
+            applicable = steps
+            if heavy:
+                guard = next(step for step in steps if step.get("if") == "inputs.transfer_heavy")
+                assert 'test -z "$CHECKPOINT$CHECKPOINT_COMMIT$CHECKPOINT_PARTS"' in guard["run"]
+                cache = next(step for step in steps if step.get("id") == "cache")
+                assert cache["if"] == "inputs.checkpoint != ''"
+                applicable = [s for s in steps if s != cache and "steps.cache.outcome" not in s.get("if", "")]
+                assert len(applicable) == len(steps) - 2
+            assert sum(int(resolve(s.get("timeout-minutes", 0))) for s in applicable) < 325
+            reserve = int(resolve(publisher["run"]).split("< ", 1)[1].split()[0])
+            transfer = int(resolve(publisher["timeout-minutes"]))
+            recovery = int(resolve(restore["timeout-minutes"]))
+            assert reserve >= transfer + recovery + 5
+            if heavy:
+                assert transfer >= 100 and recovery >= 60
         assert publisher["run"].index("RELEASE_DEADLINE") < publisher["run"].index("rclone")
         tail = steps[steps.index(restore) + 1:]
         if name == "fulla-backfill":

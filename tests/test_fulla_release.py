@@ -468,3 +468,21 @@ def test_production_writers_queue_instead_of_replacing_pending_backfills():
         "fulla-backfill", "fulla-history", "fulla-review", "fulla-recover",
         "prepare-fulla-v2", "routine-data-update",
     }
+
+
+def test_restore_does_not_upload_verified_originals_again(prepared, monkeypatch):
+    root, lake, archive, temp, report = prepared
+    release.stage(root, lake, archive, temp, report=report)
+    (lake / "market_data" / REPLACED).write_bytes(ORIGINAL[REPLACED])
+    copied = []
+    real_copy = release.copy_files
+
+    def trace(src, dest, names, **kwargs):
+        if str(dest) == str(lake / "market_data"):
+            copied.extend(names)
+        real_copy(src, dest, names, **kwargs)
+
+    monkeypatch.setattr(release, "copy_files", trace)
+    release.restore(lake, archive, temp)
+    assert copied == [LEGACY]
+    assert tree(lake / "market_data") == ORIGINAL

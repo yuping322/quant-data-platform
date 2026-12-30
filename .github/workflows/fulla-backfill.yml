@@ -47,6 +47,10 @@ on:
         description: "daily_basic only. Require 100% SH and SZ, disclose each BJ coverage gap separately in the receipt"
         type: boolean
         default: false
+      transfer_heavy:
+        description: "For large shard replacements. No checkpoints. Compute 69 min, publish 109 min, restore 65 min"
+        type: boolean
+        default: false
       dry_run:
         description: "Never publish. Leave checkpoint blank for a fully read-only run"
         required: true
@@ -81,6 +85,7 @@ jobs:
       FULLA_END_DATE: ${{ inputs.end_date }}
       RELEASE_ARCHIVE: _backup/releases/${{ github.run_id }}-${{ github.run_attempt }}
       RCLONE_TPSLIMIT: "6"
+      RCLONE_DRIVE_CHUNK_SIZE: "32M"
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       QDATA_TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -88,6 +93,10 @@ jobs:
     steps:
       - name: Start release budget
         run: echo "RELEASE_DEADLINE=$(( $(date +%s) + 345 * 60 ))" >> "$GITHUB_ENV"
+
+      - name: Reject checkpoints outside the standard budget
+        if: inputs.transfer_heavy
+        run: test -z "$CHECKPOINT$CHECKPOINT_COMMIT$CHECKPOINT_PARTS"
 
       - name: Reject sampled publication
         if: ${{ !inputs.dry_run }}
@@ -236,7 +245,7 @@ jobs:
           done < "$RUNNER_TEMP/scopes"
 
       - name: Run historical backfill and rebuild snapshot
-        timeout-minutes: 107
+        timeout-minutes: ${{ inputs.transfer_heavy && 69 || 107 }}
         run: |
           set -euo pipefail
           args=(
@@ -294,9 +303,9 @@ jobs:
       - name: Archive replaced tables, publish snapshot, and move CURRENT
         if: ${{ !inputs.dry_run }}
         id: publish
-        timeout-minutes: 72
+        timeout-minutes: ${{ inputs.transfer_heavy && 109 || 72 }}
         run: |
-          if (( RELEASE_DEADLINE - $(date +%s) < 125 * 60 )); then
+          if (( RELEASE_DEADLINE - $(date +%s) < ${{ inputs.transfer_heavy && 183 || 125 }} * 60 )); then
             echo "::error::Insufficient budget to publish, verify and restore safely"
             exit 1
           fi
@@ -309,13 +318,15 @@ jobs:
           if json.load(open(sys.argv[1]))["publishable"] is not True:
               raise SystemExit("Refusing incomplete or sampled backfill")
           PYTHON
+          echo 'Checking immutable partitions'
           rclone copy "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" \
             "${args[@]}" --immutable --checksum --transfers 10
           rclone check "$LOCAL_LAKE_DIR/canonical" "$GDRIVE_LAKE_PATH/canonical" "${args[@]}" --one-way
           rclone copy "$LOCAL_LAKE_DIR/snapshots" "$GDRIVE_LAKE_PATH/snapshots" \
             --exclude "CURRENT" --immutable --checksum "${args[@]}"
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
-          python -m scripts.fulla_release backfill
+          echo 'Verified immutable partitions and snapshot'
+          python -u -m scripts.fulla_release backfill
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
           rclone cat "$GDRIVE_LAKE_PATH/manifest.json" | cmp - "$RUNNER_TEMP/base-manifest.json"
           rclone copyto "$LOCAL_LAKE_DIR/manifest.json" "$GDRIVE_LAKE_PATH/manifest.json" --checksum --retries 5
@@ -327,13 +338,13 @@ jobs:
 
       - name: Restore compatibility files and receipt if CURRENT did not move
         if: failure() && steps.publish.outcome == 'failure'
-        timeout-minutes: 44
+        timeout-minutes: ${{ inputs.transfer_heavy && 65 || 44 }}
         run: |
           set -euo pipefail
           if [[ -f "$RUNNER_TEMP/release-ready" ]]; then
             rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" > "$RUNNER_TEMP/observed"
             if cmp -s "$RUNNER_TEMP/observed" "$RUNNER_TEMP/base-pointer"; then
-              python -m scripts.fulla_release restore
+              python -u -m scripts.fulla_release restore
             else
               echo "::warning::CURRENT moved. Skipping automatic restore. Review $RELEASE_ARCHIVE"
             fi

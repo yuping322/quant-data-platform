@@ -402,16 +402,21 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
     elif replaced:
         copy_files(data, backup / "market_data", replaced)
         check_files(backup / "market_data", expected)
-    remote("copy", backup, archive, "--immutable", "--checksum")
+    print(f"Archiving {len(replaced)} original files", flush=True)
+    remote("copy", backup, archive, "--immutable", "--checksum", "--transfers", "8")
     remote("check", backup, archive, "--download")
     check_base(lake, pointer, before)
     seal_receipts(lake, pointer, backup, previous, candidate)
     # A transient failure after this point may require recovery of the compatibility tree.
     (temp / "release-ready").touch()
     if report is not None:
+        print(f"Adding {len(new.keys() - old.keys())} verified shards", flush=True)
         copy_files(root / "market_data", data, new.keys() - old.keys(), immutable=True)
+        print(f"Replacing {len(replaced & new.keys())} verified shards", flush=True)
         copy_files(root / "market_data", data, replaced & new.keys())
+        print(f"Retiring {len(old.keys() - new.keys())} verified shards", flush=True)
         retire_shards(data, old.keys() - new.keys())
+        print("Verifying compatibility inventory", flush=True)
         remote(
             "check",
             root / "market_data",
@@ -429,7 +434,7 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
 def restore(lake, archive, temp):
     """Recover after transfer failure. Never roll back a published CURRENT or an unrelated write."""
     backup = temp / "restored"
-    remote("copy", archive, backup)
+    remote("copy", archive, backup, "--transfers", "8")
     pointer = (backup / "pointer").read_bytes()
     before = (backup / "previous.json").read_bytes()
     after = (backup / "candidate.json").read_bytes()
@@ -455,15 +460,20 @@ def restore(lake, archive, temp):
     present = set(remote("lsf", data, "-R", "--files-only", "--fast-list").decode().splitlines())
     # Never overwrite or delete bytes belonging to a third party.
     observed = (replaced.keys() | (new.keys() - old.keys())) & present
+    restore_names = set(replaced)
+    print(f"Verifying {len(observed)} recovery candidates", flush=True)
     with TemporaryDirectory(dir=temp) as verification:
         copy_files(data, Path(verification), observed)
         for k in sorted(observed):
             digest = hashlib.sha256((Path(verification) / k).read_bytes()).hexdigest()
             if digest not in (old.get(k), new.get(k)):
                 raise ValueError("Unknown shard version during recovery")
+            if digest == old.get(k):
+                restore_names.discard(k)
     if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != current:
         raise ValueError("Production baseline changed")
-    copy_files(backup / "market_data", data, replaced)
+    print(f"Restoring {len(restore_names)} changed or missing originals", flush=True)
+    copy_files(backup / "market_data", data, restore_names)
     retire_shards(data, (new.keys() - old.keys()) & present)
     if current != before:
         remote("copyto", backup / "previous.json", f"{lake}/{RECEIPT}", "--checksum")
