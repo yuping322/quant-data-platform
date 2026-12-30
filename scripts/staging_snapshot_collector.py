@@ -8,20 +8,13 @@ updates to ``qdata.providers.akshare_staging``.
 from __future__ import annotations
 
 import argparse
-import json
-import random
-import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from qdata.providers.akshare_staging import (
     SH_TZ,
     build_default_tasks,
-    is_trading_day,
-    run_task,
     select_tasks,
-    update_staging_manifest,
 )
 
 
@@ -90,39 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if not is_trading_day(args.date, args.root):
-        print(f"[SKIP] {args.date} is not an A-share trading day.")
-        return 0
-
-    snap_root = args.root / "staging" / "snapshots"
-    log_file = snap_root / "_logs" / f"{args.date}.jsonl"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-
-    results: list[dict[str, Any]] = []
-    for idx, task in enumerate(selected):
-        res = run_task(task, args.date, snap_root, force=args.force)
-        res["ts"] = datetime.now(SH_TZ).isoformat(timespec="seconds")
-        results.append(res)
-        with log_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(res, ensure_ascii=False, allow_nan=False) + "\n")
-        status_tag = res["status"].upper()
-        print(
-            f"[{status_tag:14s}] {task.name:22s} "
-            f"rows={res.get('rows', 0):5d} elapsed={res.get('elapsed_s', 0):4.1f}s"
-        )
-        if idx < len(selected) - 1 and args.sleep_max > 0:
-            time.sleep(random.uniform(args.sleep_min, args.sleep_max))
-
-    manifest = update_staging_manifest(snap_root, latest_results=results)
-    failed = [r for r in results if r["status"] == "failed"]
-    ok_cnt = sum(1 for r in results if r["status"] in {"ok", "skipped_exists"})
-    print(
-        f"[SUMMARY] date={args.date} profile={args.profile} tier={args.tier} "
-        f"ok={ok_cnt}/{len(results)} failed={len(failed)} "
-        f"manifest_tables={manifest['summary']['total_tables']} "
-        f"manifest_rows={manifest['summary']['total_rows']}"
-    )
-    return 1 if results and len(failed) == len(results) else 0
+    parser.error("Retired write path. Use fulla-backfill or routine-data-update on a verified snapshot.")
 
 
 if __name__ == "__main__":

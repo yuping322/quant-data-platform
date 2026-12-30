@@ -28,8 +28,9 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq rclone
           pip install -q -e .
           umask 077
-          mkdir -p "$HOME/.config/rclone"
-          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          echo "RCLONE_CONFIG=$RCLONE_CONFIG" >> "$GITHUB_ENV"
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
           echo "ROOT=$RUNNER_TEMP/fullav2" >> "$GITHUB_ENV"
           df -h "$RUNNER_TEMP"
       - name: Download immutable source and verify all Drive checksums
@@ -69,3 +70,8 @@ jobs:
           rclone copyto "$ROOT/snapshots/$SID.json" "$LAKE/snapshots/$SID.json" --immutable
           rclone cat "$LAKE/snapshots/$SID.json" | cmp - "$ROOT/snapshots/$SID.json"
           echo "Verified candidate $SID. CURRENT unchanged." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove private Drive configuration
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/rclone.conf" ]]; then unlink "$RUNNER_TEMP/rclone.conf"; fi

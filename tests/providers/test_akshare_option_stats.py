@@ -101,7 +101,7 @@ def test_fetch_option_stats_multi_day_range_and_fault_isolation(
             end=date(2026, 12, 25),
         )
     )
-    assert resp.error is None
+    assert resp.error and "Partial" in resp.error
     assert sorted(resp.data["date"].tolist()) == ["2026-12-23", "2026-12-25"]
     assert "20261224" in resp.metadata["failed_dates"]
 

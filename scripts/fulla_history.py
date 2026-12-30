@@ -66,7 +66,7 @@ def trading_dates(root: Path):
 
 
 def valuation(raw, day, minimum=4000):
-    # Reuse FullA writer units including turnover in percentage points.
+    # Reuse FullA writer units including fractional turnover.
     frame = transform("stock_valuation", raw, day, None)
     frame["date"] = pd.to_datetime(frame.trade_date.astype(str), format="mixed")
     if (
@@ -174,7 +174,7 @@ def build(root, base, days, sectors, quotes, minimum=4000):
         "quarantined_membership_rows": sectors.attrs.get("quarantined_rows", 0),
         "minimum_valuations": int(counts.min()),
         "sha256": hashes,
-        "turnover_unit": "percentage_points",
+        "turnover_unit": "ratio",
         "cap_unit": "CNY",
         "membership": "inclusive",
     }

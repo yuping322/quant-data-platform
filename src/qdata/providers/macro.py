@@ -18,14 +18,16 @@ from __future__ import annotations
 import io
 import math
 from collections.abc import Callable, Sequence
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import requests  # type: ignore[import-untyped]
 
-from ._free_utils import DEFAULT_USER_AGENT
+from qdata.time_utils import SHANGHAI_TZ
+
+from ._free_utils import DEFAULT_USER_AGENT, resolve_instruments
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 FRED_DEXCHUS_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXCHUS"
@@ -325,8 +327,18 @@ class MacroFreeProvider(Provider):
         return resp.status_code, resp.content
 
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
-        start_d = request.start.date() if isinstance(request.start, datetime) else request.start
-        end_d = request.end.date() if isinstance(request.end, datetime) else request.end
+        def day(value: object) -> date | None:
+            if value is None:
+                return None
+            stamp = pd.Timestamp(str(value))
+            if pd.isna(stamp):
+                raise ValueError("Invalid date")
+            return (stamp.tz_convert(SHANGHAI_TZ) if stamp.tzinfo else stamp).date()
+
+        try:
+            start_d, end_d = day(request.start), day(request.end)
+        except (ValueError, TypeError, OverflowError):
+            return ProviderResponse(error="Invalid macro date window")
 
         if request.dataset == "bond_yield":
             return self._fetch_bond_yield(start_d, end_d)
@@ -361,11 +373,10 @@ class MacroFreeProvider(Provider):
         except ImportError as exc:
             return ProviderResponse(error=f"akshare unavailable for index_valuation: {exc}")
         symbol_name = str(request.parameters.get("symbol_name", "沪深300"))
-        index_code = str(
-            request.instruments[0]
-            if request.instruments
-            else request.parameters.get("index_code", "000300.SH")
-        )
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
+        if len(instruments) > 1:
+            return ProviderResponse(error="One index per symbol_name is required")
+        index_code = instruments[0] if instruments else str(request.parameters.get("index_code", "000300.SH"))
         try:
             raw = ak.stock_index_pe_lg(symbol=symbol_name)
             if raw is None or raw.empty:

@@ -34,15 +34,62 @@ def read(source, name, cols=None):
 def keys_for(frame, keys):
     out = frame[keys].copy()
     for key in keys:
-        if key.endswith("date"):
+        if key.endswith("date") or key == "available_at":
             out[key] = pd.to_datetime(out[key].astype("string"), format="mixed", errors="raise").dt.strftime(
                 "%Y-%m-%d"
             )
         else:
             out[key] = out[key].astype("string").str.strip()
-            if key == "report_type":
+            if key in ("rank", "report_type", "forecast_year"):
                 out[key] = out[key].str.replace(r"\.0$", "", regex=True)
     return pd.MultiIndex.from_frame(out)
+
+
+_PLEDGE_ORDER = ("pledgee", "start_date", "is_release", "release_date", "pledge_shares")
+_RANK_ORDER = {
+    "dragon_tiger_detail": ("buy_amount", "sell_amount", "net_amount"),
+    "shareholder_changes": ("after_shares", "change_shares", "avg_price"),
+    "equity_pledge": _PLEDGE_ORDER,
+    "stock_pledge_detail": _PLEDGE_ORDER,
+}
+_EVENT_KEYS = {*_RANK_ORDER, "repurchase", "stock_announcement", "stock_suspend"}
+
+
+def event_identity(name, frame):
+    """Rank distinguishable events after paging, independent of source order.
+
+    Tied observations keep the same rank: unresolved payload changes must
+    reach quarantine. Never renumber ranks from previously published shards.
+    """
+    if name not in _RANK_ORDER or frame.empty or ("rank" in frame and frame["rank"].notna().all()):
+        return frame
+    result = frame.copy()
+    keys = [k for k in DEFAULT_CONTRACTS.get(name).storage_key if k != "rank"]
+    order = [k for k in _RANK_ORDER[name] if k in frame]
+    columns = keys + order
+    values = result.reindex(columns=columns).reset_index(drop=True)
+    for key in columns:
+        if key.endswith("date"):
+            values[key] = parse_date_series(values[key], errors="raise")
+        elif key.endswith(("_amount", "_shares", "_price")):
+            values[key] = pd.to_numeric(values[key], errors="raise")
+        else:
+            values[key] = values[key].astype("string").str.strip()
+    distinct = values.drop_duplicates().sort_values(columns)
+    distinct["rank"] = distinct.groupby(keys, dropna=False).cumcount() + 1
+    ranks = values.merge(distinct, on=columns, how="left", validate="m:1")["rank"].astype("Int64")
+    ranks.index = result.index
+    result["rank"] = result["rank"].fillna(ranks) if "rank" in result else ranks
+    return result
+
+
+def _quarantine(source, name, label, frame):
+    folder = source.parent / "disclosure_review" / label / name
+    digest = hashlib.sha256(pd.util.hash_pandas_object(frame, index=False).values.tobytes()).hexdigest()
+    target = folder / f"{digest}.parquet"
+    if not target.exists():
+        write_atomic_parquet(frame, target)
+    return target.relative_to(source.parent).as_posix()
 
 
 def unseen(source, name, data, paths, identity, metrics, audit):
@@ -56,10 +103,13 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         days = parse_date_series(data[date_key]).dt.date
     for path in paths:
         schema = pq.read_schema(path)
-        if name in SHAREHOLDER_DISCLOSURES and "pub_date" not in schema.names:
+        if name in {*SHAREHOLDER_DISCLOSURES, "goodwill", "institution_holdings"} and any(
+            k not in schema.names for k in identity if k in ("pub_date", "ann_date")
+        ):
+            # An undated legacy row cannot suppress a newly dated filing.
             continue
         filters = None
-        if date_key and pa.types.is_date(schema.field(date_key).type):
+        if date_key in schema.names and pa.types.is_date(schema.field(date_key).type):
             filters = [(date_key, ">=", days.min()), (date_key, "<=", days.max())]
         cols = [c for c in metrics if c in schema.names and c not in identity]
         columns = [*identity, *cols]
@@ -70,7 +120,43 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                 columns.remove("announce_date")
             if "ann_date" in schema.names and "ann_date" not in columns:
                 columns.append("ann_date")
+        if name in _EVENT_KEYS or name in {"revenue_composition", "etf_share_flow", "analyst_forecast"}:
+            columns = [c for c in columns if c in schema.names]
+            if "available_at" in identity or name == "etf_share_flow":
+                columns.extend(
+                    c
+                    for c in ("ann_date", "fetch_date", "available_at")
+                    if c in schema.names and c not in columns
+                )
         old = pd.read_parquet(path, columns=columns, filters=filters)
+        if old.empty:
+            continue
+        if name in _EVENT_KEYS:
+            old = event_identity(name, old)
+            # Some old shards omitted part of the natural key. A coarse hit
+            # is not evidence of equality or a new observation. Hold it.
+            legacy = old.reindex(columns=identity).isna().any(axis=1)
+            if legacy.any():
+                common = [
+                    k for k in identity if k != "rank" and k in old and old.loc[legacy, k].notna().all()
+                ]
+                if not common:
+                    raise ValueError("missing legacy event identity")
+                overlap = keys_for(data, common).isin(keys_for(old.loc[legacy], common))
+                if overlap.any():
+                    taken |= overlap
+                    changes.setdefault("legacy_identity", set()).update(np.flatnonzero(overlap))
+                old = old.loc[~legacy].copy()
+        if name == "etf_share_flow" and "available_at" not in identity:
+            dates = old.reindex(columns=["ann_date", "available_at"])
+            old = old.loc[dates.notna().any(axis=1)]
+        if name == "analyst_forecast" and "forecast_year" not in old:
+            continue
+        if "available_at" in identity and "available_at" not in old:
+            observed = old.reindex(columns=["ann_date", "fetch_date"])
+            old["available_at"] = parse_date_series(observed.ann_date)
+            if name == "revenue_composition":
+                old["available_at"] = old.available_at.fillna(parse_date_series(observed.fetch_date))
         if name == "audit_opinion" and not old.empty:
             announced = parse_date_series(old.reindex(columns=["announce_date"]).announce_date)
             alternate = parse_date_series(old.reindex(columns=["ann_date"]).ann_date)
@@ -115,17 +201,19 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             if len(differing):
                 changes.setdefault(col, set()).update(differing)
     if changes:
+        if name in _RANK_ORDER:
+            # Adding a newly reported event can shift earlier ranks. Never
+            # republish yesterday's event as a new row at a shifted rank.
+            group = keys_for(data, [k for k in identity if k != "rank"])
+            affected = group.isin(group[sorted(set.union(*changes.values()))]) & ~taken
+            if affected.any():
+                taken |= affected
+                changes["rank_shift"] = set(np.flatnonzero(affected))
         changed = data.loc[sorted(set.union(*changes.values()))]
-        folder = source.parent / "disclosure_review" / "existing_keys" / name
-        folder.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(pd.util.hash_pandas_object(changed, index=False).values.tobytes()).hexdigest()
-        target = folder / f"{digest}.parquet"
-        if not target.exists():
-            write_atomic_parquet(changed, target)
         audit.update(
             existing_key_changes=len(changed),
             changed_fields={k: len(v) for k, v in changes.items()},
-            review_file=target.relative_to(source.parent).as_posix(),
+            review_file=_quarantine(source, name, "existing_keys", changed),
         )
     return data.loc[~taken]
 
@@ -146,9 +234,18 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         schema["_source"] = "string"
     if name == "index_minute":
         schema["_source"] = "string"
-    if name in ("audit_opinion", "fund_portfolio", "revenue_composition", "institution_holdings"):
+    if name in ("fund_portfolio", "revenue_composition", "institution_holdings"):
         schema.update(ann_date="date", fetch_date="date")
-    data = frame[[c for c in frame if c in schema]].copy()
+    if name == "audit_opinion" and "announce_date" not in frame and "ann_date" in frame:
+        frame = frame.rename(columns={"ann_date": "announce_date"})
+    if name == "revenue_composition":
+        publication = frame.reindex(columns=["ann_date", "fetch_date"])
+        frame = frame.assign(
+            available_at=parse_date_series(publication.ann_date).fillna(
+                parse_date_series(publication.fetch_date)
+            )
+        )
+    data = event_identity(name, frame[[c for c in frame if c in schema]]).copy()
     if name == "convert_bond_list":
         for col in ("bond_code", "stock_code"):
             if col in data:
@@ -180,21 +277,29 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             data = data.loc[~(missing | early)].copy()
             if data.empty:
                 raise ValueError("null key" if missing.any() else "shareholder disclosure predates report")
-    if data[keys].isna().any().any():
+    required = [k for k in keys if k not in contract.metadata.get("nullable_pk_cols", ())]
+    if data[required].isna().any().any():
         raise ValueError("null key")
     metrics = [
-        c for c in data if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date")
+        c
+        for c in data
+        if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date", "first_seen_at")
     ]
     # These keys themselves encode a membership, a named theme or a visit.
-    if not metrics and name not in {
-        "index_components",
+    key_only = {
+        "stock_announcement",
+        "stock_suspend",
+        "repurchase",
         "concept_member",
-        "theme_stock",
         "institutional_research",
+    }
+    if not metrics and name not in key_only | {
+        "index_components",
+        "theme_stock",
         "theme_meta",
     }:
         raise ValueError("missing observation")
-    if metrics and name not in {"concept_member", "institutional_research"}:
+    if metrics and name not in key_only:
         data = data.loc[~data[metrics].isna().all(axis=1)].copy()
         if data.empty:
             raise ValueError("missing observation")
@@ -207,8 +312,20 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         # Minute feeds can use different closing conventions. Retain entire observed sessions.
         minute = name in ("stock_minute", "index_minute")
         identity = [k for k in keys if k != "time"] if minute else keys
-        data = unseen(source, name, data, previous, identity, [] if minute else metrics, audit)
+        if name == "etf_share_flow":
+            # Re-observing an undated quote tomorrow does not give it a new
+            # vintage. Real announcement dates remain distinct disclosures.
+            unknown = data.ann_date.isna()
+            parts = []
+            for mask, match in [(unknown, ["etf_code", "date"]), (~unknown, identity)]:
+                if mask.any():
+                    parts.append(unseen(source, name, data.loc[mask], previous, match, metrics, audit))
+            data = pd.concat(parts, ignore_index=True)
+        else:
+            data = unseen(source, name, data, previous, identity, [] if minute else metrics, audit)
     ambiguous = data.duplicated(keys, keep=False)
+    if ambiguous.any():
+        audit["ambiguous_review_file"] = _quarantine(source, name, "ambiguous", data.loc[ambiguous])
     rejected = int(ambiguous.sum()) + sum(date_issues.values())
     data = data[~ambiguous].sort_values(keys).reset_index(drop=True)
     if not data.empty:

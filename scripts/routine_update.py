@@ -22,16 +22,15 @@ import json
 import logging
 import os
 import sys
-import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-import pyarrow.parquet as pq
-
 from qdata.storage._io import write_text_atomic
+from scripts.fulla_manifest import refresh_manifest
+from scripts.fulla_manifest import scan_lake_stats as scan_lake_stats
 
 logger = logging.getLogger("qdata.routine_update")
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -114,116 +113,6 @@ def _resolve_date_window(
         lookback = max(days, 31)
     start_dt = end_dt - timedelta(days=lookback)
     return start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
-
-
-def _table_key_from_path(market_data_dir: Path, parquet_file: Path) -> str:
-    rel = parquet_file.relative_to(market_data_dir)
-    parts = rel.parts
-    if len(parts) >= 3:
-        return f"{parts[0]}/{parts[1]}"
-    if len(parts) == 2:
-        return f"{parts[0]}/{parquet_file.stem}"
-    return parquet_file.stem
-
-
-def scan_lake_stats(market_data_dir: Path) -> dict[str, Any]:
-    """Metadata-only scan of all Parquet files under ``market_data_dir``."""
-    tables: set[str] = set()
-    total_files = 0
-    total_rows = 0
-    max_shard_bytes = 0
-
-    if not market_data_dir.exists():
-        return {
-            "total_tables": 0,
-            "total_files": 0,
-            "total_rows": 0,
-            "max_shard_mb": 0.0,
-        }
-
-    for p in sorted(market_data_dir.rglob("*.parquet")):
-        if any(
-            part.startswith(".") or part.startswith("_")
-            for part in p.relative_to(market_data_dir).parts
-        ):
-            continue
-        total_files += 1
-        tables.add(_table_key_from_path(market_data_dir, p))
-        size_bytes = p.stat().st_size
-        if size_bytes > max_shard_bytes:
-            max_shard_bytes = size_bytes
-        try:
-            meta = pq.read_metadata(p)
-            total_rows += int(meta.num_rows)
-        except Exception as exc:
-            logger.warning("Failed to read parquet metadata for %s: %s", p, exc)
-
-    return {
-        "total_tables": len(tables),
-        "total_files": total_files,
-        "total_rows": total_rows,
-        "max_shard_mb": round(max_shard_bytes / (1024 * 1024), 2),
-    }
-
-
-def refresh_manifest(
-    market_data_dir: Path,
-    manifest_path: Path,
-    *,
-    snapshot_id: str | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Update ``manifest.json`` atomically while preserving existing metadata keys."""
-    stats = scan_lake_stats(market_data_dir)
-    now_utc = datetime.now(timezone.utc).isoformat()
-
-    existing: dict[str, Any] = {}
-    if manifest_path.exists():
-        try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except Exception as exc:
-            logger.warning("Existing manifest %s unreadable (%s); recreating", manifest_path, exc)
-
-    updated = dict(existing)
-    updated.update(stats)
-    updated["updated_at_utc"] = now_utc
-    if snapshot_id:
-        updated["v1_snapshot_id"] = snapshot_id
-        updated["v2_snapshot_id"] = snapshot_id
-    if isinstance(updated.get("summary"), dict):
-        updated["summary"] = {**updated["summary"], **stats}
-    if "generated_at" in updated:
-        updated["generated_at"] = now_utc
-
-    if not dry_run:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(manifest_path.parent),
-            prefix=".manifest_",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(updated, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, manifest_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
-
-    return {
-        "manifest_path": str(manifest_path),
-        "dry_run": dry_run,
-        "v1_snapshot_id": snapshot_id,
-        "v2_snapshot_id": snapshot_id,
-        **stats,
-        "updated_at_utc": now_utc,
-    }
 
 
 def _maybe_bootstrap(

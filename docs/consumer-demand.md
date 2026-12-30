@@ -58,12 +58,12 @@ python -m scripts.fulla_demand --root "$QDATA_ROOT" --projects short-alpha-admis
 
 **单位按采集路径确认。** 下表用于对照同日同一证券。通用 Tushare 适配器的估值换手率已转小数。下游如需要百分数，读取 `daily_basic` 后乘 100 一次，不可直接改列名，也不可用普通换手率代替自由流通换手率。
 
-| FullA 每日指标 | 同日 FullA 兼容估值分片 | 对照 |
+| FullA 每日指标 | 同日 FullA 新版兼容估值分片 | 对照 |
 |---|---|---|
-| `turnover_rate` 小数 | `turnover_ratio` 百分点 | 每日指标 × 100 |
+| `turnover_rate` 小数 | `turnover_ratio` 小数 | 直接对照，旧分片先核单位 |
 | `turnover_rate_f` 小数 | 物理附加列 `turnover_rate_f` 百分点 | 每日指标 × 100 |
 | `circ_mv` 万元 | `circulating_market_cap` 元 | 每日指标 × 10,000 |
-| `circulating_shares` 万股 | `circulating_shares` 股 | 每日指标 × 10,000 |
+| `circulating_shares_10k` 万股 | `circulating_shares` 股 | 每日指标 × 10,000 |
 
 ## 改动后只验证相关数据源
 
@@ -90,14 +90,14 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 | 批次 | 历史工作流可选表或其他入口 | 边界 |
 |---|---|---|
-| H0 | stock_daily、adj_factor、stk_limit_price、stock_valuation | 补日历确认的整日空洞。复权、估值和限价另补参考日线上存在而本表缺失的证券。源端仍缺标的会阻止该批发布 |
+| H0 | stock_daily、adj_factor、stk_limit_price、stock_valuation、stock_suspend、index_weight、index_components | 补日历确认的整日空洞。复权、估值和限价另补参考日线上存在而本表缺失的证券。源端仍缺标的会阻止该批发布 |
 | H1 | daily_basic、money_flow | 对照日历与参考日线。资金流另列北交所差异，单位为元与股 |
-| H2 | option_list、option_daily、option_stats | 选择统计时同时处理合约和日行情。到期日与退市日取较早者，缺行情的交易日暂不计算 |
+| H2 | option_list、option_daily、option_stats、etf_option_iv_surface | 选择统计时同时处理合约和日行情。到期日与退市日取较早者，缺行情的交易日暂不计算 |
 | H3 | industry 和[独立历史库](fulla-history.md) | 当日观察与历史重建分开 |
-| H4 | fina_indicator、financial_balance、financial_income、financial_cashflow、audit_opinion | 以年份为边界。没有有效响应的季度及抽样审计不得作为完整历史发布 |
-| H5 | shareholder、top_shareholders、top10_float_shareholders、shareholder_changes、equity_pledge、stock_pledge_detail | 户数和前十大股东按披露窗口查询。增减持、质押按年处理。冲突键拒绝替换 |
-| H6 | etf_hist、fund_nav、etf_nav_premium、etf_share_flow | 份额缺实际公告日时保留未验证状态，禁止推断。消费包另验公司行为、标的目录和已知时点 |
-| H7 | bond_yield、currency_exchange_rate | 国债分市场，境内曲线不能用美国数据填空。汇率来自欧洲央行完整历史。外部观测日期不代表发布时间 |
+| H4 | fina_indicator、financial_balance、financial_income、financial_cashflow、audit_opinion、balance_detailed、cashflow_detailed、income_detailed、finance_indicators、goodwill | 以年份为边界。没有有效响应的季度及抽样审计不得作为完整历史发布 |
+| H5 | shareholder、top_shareholders、top10_float_shareholders、shareholder_changes、equity_pledge、stock_pledge_detail、institutional_research | 户数和前十大股东按披露窗口查询。增减持、质押按年处理。冲突键拒绝替换 |
+| H6 | etf_hist、fund_nav、etf_nav_premium、etf_share_flow | 份额缺公告时保留空公告日，按首次采集次日限制可见性。消费包另验公司行为、标的目录和已知时点 |
+| H7 | bond_yield、currency_exchange_rate、gold_price | 国债分市场，境内曲线不能用美国数据填空。汇率来自欧洲央行完整历史。外部观测日期不代表发布时间 |
 | H8 | [主行情回放](../.github/workflows/verify-fulla-feeds.yml)和[定向试采](fulla-trial.md) | 只验对应来源的实际范围，无授权的分钟、主题和新闻历史不自动扩展 |
 
 历史工作流中的 `start_date`、`end_date` 约束日线、期权、股东披露及跨市场输入，包含首尾，必须落在所选年份内。财报、审计、增减持和质押仍按所选年份查询。先用一个月或一个年批试补，查看 `publishable`、各表状态、未匹配和覆盖统计。默认不指定 `checkpoint` 时试补不写远端。指定批次后，即使试补也会在原数据盘的私有暂存目录保存经过摘要校验的非空源页。仅同一北京时间日期、提交、凭据和参数的相同批次可复用。重跑重新核验生产基线，暂存页不等同于已发布快照。

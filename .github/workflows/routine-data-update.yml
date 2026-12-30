@@ -62,8 +62,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/routine-lake-v2-r5
           persist-credentials: false
+      - name: Verify decision code matches the writer
+        env:
+          EXPECTED_SHA: 8b949822a52ddfcae9c86a1911d9dfb300f53735
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -103,6 +107,9 @@ jobs:
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
 
     steps:
+      - name: Start release budget
+        run: echo "RELEASE_DEADLINE=$(( $(date +%s) + 355 * 60 ))" >> "$GITHUB_ENV"
+
       - name: Reject all-mode production updates
         if: inputs.mode == 'all' && (!inputs.verify_main || !inputs.dry_run)
         run: exit 1
@@ -179,12 +186,13 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=4 update -qq && sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
           umask 077
-          mkdir -p "$HOME/.config/rclone"
-          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
-          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          echo "RCLONE_CONFIG=$RCLONE_CONFIG" >> "$GITHUB_ENV"
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          chmod 600 "$RCLONE_CONFIG"
 
       - name: Load pinned manifest, payloads and FullA compatibility data
-        timeout-minutes: 75
+        timeout-minutes: 67
         env:
           CANDIDATE: ${{ inputs.candidate }}
         run: |
@@ -221,14 +229,20 @@ jobs:
                       raise SystemExit("Invalid partition path")
                   print("/"+path+"/**",file=out)
           PYTHON
-          args=(--fast-list --transfers 16 --checkers 16 --tpslimit 7 --retries 5 --stats 1m)
+          args=(--fast-list --transfers 8 --checkers 8 --tpslimit 4 --retries 5 --stats 1m)
           # Transfer the two independent read-only trees concurrently. Both must verify.
           rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}" &
           canonical_pid=$!
+          trap 'if kill -0 "$canonical_pid" 2>/dev/null; then kill "$canonical_pid"; fi' EXIT
           rclone copy "$GDRIVE_LAKE_PATH/market_data" market_data "${args[@]}" \
             --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
           wait "$canonical_pid"
+          trap - EXIT
           rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
+          if [[ -f "$RUNNER_TEMP/base-pointer" && "$(jq -r .v2_snapshot_id manifest.json)" != "$sid" ]]; then
+            rclone copyto "$GDRIVE_LAKE_PATH/snapshots/receipts/$sid.json" manifest.json --checksum
+            test "$(jq -r .v2_snapshot_id manifest.json)" = "$sid"
+          fi
           cp manifest.json "$RUNNER_TEMP/base-manifest.json"
           rclone lsf "$GDRIVE_LAKE_PATH" --dirs-only > "$RUNNER_TEMP/lake-dirs"
           if grep -qx 'disclosure_review/' "$RUNNER_TEMP/lake-dirs"; then
@@ -249,7 +263,7 @@ jobs:
           echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
       - name: Build and validate portable FullA snapshot
-        timeout-minutes: 155
+        timeout-minutes: 150
         env:
           REQUEST_DATE: ${{ inputs.date }}
           CANDIDATE: ${{ inputs.candidate }}
@@ -274,21 +288,15 @@ jobs:
         if: inputs.verify_main && inputs.dry_run && inputs.mode != 'all'
         run: python -m scripts.fulla_release stage --preview
 
-      - name: Load release controls from this workflow commit
-        if: ${{ !inputs.verify_main && !inputs.dry_run }}
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-          path: .release-controls
-          sparse-checkout: scripts/fulla_release.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       - name: Publish immutable data and verify before moving CURRENT
         id: publish
-        timeout-minutes: 65
+        timeout-minutes: 60
         if: ${{ !inputs.verify_main && !inputs.dry_run }}
         run: |
+          if (( RELEASE_DEADLINE - $(date +%s) < 111 * 60 )); then
+            echo "::error::Insufficient budget to publish, verify and restore safely"
+            exit 1
+          fi
           set -euo pipefail
           args=(--fast-list --checkers 16 --tpslimit 8 --retries 5 --low-level-retries 12)
           if [[ -d "$LOCAL_LAKE_DIR/disclosure_review" ]]; then
@@ -304,7 +312,7 @@ jobs:
           sid=$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
           if [[ -f "$RUNNER_TEMP/base-pointer" ]]; then
-            python .release-controls/scripts/fulla_release.py stage
+            python -m scripts.fulla_release stage
           fi
           rclone copy "$LOCAL_LAKE_DIR/market_data" "$GDRIVE_LAKE_PATH/market_data" \
             "${args[@]}" --immutable --checksum --transfers 12
@@ -337,11 +345,16 @@ jobs:
           if [[ -f "$RUNNER_TEMP/release-ready" ]]; then
             rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" > "$RUNNER_TEMP/observed"
             if cmp -s "$RUNNER_TEMP/observed" "$RUNNER_TEMP/base-pointer"; then
-              python .release-controls/scripts/fulla_release.py restore
+              python -m scripts.fulla_release restore
             else
               echo "::warning::CURRENT moved. Skipping automatic restore. Review $RELEASE_ARCHIVE"
             fi
           fi
+
+      - name: Remove private Drive configuration
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/rclone.conf" ]]; then unlink "$RUNNER_TEMP/rclone.conf"; fi
 
       - name: Publish run summary
         if: always() && inputs.mode != 'all'

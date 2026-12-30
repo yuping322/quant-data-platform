@@ -134,24 +134,48 @@ def _recover_options(client, master, bars, absent):
     if len(targets) > 64:
         return bars, 0
     additions = []
+    # Some date-range responses omit the final contract set. Probe the precise
+    # ts_code + trade_date key separately, bounded independently of batch size.
+    budget = 100
     for (code, exchange), days in sorted(targets.items()):
         part = _exchange_page(
             client, "opt_daily", exchange, ts_code=code, start_date=min(days), end_date=max(days), limit=1000
         )
-        if part.empty:
+        if not part.empty:
+            stamp = part.trade_date.astype("string")
+            if (
+                not part.ts_code.eq(code).fillna(False).all()
+                or not stamp.between(min(days), max(days)).fillna(False).all()
+                or stamp.duplicated().any()
+            ):
+                raise ValueError("Unexpected option contract response")
+            fresh = part.loc[stamp.isin(days)]
+            if not fresh.empty:
+                additions.append(fresh)
+                days = days.difference(fresh.trade_date.astype("string"))
+        # A suffix establishes the venue independently of the exchange filter.
+        venue = {"SSE": ".SH", "SZSE": ".SZ"}[exchange]
+        if not str(code).endswith(venue):
             continue
-        stamp = part.trade_date.astype("string")
-        if (
-            not part.ts_code.eq(code).fillna(False).all()
-            or not stamp.between(min(days), max(days)).fillna(False).all()
-            or stamp.duplicated().any()
-        ):
-            raise ValueError("Unexpected option contract response")
-        fresh = part.loc[stamp.isin(days)]
-        if not fresh.empty:
-            additions.append(
-                fresh.rename(columns={"trade_date": "date", "vol": "volume", "oi": "open_interest"})
-            )
+        for stamp in sorted(days):
+            if budget == 0:
+                break
+            budget -= 1
+            raw = client.pages("opt_daily", ts_code=code, trade_date=stamp, limit=1000)
+            if raw.empty:
+                continue
+            if (
+                len(raw) != 1
+                or not raw.ts_code.eq(code).fillna(False).all()
+                or not raw.trade_date.astype("string").eq(stamp).fillna(False).all()
+                or ("exchange" in raw and not raw.exchange.eq(exchange).fillna(False).all())
+            ):
+                raise ValueError("Unexpected option contract day response")
+            additions.append(raw.assign(exchange=exchange))
+    additions = [
+        part.rename(columns={"trade_date": "date", "vol": "volume", "oi": "open_interest"})
+        for part in additions
+    ]
     return (
         (pd.concat([bars, *additions], ignore_index=True), sum(map(len, additions)))
         if additions
@@ -232,13 +256,48 @@ def backfill_options(source, client, start, end, observed, tables, *, windows=No
 
 
 def backfill_money_flow(source: Path, client, start: date, end: date):
+    """Commit only verified annual slices. Incomplete years leave the prior data untouched."""
+    result = _metadata(source, "money_flow")
+    accepted, skipped, missing = {}, [], []
+    result.update(filled_rows=0, missing_bj_rows=0, missing_other_rows=0, sessions=0)
+    days = _sessions(source, start, end)
+    for year in sorted({day.year for day in days}):
+        sessions = [day for day in days if day.year == year]
+        report = _money_flow_year(source, client, sessions)
+        for key in ("missing_bj_rows", "missing_other_rows"):
+            result[key] += report.get(key, 0)
+        if report["status"] != "ok":
+            skipped.append(year)
+            missing.extend(report["missing_days"])
+            continue
+        for key in ("added_rows", "filled_rows", "sessions"):
+            result[key] += report[key]
+        result["rows_after"] = report["rows_after"]
+        result["last_session"] = report["last_session"]
+        accepted[str(year)] = {
+            "first": sessions[0].isoformat(),
+            "last": report["last_session"],
+            "sessions": len(sessions),
+            "filled_rows": report["filled_rows"],
+            "added_rows": report["added_rows"],
+        }
+    return {
+        **result,
+        "accepted_years": accepted,
+        "skipped_years": skipped,
+        "missing_days": missing,
+        "status": "partial" if skipped else "ok",
+    }
+
+
+def _money_flow_year(source, client, days):
     """Enrich signed share volume; preserve every other legacy field and every original key."""
+    start, end = days[0], days[-1]
     name = "money_flow"
     volume = "net_mf_volume_shares"
     result = _metadata(source, name)
     old = files_for(source, name)
     folder = source / result["table_path"]
-    days = _sessions(source, start, end)
     schema = {f.name: f.dtype for f in DEFAULT_CONTRACTS.get(name).fields}
     missing, paths, updates = [], [], []
     filled = added = 0

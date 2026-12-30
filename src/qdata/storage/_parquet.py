@@ -12,7 +12,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from qdata.time_utils import parse_datetime_series
+from qdata.time_utils import parse_shanghai_series
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ _CONFLICT_COPY_RE = re.compile(r"(\s\(\d+\)|conflicted copy)", re.IGNORECASE)
 
 def _parse_date_series_safe(series: pd.Series) -> pd.Series:
     """Parse date Series safely without treating YYYYMMDD integers as epoch nanoseconds."""
-    return parse_datetime_series(series, errors="coerce")
+    return parse_shanghai_series(series, errors="coerce")
 
 
 def _schema_to_arrow_type(type_str: str | None, col_name: str | None = None) -> pa.DataType:
@@ -33,7 +33,7 @@ def _schema_to_arrow_type(type_str: str | None, col_name: str | None = None) -> 
     t = str(type_str).lower()
     if t == "date":
         return pa.date32()
-    if t == "datetime":
+    if t in ("datetime", "timestamp"):
         return pa.timestamp("ns")
     if t in ("float", "float64", "double"):
         return pa.float64()
@@ -65,13 +65,26 @@ def write_atomic_parquet(
     """
     target_path = Path(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(
-        f"{target_path.suffix}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    )
+    tmp_path = target_path.with_suffix(f"{target_path.suffix}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         sanitized: pd.DataFrame | None = None
         for col_name in data.columns:
             ser = data[col_name]
+            expected = schema.get(col_name) if schema else None
+            if expected in ("date", "datetime", "timestamp"):
+                parsed = _parse_date_series_safe(ser)
+                invalid = ser.notna() & parsed.isna()
+                if invalid.any():
+                    samples = ser.loc[invalid].head(3).tolist()
+                    raise ValueError(
+                        f"Invalid date values in schema {expected!r} column {col_name!r}: {samples}"
+                    )
+                if sanitized is None:
+                    sanitized = data.copy()
+                sanitized[col_name] = (
+                    parsed.dt.date if expected == "date" else parsed.astype("datetime64[ns]")
+                )
+                continue
             if ser.dtype == object:
                 non_null = ser.dropna()
                 if not non_null.empty:
@@ -79,7 +92,6 @@ def write_atomic_parquet(
                     if len(types) > 1:
                         if sanitized is None:
                             sanitized = data.copy()
-                        expected = schema.get(col_name) if schema else None
                         is_date_like = (
                             expected in ("date", "datetime")
                             or col_name == "date"
@@ -91,13 +103,13 @@ def write_atomic_parquet(
                                 sanitized[col_name] = parsed
                                 continue
                         sanitized[col_name] = ser.map(
-                            lambda v: v.strftime("%Y-%m-%d")
-                            if hasattr(v, "strftime")
-                            else (None if pd.isna(v) else str(v))
+                            lambda v: (
+                                v.strftime("%Y-%m-%d")
+                                if hasattr(v, "strftime")
+                                else (None if pd.isna(v) else str(v))
+                            )
                         )
-        table = pa.Table.from_pandas(
-            sanitized if sanitized is not None else data, preserve_index=False
-        )
+        table = pa.Table.from_pandas(sanitized if sanitized is not None else data, preserve_index=False)
 
         for col_idx in range(table.num_columns):
             col_type = table.field(col_idx).type
@@ -122,38 +134,6 @@ def write_atomic_parquet(
                     pa.field(col_name, target_type),
                     table.column(col_idx).cast(target_type),
                 )
-
-        if schema:
-            for col_idx in range(table.num_columns):
-                col_name = table.field(col_idx).name
-                if schema.get(col_name) == "date":
-                    col_type = table.field(col_idx).type
-                    if pa.types.is_timestamp(col_type):
-                        table = table.set_column(
-                            col_idx,
-                            pa.field(col_name, pa.date32()),
-                            table.column(col_idx).cast(pa.date32()),
-                        )
-                    elif (
-                        pa.types.is_string(col_type)
-                        or pa.types.is_large_string(col_type)
-                        or pa.types.is_integer(col_type)
-                        or pa.types.is_floating(col_type)
-                    ):
-                        raw_series = table.column(col_idx).to_pandas()
-                        parsed = _parse_date_series_safe(raw_series)
-                        bad_mask = raw_series.notna() & parsed.isna()
-                        if bad_mask.any():
-                            samples = raw_series.loc[bad_mask].head(3).tolist()
-                            raise ValueError(
-                                f"Invalid date values in schema 'date' column {col_name!r}: {samples}"
-                            )
-                        date_arr = pa.array(parsed.dt.date, type=pa.date32())
-                        table = table.set_column(
-                            col_idx,
-                            pa.field(col_name, pa.date32()),
-                            date_arr,
-                        )
 
         with open(tmp_path, "wb") as fh:
             pq.write_table(

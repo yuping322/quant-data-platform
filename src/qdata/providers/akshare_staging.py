@@ -242,17 +242,27 @@ def build_default_tasks() -> list[SnapshotTask]:
 
 def is_trading_day(trade_date: str, lake_root: Path) -> bool:
     """Check whether trade_date (YYYY-MM-DD) is an A-share trading day."""
-    cal_path = lake_root / "market_data" / "meta" / "trading_calendar.parquet"
-    if cal_path.exists():
-        cal = pd.read_parquet(cal_path)
+    from qdata.time_utils import parse_iso_date_series
+
+    meta = lake_root / "market_data" / "meta"
+    flat = meta / "trading_calendar.parquet"
+    paths = ([flat] if flat.exists() else []) + sorted((meta / "trading_calendar").glob("*.parquet"))
+    flags: set[bool] = set()
+    for path in paths:
+        cal = pd.read_parquet(path)
         date_col = "date" if "date" in cal.columns else "cal_date"
         open_col = "is_open" if "is_open" in cal.columns else "is_trading_day"
-        if date_col in cal.columns and open_col in cal.columns:
-            s = cal[date_col].astype(str).str.slice(0, 10)
-            hit = cal.loc[s == trade_date]
-            if not hit.empty:
-                return bool(int(hit.iloc[0][open_col]) == 1)
-    return datetime.strptime(trade_date, "%Y-%m-%d").weekday() < 5
+        if date_col not in cal or open_col not in cal:
+            raise ValueError("Invalid trading calendar schema")
+        hit = cal.loc[parse_iso_date_series(cal[date_col], errors="raise") == trade_date, open_col]
+        for raw in hit:
+            flag = str(raw).strip().lower()
+            if flag not in {"1", "1.0", "true", "0", "0.0", "false"}:
+                raise ValueError("Invalid trading day flag")
+            flags.add(flag in {"1", "1.0", "true"})
+    if paths and len(flags) != 1:
+        raise ValueError(f"Missing or conflicting calendar entry for {trade_date}")
+    return flags.pop() if flags else datetime.strptime(trade_date, "%Y-%m-%d").weekday() < 5
 
 
 def atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
@@ -260,7 +270,7 @@ def atomic_write_parquet(df: pd.DataFrame, target: Path) -> None:
     from qdata.storage._parquet import write_atomic_parquet
 
     out = df.copy()
-    for col in out.select_dtypes(include=["object"]).columns:
+    for col in out.select_dtypes(include=["object", "string"]).columns:
         out[col] = out[col].astype("string")
     write_atomic_parquet(out, target, compression="zstd")
 

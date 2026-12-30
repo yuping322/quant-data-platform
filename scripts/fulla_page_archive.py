@@ -27,9 +27,12 @@ def _verify(name, seen):
     return match[3]
 
 
-def pack(pages, bundles):
+def pack(pages, bundles, *, baseline=None):
+    """Skip only verified pages already stored in this exact remote scope."""
+    existing = set(baseline.read_text().splitlines()) if baseline is not None else set()
+    added = 0
     bundles.mkdir(parents=True, exist_ok=True)
-    seen = {}
+    seen: dict[str, str] = {}
     with TemporaryDirectory(dir=bundles) as tmp:
         tmpfile = Path(tmp) / "pages"
         with ZipFile(tmpfile, "w", compression=ZIP_STORED) as archive:
@@ -37,15 +40,18 @@ def pack(pages, bundles):
                 name = path.relative_to(pages).as_posix()
                 if path.is_symlink() or digest(path) != _verify(name, seen):
                     raise ValueError("Corrupt private page")
+                if name in existing:
+                    continue
                 archive.write(path, name)
-        if seen:
+                added += 1
+        if added:
             tmpfile.replace(bundles / (digest(tmpfile) + ".zip"))
-    return len(seen)
+    return added
 
 
 def unpack(pages, bundles):
     pages.mkdir(parents=True, exist_ok=True)
-    seen = {}
+    seen: dict[str, str] = {}
     for old in pages.rglob("*.parquet"):
         if old.is_symlink() or digest(old) != _verify(old.relative_to(pages).as_posix(), seen):
             raise ValueError("Corrupt legacy page")
@@ -122,6 +128,7 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("pack", "unpack", "sealed"))
     parser.add_argument("pages", type=Path)
     parser.add_argument("bundles", type=Path)
+    parser.add_argument("--baseline", type=Path)
     args = parser.parse_args()
     if args.command == "sealed":
         total = import_complete_days(
@@ -130,7 +137,8 @@ if __name__ == "__main__":
             date.fromisoformat(os.environ["FULLA_START_DATE"]),
             date.fromisoformat(os.environ["FULLA_END_DATE"]),
         )
+    elif args.command == "pack":
+        total = pack(args.pages, args.bundles, baseline=args.baseline)
     else:
-        op = pack if args.command == "pack" else unpack
-        total = op(args.pages, args.bundles)
+        total = unpack(args.pages, args.bundles)
     print(args.command, total, "verified pages")

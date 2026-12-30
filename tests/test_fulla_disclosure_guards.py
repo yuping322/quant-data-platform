@@ -1,0 +1,162 @@
+"""Regression gates for portable event keys, session boundaries and disclosure evidence."""
+
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from scripts import fulla_coverage as lake
+from scripts import fulla_cycle as cycle
+from scripts import fulla_supplement as feed
+
+END = date(2026, 12, 29)
+NEXT = END + timedelta(days=1)
+
+
+def test_revision_before_comparison_and_old_evidence_outside_retries(tmp_path):
+    root = tmp_path / "market_data"
+    name = "financial_balance"
+    folder = root / "quarterly" / name
+    folder.mkdir(parents=True)
+    rows = pd.DataFrame(
+        {
+            "symbol": "X",
+            "report_date": "20260930",
+            "pub_date": str(END),
+            "report_type": "1",
+            "total_assets": [1.0, 2.0],
+        }
+    )
+    rows.iloc[1:].to_parquet(folder / "base.parquet")
+    review = tmp_path / "disclosure_review" / name
+    review.mkdir(parents=True)
+    rows.assign(pub_date="2026-11-01").to_parquet(review / "review.parquet")
+
+    def fetch(request):
+        assert request.start == END
+        return SimpleNamespace(error=None, data=rows.assign(_revision_flag=[0, 1]))
+
+    report = cycle.weekly(root, END, 1, SimpleNamespace(fetch=fetch), datasets=[name])[name]
+    assert report == {"appended": 0, "conflicting_rows_held": 0, "revisions_resolved": 1}
+    assert list(review.glob("*.parquet"))
+
+
+@pytest.mark.parametrize(
+    ("name", "fields"),
+    [
+        ("stock_suspend", {"date": END, "suspend_type": ["S", "R"]}),
+        ("stock_announcement", {"announce_date": END, "title": "公告", "url": ["a", "b"]}),
+        ("repurchase", {"announce_date": END, "status": ["planned", "done"]}),
+        (
+            "dragon_tiger_detail",
+            {"date": END, "broker": "机构专用", "type": "buy", "reason": "why", "buy_amount": [10, 20]},
+        ),
+        ("equity_pledge", {"announce_date": END, "pledgor": "P", "pledgee": ["A", "B"], "pledge_shares": 12}),
+        (
+            "stock_pledge_detail",
+            {"announce_date": END, "pledgor": "P", "pledgee": ["A", "B"], "pledge_shares": 12},
+        ),
+        (
+            "shareholder_changes",
+            {"announce_date": END, "shareholder": "A", "direction": "IN", "change_shares": [10, 20]},
+        ),
+    ],
+)
+def test_multiple_events_survive_and_reverse_order_is_idempotent(tmp_path, name, fields):
+    frame = pd.DataFrame(dict(symbol="X", **fields))
+    assert lake.append(tmp_path, name, frame, "fixture")["added"] == 2
+    replay = lake.append(tmp_path, name, frame.iloc[::-1], "fixture")
+    assert replay == {"added": 0, "held": 0, "state": "ok"}
+
+
+def test_rank_shift_and_legacy_without_key_are_held(tmp_path):
+    root = tmp_path / "market_data"
+    name = "dragon_tiger_detail"
+    frame = pd.DataFrame(
+        {
+            "symbol": "X",
+            "date": END,
+            "broker": "机构专用",
+            "type": "buy",
+            "reason": "why",
+            "buy_amount": [10, 20],
+        }
+    )
+    assert lake.append(root, name, frame.iloc[-1:], "fixture")["added"] == 1
+    report = lake.append(root, name, frame, "fixture")
+    assert report["added"] == 0 and report["changed_fields"]["rank_shift"] == 1
+    legacy = lake.files_for(root, name)[0]
+    frame.iloc[:1].drop(columns="reason").to_parquet(legacy)
+    report = lake.append(root, name, frame, "fixture")
+    assert report["added"] == 0 and report["changed_fields"]["legacy_identity"] == 2
+
+
+def test_ambiguous_review_and_revenue_available_at(tmp_path):
+    root = tmp_path / "market_data"
+    bad = pd.DataFrame(
+        {"symbol": "X", "announce_date": END, "status": "planned", "repurchase_shares": [10, 20]}
+    )
+    report = lake.append(root, "repurchase", bad, "fixture")
+    assert report["held"] == 2 and len(pd.read_parquet(tmp_path / report["ambiguous_review_file"])) == 2
+    data = pd.DataFrame(
+        {
+            "symbol": ["X"],
+            "report_date": "20260630",
+            "segment_name": "A",
+            "segment_type": "P",
+            "revenue": 1,
+            "fetch_date": END,
+        }
+    )
+    name = "revenue_composition"
+    assert lake.append(root, name, data, "fixture")["added"] == 1
+    assert lake.read(root, name).available_at.item() == END
+    data.to_parquet(lake.files_for(root, name)[0])
+    assert lake.append(root, name, data, "fixture")["added"] == 0
+
+
+def test_after_midnight_fetch_does_not_suppress_next_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed, "DAILY", ("option_list",))
+    calls = []
+
+    def query(api, exchange, **kwargs):
+        calls.append(exchange)
+        return pd.DataFrame({"exchange": [exchange], "ts_code": [f"A.{exchange}"], "name": ["option"]})
+
+    assert feed.update(tmp_path, END, "daily", NEXT, query)["option_list"]["added"] == 2
+    coverage = {"option_list": {"state": "ok", "latest": str(NEXT)}}
+    assert (
+        feed.update(tmp_path, END, "daily", NEXT, query, cached_coverage=coverage)["option_list"]["state"]
+        == "cached"
+    )
+    assert feed.update(tmp_path, NEXT, "daily", NEXT, query)["option_list"]["state"] == "ok"
+    assert calls == ["SSE", "SZSE"] * 2
+
+
+def test_observation_cap_and_exchange_and_nullable_prices(tmp_path):
+    def provider(api, **params):
+        if api == "namechange":
+            return pd.DataFrame({"ts_code": ["A", "B"], "start_date": [END, NEXT], "name": "X"})
+        if api == "opt_daily":
+            return pd.DataFrame(
+                {"trade_date": [params["trade_date"]], "ts_code": params["exchange"], "vol": 1}
+            )
+        if api == "fund_nav":
+            return pd.DataFrame(
+                {"nav_date": [END], "ann_date": [END], "ts_code": params["market"], "unit_nav": 1.0}
+            )
+        assert api == "fund_share"
+        return pd.DataFrame({"trade_date": [END], "ts_code": "B", "fd_share": 1})
+
+    refresh = feed.Refresh(tmp_path, END, NEXT, 3, provider)
+    refresh.days = ["20261229"]
+    assert refresh.inputs("name_history")[0].symbol.tolist() == ["A"]
+    assert refresh.inputs("option_daily")[0].exchange.tolist() == ["SSE", "SZSE"]
+    assert refresh.inputs("fund_nav")[0].fund_code.tolist() == ["E", "O"]
+    shares = refresh.inputs("etf_share_flow")[0]
+    assert shares.etf_code.tolist() == ["B"] and shares.available_at.dt.date.item() == NEXT + timedelta(
+        days=1
+    )
+    assert "etf_hist" not in feed.trial_plan(["etf_share_flow"])
+    assert {"etf_option_iv_surface", "share_structure", "block_deal_summary"} <= set(feed.planned("daily"))

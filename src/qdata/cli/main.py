@@ -132,7 +132,7 @@ def cmd_query(args: argparse.Namespace) -> int:
         for warning in result.warnings:
             print(f"warning[{warning.code}]: {warning.message}")
         print(result.data.to_string(index=False) if not result.data.empty else "(no rows)")
-    return EXIT_OK if result.status is ResultStatus.COMPLETE else EXIT_PARTIAL
+    return EXIT_OK if result.status in (ResultStatus.COMPLETE, ResultStatus.EMPTY) else EXIT_PARTIAL
 
 
 def cmd_snapshots(args: argparse.Namespace) -> int:
@@ -416,7 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--end")
     p.add_argument("--mode", choices=("incremental", "full"), default="incremental")
     p.add_argument("--source", choices=("tushare", "free", "all"), default="tushare")
-    p.add_argument("--granularity", choices=("day", "month", "year"), default="day")
+    p.add_argument("--granularity", choices=("day", "month", "year"), default=None)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-publish", action="store_true", help="commit without moving the current pointer")
     p.set_defaults(func=cmd_ingest)
@@ -469,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--target-date", required=True)
     pu.add_argument("--pointer", default=None)
     pu.add_argument("--price-basis", default="raw_with_adj_factor")
-    pu.add_argument("--skip-nav", action="store_true", default=True)
+    pu.add_argument("--skip-nav", action="store_true")
     pu.set_defaults(func=cmd_export_etf_bundle)
 
     pm = eb_sub.add_parser("sync-macro", help="sync macro/valuation/FX tables into a bundle")
@@ -491,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--end-date", default=None)
     po.add_argument("--token", default=None)
     po.add_argument("--skip-options", action="store_true")
-    po.add_argument("--max-option-days", type=int, default=40)
+    po.add_argument("--max-option-days", type=int, default=0)
     po.add_argument("--refresh-manifest", action="store_true")
     po.set_defaults(func=cmd_export_etf_bundle)
 

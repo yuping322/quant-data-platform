@@ -191,15 +191,6 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
     },
     {
         "dataset": "etf_hist",
-        "source_id": "tushare.fund_daily.etf_hist",
-        "provider_family": "tushare",
-        "upstream": "tushare",
-        "endpoint": "fund_daily",
-        "role": "supplement",
-        "priority": 20,
-    },
-    {
-        "dataset": "etf_hist",
         "source_id": "eastmoney.kline.etf_hist",
         "provider_family": "eastmoney",
         "upstream": "eastmoney",

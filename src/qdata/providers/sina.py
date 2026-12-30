@@ -397,6 +397,7 @@ class SinaF10Provider(Provider):
                     metadata=meta,
                 )
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=pd.DataFrame(rows),
             raw="\n---\n".join(raw_texts),
             status_code=last_status or 200,
@@ -485,6 +486,7 @@ class SinaF10Provider(Provider):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=df,
             raw=b"\n".join(raw_chunks),
             status_code=last_status or 200,

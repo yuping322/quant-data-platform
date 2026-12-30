@@ -47,7 +47,8 @@ jobs:
                       import re
                       # Include current-year shards so Q4 does not mask later monthly additions.
                       import datetime
-                      year = datetime.date.today().year
+                      from zoneinfo import ZoneInfo
+                      year = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).year
                       for path in paths:
                           if path in sorted(paths)[-3:] or (name=="daily/stock_daily" and f"/{year}_" in path):
                               print(path, file=sample)
@@ -100,5 +101,5 @@ jobs:
                   if api in ('fund_daily','cb_daily','daily_basic','index_dailybasic','moneyflow_hsgt'):
                       print("Units",api,frame.select_dtypes('number').abs().median().round(3).to_dict())
               except Exception as e:
-                  print('Provider',api,type(e).__name__,str(e).replace(os.environ['TUSHARE_TOKEN'],'***')[:100])
+                  print('Provider',api,type(e).__name__)
           PY

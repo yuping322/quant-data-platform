@@ -23,7 +23,7 @@ def test_reconstruction_archive(tmp_path):
     )
     day = "2025-05-12"
     values = valuation(raw, day, 2)
-    assert values.market_cap.eq(50000000).all() and values.turnover_ratio.eq(5).all()
+    assert values.market_cap.eq(50000000).all() and values.turnover_ratio.eq(0.05).all()
     with pytest.raises(ValueError):
         valuation(raw, day, 3)
     with pytest.raises(ValueError):

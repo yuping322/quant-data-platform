@@ -86,6 +86,10 @@ def etf_publication(frame, observed, *, shares=False):
     if data.date.isna().any() or (data.ann_date < data.date).any():
         raise ValueError("invalid fund observation or disclosure date")
     if shares:
+        # fund_share has no announcement date. The earliest defensible
+        # day-level availability is after our actual observation, never
+        # trade_date + 1 for a history request. Keep ann_date untouched.
+        data["available_at"] = data.ann_date.fillna(pd.Timestamp(observed) + timedelta(days=1))
         values = pd.to_numeric(data.fd_share, errors="raise")
         if values.isna().any() or not np.isfinite(values).all() or (values < 0).any():
             raise ValueError("invalid fund shares")
@@ -165,9 +169,14 @@ def backfill_external(source, client, start, stop, observed, tables):
                 if "yield_us_10y" not in data or not data.yield_us_10y.notna().any():
                     raise ValueError("missing US 10Y")
             missing = int(data.ann_date.isna().sum()) if "ann_date" in data else 0
-            if missing:
+            observed_shares = (
+                name == "etf_share_flow" and "available_at" in data and data.available_at.notna().all()
+            )
+            if missing and not observed_shares:
                 result.update(status="missing_publication", missing_publication=missing)
             else:
                 result = _append(source, name, data, "+".join(sorted(origins[name])))
+                if missing:
+                    result.update(observation_only=missing, observation_day=str(observed))
         results.append(result)
     return results

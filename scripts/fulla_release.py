@@ -57,6 +57,55 @@ def validate_receipt(doc, raw):
     return state
 
 
+def receipt_path(lake, name):
+    # Keep receipts out of the directory scanned for snapshot manifests.
+    if not SID.fullmatch(name):
+        raise ValueError("Invalid receipt id")
+    return f"{lake}/snapshots/receipts/{name}.json"
+
+
+def read_receipt(lake, doc, *, reader=None):
+    """Use the mirror for same-snapshot retry updates and the pinned copy during a cutover."""
+    reader = reader or remote
+    raw = reader("cat", f"{lake}/{RECEIPT}")
+    if json.loads(raw).get("v2_snapshot_id") != doc["snapshot_id"]:
+        raw = reader("cat", receipt_path(lake, doc["snapshot_id"]))
+    validate_receipt(doc, raw)
+    return raw
+
+
+def seal_receipts(lake, pointer, backup, previous, candidate):
+    """Freeze the outgoing retry state and verify the new receipt before any shard changes."""
+    base = sid(pointer)
+    target = candidate["snapshot_id"]
+    before = (backup / "previous.json").read_bytes()
+    mirrored = remote("cat", f"{lake}/{RECEIPT}")
+    if mirrored != before:
+        # An interrupted writer may have advanced only the compatibility mirror.
+        # Only repair a byte-for-byte match to a verified, staged release.
+        other = json.loads(mirrored)["v2_snapshot_id"]
+        if other == base or remote("cat", receipt_path(lake, other)) != mirrored:
+            raise ValueError("Unrelated receipt change")
+        validate_receipt(json.loads(remote("cat", f"{lake}/snapshots/{other}.json")), mirrored)
+        if read_receipt(lake, previous) != before:
+            raise ValueError("Baseline receipt changed")
+        if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != mirrored:
+            raise ValueError("Production baseline changed")
+        remote("copyto", backup / "previous.json", f"{lake}/{RECEIPT}", "--checksum")
+    check_base(lake, pointer, before)
+    # Reusing a data snapshot can change its advisory retry state. Freeze that
+    # state only when leaving this snapshot. Never change any inactive receipt.
+    if base != target:
+        for name, source, flags in [
+            (base, backup / "previous.json", []),
+            (target, backup / "candidate.json", ["--immutable"]),
+        ]:
+            dest = receipt_path(lake, name)
+            remote("copyto", source, dest, "--checksum", *flags)
+            if remote("cat", dest) != source.read_bytes():
+                raise ValueError("Versioned receipt verification failed")
+
+
 def healthy(lake, now, *, reader=remote):
     """A backup is redundant only with verified day coverage AND a complete receipt."""
     from qdata.contracts import DEFAULT_CONTRACTS
@@ -67,7 +116,7 @@ def healthy(lake, now, *, reader=remote):
     name = sid(pointer)
     doc = json.loads(reader("cat", f"{lake}/snapshots/{name}.json"))
     snapshot(doc, name)
-    raw = reader("cat", f"{lake}/{RECEIPT}")
+    raw = read_receipt(lake, doc, reader=reader)
     state = validate_receipt(doc, raw)
     if set(state["coverage"]) != {c.name for c in DEFAULT_CONTRACTS.list()}:
         return False
@@ -85,7 +134,7 @@ def healthy(lake, now, *, reader=remote):
     return (
         days["stock_daily"] == state["through"]
         and reader("cat", f"{lake}/{POINTER}") == pointer
-        and reader("cat", f"{lake}/{RECEIPT}") == raw
+        and read_receipt(lake, doc, reader=reader) == raw
     )
 
 
@@ -217,8 +266,16 @@ def check_files(folder, expected):
 
 
 def check_base(lake, pointer, receipt):
-    if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != receipt:
+    if remote("cat", f"{lake}/{POINTER}") != pointer:
         raise ValueError("Production baseline changed")
+    mirror = remote("cat", f"{lake}/{RECEIPT}")
+    if mirror != receipt:
+        active = sid(pointer)
+        if json.loads(mirror).get("v2_snapshot_id") in (None, active):
+            raise ValueError("Production baseline changed")
+        doc = json.loads(remote("cat", f"{lake}/snapshots/{active}.json"))
+        if doc["snapshot_id"] != active or read_receipt(lake, doc) != receipt:
+            raise ValueError("Production baseline changed")
 
 
 def stage(root, lake, archive, temp, *, report=None, preview=False):
@@ -264,6 +321,7 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
     remote("copy", backup, archive, "--immutable", "--checksum")
     remote("check", backup, archive, "--download")
     check_base(lake, pointer, before)
+    seal_receipts(lake, pointer, backup, previous, candidate)
     # A transient failure after this point may require recovery of the compatibility tree.
     (temp / "release-ready").touch()
     if report is not None:
@@ -316,7 +374,8 @@ def restore(lake, archive, temp):
         digest = hashlib.sha256(remote("cat", f"{data}/{k}")).hexdigest()
         if digest not in (old.get(k), new.get(k)):
             raise ValueError("Unknown shard version during recovery")
-    check_base(lake, pointer, current)
+    if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != current:
+        raise ValueError("Production baseline changed")
     copy_files(backup / "market_data", data, replaced)
     for k in sorted((new.keys() - old.keys()) & present):
         remote("deletefile", f"{data}/{k}")

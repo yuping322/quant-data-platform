@@ -32,7 +32,7 @@ Provider.fetch -> RawArtifact(+manifest) -> raw gate -> binding normalize
 | 多源治理 | 原生 `TushareProvider` + 免费源（EastMoney / Tencent / Sina / Macro / FRED / AkShare staging），角色 + 优先级合并 |
 | 质量门 | raw / contract / dataset / publish 四层，全部写入 `quality_results` |
 | 持久台账 | `ingestion_runs` / `ingestion_tasks` / `source_attempts` / `conflicts` / `retention_refs` |
-| 复权 | 未复权 OHLCV + 独立 `adj_factor` + 查询期变换，锚点由快照决定（`qfq` 超出 `end` 自动告警） |
+| 复权 | 未复权 OHLCV + 独立或 ETF 行内 `adj_factor` + 查询期变换，锚点由快照决定（`qfq` 超出 `end` 自动告警） |
 | Instrument master | `uuid5` 确定性 ID、provider alias、歧义报错 |
 | 向后兼容投影 & Bundle | `qdata export-legacy` 增量导出粗分片 `market_data/`；`qdata export-etf-bundle` 导出标准化 ETF/宏观/正交 PIT bundle |
 | 运维 CLI | `datasets / describe / query / snapshots / status / ingest / migrate / export-legacy / export-etf-bundle / catalog-rebuild / verify / gc` |
@@ -108,7 +108,7 @@ qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索�
 更新生产版本前，先在主分支运行只读回放和补充源试采，再新增标签、同步修改工作流的标签和 SHA。
 [采集范围与恢复规则](docs/fulla-coverage.md) 列出备用来源、样本限制、校验和补跑条件。
 
-- 工作日北京时间 19:17 更新 15 张主行情、4 张财务表和 51 张补充表，次日 04:37 复核主任务。
+- 工作日北京时间 19:17 更新 15 张主行情、4 张财务表和 51 张补充表（main 候选 54 张），次日 04:37 复核主任务。
   周六 10:17 检查全部 115 张登记表，19:37 为备用时段。每月首个周六扩大回查范围。
   GitHub 可能推迟调度。主任务缺席或失败时，备用任务再执行一次。
 - 日、周、月分别回查 5、10、22 个交易日。两融按前一个交易日检查，互联互通缺报保留原日期。

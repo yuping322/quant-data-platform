@@ -18,6 +18,7 @@ import pandas as pd
 from qdata.api import DataQuery, open_client
 from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS
+from qdata.time_utils import parse_iso_date_series
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,11 @@ class CompareReport:
 def read_legacy(legacy_root: str | Path, dataset: str) -> pd.DataFrame:
     """Read a dataset out of the legacy parquet tree without the legacy code."""
     root = Path(legacy_root)
-    candidates = sorted(root.rglob(f"**/{dataset}/**/*.parquet")) or sorted(root.rglob(f"{dataset}*.parquet"))
+    candidates = sorted(
+        p for p in root.rglob("*.parquet")
+        if (p.stem == dataset or dataset in p.relative_to(root).parts[:-1])
+        and not any(x.startswith((".", "_")) for x in p.relative_to(root).parts)
+    )
     frames = []
     for path in candidates:
         try:
@@ -108,7 +113,7 @@ def compare_frames(
 ) -> DatasetDiff:
     diff = DatasetDiff(dataset="", legacy_rows=len(legacy), qdata_rows=len(current))
     keys = [k for k in primary_key if k in legacy.columns and k in current.columns]
-    if not keys:
+    if not keys or len(keys) != len(primary_key):
         diff.error = f"primary key {list(primary_key)} not present on both sides"
         return diff
 
@@ -148,7 +153,7 @@ def _normalize(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     out = frame.copy()
     for key in keys:
         if "date" in key:
-            out[key] = pd.to_datetime(out[key], errors="coerce").dt.strftime("%Y-%m-%d")
+            out[key] = parse_iso_date_series(out[key])
         else:
             out[key] = out[key].map(lambda v: None if pd.isna(v) else str(v))
     return out.drop_duplicates(keys, keep="last")
@@ -187,7 +192,7 @@ def compare_legacy(
 ) -> CompareReport:
     catalog = Catalog(qdata_root, read_only=True)
     resolved = catalog.resolve_snapshot(snapshot_id)
-    client = open_client(qdata_root, snapshot=snapshot_id)
+    client = open_client(qdata_root, snapshot=resolved or snapshot_id)
     names = list(datasets) if datasets else (catalog.snapshot_datasets(resolved) if resolved else [])
     report = CompareReport(str(legacy_root), str(qdata_root), resolved, tolerance)
     for name in names:
@@ -203,7 +208,7 @@ def compare_legacy(
         result = client.query(
             DataQuery(dataset=name, all_revisions=True)
         )
-        diff = compare_frames(legacy, result.data, contract.primary_key, tolerance=tolerance)
+        diff = compare_frames(legacy, result.data, contract.storage_key, tolerance=tolerance)
         diff.dataset = name
         report.diffs.append(diff)
     return report

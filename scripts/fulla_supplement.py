@@ -9,6 +9,7 @@ from functools import cache, lru_cache
 import pandas as pd
 
 from qdata.providers import TushareProvider
+from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import APIS, LEGACY, META, append, files_for, max_day, read
 from scripts.fulla_derived import derive, recent
 from scripts.fulla_intraday import fallback
@@ -44,6 +45,9 @@ DAILY = (
     "option_list",
     "option_daily",
     "option_stats",
+    "etf_option_iv_surface",
+    "block_deal_summary",
+    "share_structure",
     "shareholder",
     "repurchase",
     "top10_float_shareholders",
@@ -112,7 +116,9 @@ SCOPE = {
     "fund_portfolio": "每周轮换最多20只股票或混合基金",
     "revenue_composition": "最近披露期结束的半年报或年报按产品统计",
     "bond_yield": "US Treasury",
-    "etf_share_flow": "仅有可核验公告日的份额",
+    "etf_share_flow": "保留公告日 / 未披露公告日的份额自首次实际采集次日可用",
+    "stock_announcement": "东财 A 股公告 / 最多近 3 日",
+    "fund_nav": "交易所与场外开放式基金",
     "stock_minute": "latest SSE 50",
     "index_minute": "tracked indices",
     "option_daily": "SSE and SZSE",
@@ -147,7 +153,7 @@ def normalized(raw, mapping):
 
 def normalize_daily_basic(raw):
     """Common FullA units for supplements and historical fills. Market values stay in 万元."""
-    frame = normalized(raw, {"float_share": "circulating_shares"})
+    frame = normalized(raw, {"float_share": "circulating_shares_10k"})
     for col in ("turnover_rate", "turnover_rate_f"):
         if col in frame:
             frame[col] = pd.to_numeric(frame[col], errors="raise") / 100
@@ -156,8 +162,6 @@ def normalize_daily_basic(raw):
 
 def normalize_current_industry(raw, observed):
     """One current SW observation per A share, with effective dates kept separately."""
-    from qdata.time_utils import parse_date_series
-
     data = normalized(raw, {"l1_name": "industry_l1", "l2_name": "industry_l2", "l3_name": "industry_l3"})
     data = data.loc[data.symbol.astype("string").str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False)].copy()
     if "is_new" in data and not data.is_new.eq("Y").fillna(False).all():
@@ -273,26 +277,37 @@ class Refresh:
         if name in ("insider_trade", "major_contract", "analyst_forecast", "stock_announcement"):
             from scripts.fulla_events import fetch_event
 
-            if name == "stock_announcement":
-                try:
-                    frame, origin = self.cross_section(name)
-                    if not frame.empty:
-                        return frame, origin
-                    self.fallbacks[name] = "empty"
-                except Exception as exc:
-                    self.fallbacks[name] = error_kind(exc)
-            return fetch_event(name, self.start, self.end, self.observed)
-        if name in ("index_minute", "stock_minute", "call_auction"):
+            if name != "stock_announcement":
+                return fetch_event(name, self.start, self.end, self.observed)
             try:
-                frame, origin = self.cross_section(name) if name == "call_auction" else optional(self, name)
+                frame, origin = fetch_event(name, self.start, self.end, self.observed)
+                if not frame.empty:
+                    return frame, origin
+                self.fallbacks[name] = "empty"
+            except Exception as exc:
+                self.fallbacks[name] = error_kind(exc)
+            return self.cross_section(name)
+        if name in ("index_minute", "stock_minute", "call_auction"):
+            # These feeds are the supported universe for this deployment.
+            # Keep the paid alternative for outages, with scope and source
+            # recorded even when it succeeds.
+            try:
+                frame, origin = fallback(self, name)
                 if not frame.empty and (
-                    name != "call_auction" or pd.to_datetime(frame.date).max().date() == self.end
+                    name != "call_auction" or parse_date_series(frame.date).max().date() == self.end
                 ):
                     return frame, origin
                 self.fallbacks[name] = "empty" if frame.empty else "stale"
             except Exception as exc:
                 self.fallbacks[name] = error_kind(exc)
-            return fallback(self, name)
+            frame, origin = self.cross_section(name) if name == "call_auction" else optional(self, name)
+            if (
+                name == "call_auction"
+                and not frame.empty
+                and parse_date_series(frame.date).max().date() != self.end
+            ):
+                raise ValueError("stale opening match")
+            return frame, origin
 
         if name == "currency_exchange_rate":
             return euro_cross_rates(self.start, self.end), "ecb.reference"
@@ -370,9 +385,7 @@ class Refresh:
                 }
             ), "shibor"
         if name == "industry":
-            data = self.call("index_member_all", is_new="Y")
-            if len(data) >= 10000:
-                raise ValueError("incomplete industry universe")
+            data = self.pages("index_member_all", is_new="Y")
             return normalize_current_industry(data, self.observed), "index_member_all"
         if name == "stock_info":
             data = self.pages("stock_basic", list_status="L")
@@ -480,9 +493,10 @@ class Refresh:
                 },
             ), "repurchase"
         if name == "name_history":
-            return normalized(
+            frame = normalized(
                 self.pages("namechange", **self.window), {"start_date": "effective_date", "name": "new_name"}
-            ), "namechange"
+            )
+            return through_session(name, frame, self.end), "namechange"
         if name in ("etf_nav_premium", "etf_share_flow", "fund_nav"):
             return self.etf(name)
         if name == "option_list":
@@ -508,10 +522,12 @@ class Refresh:
             frame = normalized(self.batches("fund_share"), {"ts_code": "etf_code"})
             if frame.empty:
                 return frame, "fund_share"
-            frame = etf_publication(frame, self.observed, shares=True)
+            return etf_publication(frame, self.observed, shares=True), "fund_share"
         else:
+            markets = ("E", "O") if name == "fund_nav" else ("E",)
             frame = normalized(
-                self.batches("fund_nav", "nav_date", market="E"), {"nav_date": "date", "ts_code": "etf_code"}
+                concat([self.batches("fund_nav", "nav_date", market=market) for market in markets]),
+                {"nav_date": "date", "ts_code": "etf_code"},
             )
             if frame.empty:
                 return frame, "fund_nav"
@@ -524,8 +540,6 @@ class Refresh:
         close["date"] = pd.to_datetime(close.date)
         frame["date"] = pd.to_datetime(frame.date)
         data = frame.merge(close, on=["etf_code", "date"], validate="m:1")
-        if name == "etf_share_flow":
-            return data, "fund_share"
         data = data[data.unit_nav > 0].copy()
         data["premium_rate"] = data.close / data.unit_nav - 1
         return data, "fund_nav"
@@ -647,7 +661,12 @@ class Refresh:
             return frame, api
         api, mapping = endpoints[name]
         if name == "option_daily":
-            parts = [self.batches(api, exchange=ex) for ex in ("SSE", "SZSE")]
+            parts = []
+            for ex in ("SSE", "SZSE"):
+                part = self.batches(api, exchange=ex)
+                if "exchange" in part and not part.exchange.dropna().eq(ex).all():
+                    raise ValueError("mismatched option exchange")
+                parts.append(part.assign(exchange=ex))
             if any(p.empty or set(p.trade_date.astype(str)) != set(self.days) for p in parts):
                 raise ValueError("missing option exchange session")
             raw = concat(parts)
@@ -714,7 +733,7 @@ TRIAL_PARENTS = {
     **dict.fromkeys(("limit_stats", "limit_down_pool", "limit_up_pool"), ("limit_data",)),
     **dict.fromkeys(("macro_series", "macro_indicator"), (*PERIODS, "shibor_rate")),
     "etf_nav_premium": ("etf_hist",),
-    "etf_share_flow": ("etf_hist",),
+    "etf_option_iv_surface": ("option_list", "option_daily"),
     "share_structure": ("stock_valuation",),
     "block_deal_summary": ("block_trade", "stock_daily"),
     "option_stats": ("option_list", "option_daily"),
@@ -795,6 +814,36 @@ def refresh_plan(
     return {n: windows[n] for n in order if n in windows}
 
 
+def through_session(name, frame, end):
+    """Cap the business observation, without rewriting disclosure/fetch
+    dates or treating future maturity dates and schedules as observations.
+    """
+    if name == "trading_calendar" or frame.empty:
+        return frame
+    fields = (
+        "date",
+        "trade_date",
+        "effective_date",
+        "survey_date",
+        "ex_date",
+        "pub_date",
+        "announce_date",
+        "report_date",
+        "release_date",
+    )
+    field = next((c for c in fields if c in frame), None)
+    if field is None or name in META:
+        return frame
+    # A pledged asset may have a scheduled release after announcement.
+    days = parse_date_series(frame[field], errors="raise")
+    future = days.gt(pd.Timestamp(end))
+    if not future.any():
+        return frame
+    retained = frame.loc[~future].copy()
+    retained.attrs["future_excluded"] = int(future.sum())
+    return retained
+
+
 def update(
     source,
     end,
@@ -808,6 +857,7 @@ def update(
     retry_windows=None,
     retry_only=False,
     disclosures=None,
+    cached_coverage=None,
 ):
     from scripts.fulla_requirements import projections
 
@@ -875,22 +925,29 @@ def update(
                     and max_day(source, "concept_member", "fetch_date") is not None
                     and max_day(source, "concept_member", "fetch_date") >= observed - timedelta(days=6)
                 )
-                age = 6 if reusable else 0
-                if latest and observed - timedelta(days=age) <= latest <= observed:
+                cached = (cached_coverage or {}).get(name, {})
+                same_session = cached.get("state") in {"ok", "cached"} and cached.get("latest") == str(latest)
+                if latest and (
+                    same_session or (reusable and observed - timedelta(days=6) <= latest <= observed)
+                ):
                     result[name] = {"state": "cached", "source": "archive", "added": 0}
                     continue
             if name == "daily_basic" and datasets is None and files_for(source, "stock_daily"):
                 frame, origin = fetch.daily_basic(), "daily_basic"
             else:
                 frame, origin = fetch.inputs(name)
+            frame = through_session(name, frame, end)
+            report = append(source, name, frame, origin)
+            if frame.attrs.get("sealed_rows"):
+                report["sealed_rows"] = int(frame.attrs["sealed_rows"])
+                if report["state"] == "empty":
+                    report["state"] = "cached"
             if name == "etf_share_flow" and not frame.empty and frame.ann_date.isna().any():
-                unknown = frame.ann_date.isna()
-                report = append(source, name, frame.loc[~unknown], origin)
                 report.update(
-                    state="unverified", warning="Unverified announcement date", undated=int(unknown.sum())
+                    observation_only=int(frame.ann_date.isna().sum()), observation_day=str(observed)
                 )
-            else:
-                report = append(source, name, frame, origin)
+            if frame.attrs.get("future_excluded"):
+                report["future_excluded"] = frame.attrs["future_excluded"]
             if name == "daily_basic" and frame.attrs.get("covered"):
                 report.update(covered_sessions=frame.attrs["covered"])
                 if report["state"] == "empty":
@@ -916,9 +973,11 @@ def update(
             if name == "call_auction":
                 report["scope"] = (
                     "上证50开盘撮合 逐笔09:25或分时09:30快照"
-                    if name in fetch.fallbacks
+                    if origin == "tencent.opening_print"
                     else "Tushare opening"
                 )
+            if name == "stock_announcement" and origin == "anns_d":
+                report["scope"] = "Tushare announcements"
             if origin == "calendar_not_due":
                 report["state"] = "not_due"
             result[name] = {**report, "source": origin}

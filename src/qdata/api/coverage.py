@@ -15,7 +15,7 @@ from typing import Any, Literal
 import pandas as pd
 
 from qdata.catalog import is_date_partition, is_temporal_partition
-from qdata.time_utils import parse_datetime_series
+from qdata.time_utils import _is_int_yyyymmdd, parse_datetime_series
 
 CoverageMethod = Literal["calendar", "boundary", "unverified", "not_partitioned"]
 
@@ -92,6 +92,11 @@ class CoverageResolver:
         if start is None and end is None:
             # Without a requested range there is nothing to be missing.
             return PartitionCoverage("not_partitioned", present=present_sorted)
+
+        # Events, snapshots and periodic reports have no daily trading-day
+        # denominator. Even gaps at the request boundaries can be legitimate.
+        if (contract.metadata.get("frequency"), contract.metadata.get("storage_layer")) != ("daily", "daily"):
+            return PartitionCoverage("unverified", present=present_sorted)
 
         # When zero partitions matched the requested range, still check against
         # the trading calendar so missing published trading days are reported as
@@ -173,7 +178,8 @@ class CoverageResolver:
 
 
 def missing_instruments(
-    frame: pd.DataFrame, requested: tuple[str, ...], columns: tuple[str, ...]
+    frame: pd.DataFrame, requested: tuple[str, ...], columns: tuple[str, ...],
+    aliases: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Requested instruments that produced no row at all."""
     if not requested:
@@ -182,6 +188,9 @@ def missing_instruments(
     for col in columns:
         if col in frame.columns:
             seen |= {str(v).upper() for v in frame[col].dropna().unique()}
+    if aliases and "instrument_id" in frame:
+        ids = set(frame["instrument_id"].dropna().astype(str))
+        seen.update(alias.upper() for alias, canonical in aliases.items() if canonical in ids)
     return tuple(sorted(x for x in requested if str(x).upper() not in seen))
 
 
@@ -197,7 +206,8 @@ def missing_fields(frame: pd.DataFrame, requested: tuple[str, ...]) -> tuple[str
 
 
 def _as_day(value: Any) -> str:
-    if isinstance(value, int) and not isinstance(value, bool) and 19000101 <= value <= 21991231:
+    if _is_int_yyyymmdd(value):
+        value = int(value)
         return f"{value // 10000:04d}-{(value // 100) % 100:02d}-{value % 100:02d}"
     ts = pd.Timestamp(value)
     if ts.tzinfo is not None:

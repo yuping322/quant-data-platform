@@ -199,6 +199,7 @@ def build(
         field_counts[path] = previous.get(path) or partition_stats(folder / "data.parquet")
     return service.catalog.create_snapshot(
         parts,
+        expected_current=parent,
         metadata={
             "fulla_files": hashes,
             "rows": counts,

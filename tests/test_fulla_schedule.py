@@ -107,11 +107,11 @@ def test_verified_release_is_the_default_for_all_events():
     job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]
     steps = job["steps"]
     checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
-    verify, release, controls = checkouts
+    verify, release = checkouts
     assert "inputs.verify_main && inputs.dry_run" in verify["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
     assert "github.repository == 'yuping322/quant-data-platform'" in job["if"]
-    assert verify["with"]["ref"] == controls["with"]["ref"] == "${{ github.sha }}"
+    assert verify["with"]["ref"] == "${{ github.sha }}"
     assert all(not s["with"]["persist-credentials"] for s in checkouts)
     assert "!inputs.verify_main" in release["if"]
     publish = next(s for s in steps if s.get("id") == "publish")
@@ -121,7 +121,11 @@ def test_verified_release_is_the_default_for_all_events():
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
     assert env["RESOLVED_REF"] == "routine-lake-v2-r5"
     assert env["EXPECTED_SHA"] == "8b949822a52ddfcae9c86a1911d9dfb300f53735"
-    assert job["timeout-minutes"] > sum(s.get("timeout-minutes", 0) for s in steps)
+    decision = yaml.safe_load(WORKFLOW.read_text())["jobs"]["decide"]["steps"]
+    assert decision[0]["with"]["ref"] == ref
+    assert decision[1]["env"]["EXPECTED_SHA"] == env["EXPECTED_SHA"]
+    assert "python -m scripts.fulla_release stage" in publish["run"]
+    assert "sparse-checkout" not in WORKFLOW.read_text()
 
 
 def test_scheduled_catch_up_and_retry_gate_after_publication():
@@ -134,7 +138,17 @@ def test_scheduled_catch_up_and_retry_gate_after_publication():
 
 
 def test_all_fulla_shell_blocks_parse():
-    for name in ["routine-data-update", "fulla-trial", "verify-fulla-feeds", "fulla-status"]:
+    for name in [
+        "routine-data-update",
+        "fulla-trial",
+        "verify-fulla-feeds",
+        "fulla-status",
+        "fulla-history",
+        "fulla-backfill",
+        "lake-inventory",
+        "prepare-fulla-v2",
+        "fulla-baseline",
+    ]:
         doc = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())
         for job in doc["jobs"].values():
             for step in job["steps"]:
@@ -150,6 +164,39 @@ def test_drive_request_rates_bounded_across_simultaneous_downloads():
                 env = step.get("env", {})
                 if "RCLONE_CONF" in env:
                     assert 0 < int(env["RCLONE_TPSLIMIT"]) <= 6
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]["steps"]
-    reader = next(step["run"] for step in steps if "canonical_pid" in step.get("run", ""))
-    assert "--tpslimit 7 " in reader
+    for name in ("routine-data-update", "fulla-backfill"):
+        doc = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_text())
+        job = list(doc["jobs"].values())[-1]
+        steps = job["steps"]
+        reader = next(step["run"] for step in steps if "canonical_pid" in step.get("run", ""))
+        assert "--tpslimit 4 " in reader and "--transfers 8 " in reader
+        assert reader.index("trap 'if kill") < reader.index('wait "$canonical_pid"')
+        assert "snapshots/receipts/$sid.json" in reader
+        assert sum(s.get("timeout-minutes", 0) for s in steps) < 325
+        publisher = next(s for s in steps if s.get("id") == "publish")
+        restore = steps[steps.index(publisher) + 1]
+        assert f"+ {job['timeout-minutes']} * 60" in steps[0]["run"]
+        reserve = int(publisher["run"].split("< ", 1)[1].split()[0])
+        assert reserve >= publisher["timeout-minutes"] + restore["timeout-minutes"] + 5
+        assert publisher["run"].index("RELEASE_DEADLINE") < publisher["run"].index("rclone")
+        tail = steps[steps.index(restore) + 1:]
+        if name == "fulla-backfill":
+            archive = tail.pop(0)
+            assert "steps.publish.outcome == 'success'" in archive["if"]
+            assert "staged_rows_verified==.staged_total" in archive["run"]
+            assert archive["run"].index('cmp - "$LOCAL_LAKE_DIR/$staged"') < archive["run"].index("moveto")
+        cleanup = tail[0]
+        assert cleanup["if"] == "always()" and "unlink" in cleanup["run"]
+
+
+def test_private_review_payloads_and_incremental_checkpoints():
+    job = yaml.safe_load((WORKFLOWS / "fulla-backfill.yml").read_text())["jobs"]["backfill"]
+    steps = job["steps"]
+    review = next(s for s in steps if "quarantined" in s.get("name", ""))
+    assert "!inputs.dry_run" in review["if"]
+    assert "--immutable" in review["run"] and "--one-way" in review["run"]
+    assert '--baseline "$RUNNER_TEMP/already-packed"' in str(steps)
+    assert "_staging/backfill_20261229/stock_suspend.parquet" in str(steps)
+    assert not yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]["with-sources"].get(
+        "continue-on-error"
+    )

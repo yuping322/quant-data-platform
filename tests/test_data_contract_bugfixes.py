@@ -28,7 +28,8 @@ def _seed_calendar(root: Path) -> None:
 def test_audit_opinion_contract_and_announce_date_populated(tmp_path: Path) -> None:
     contract = DEFAULT_CONTRACTS.get("audit_opinion")
     assert "announce_date" in contract.field_names
-    assert "ann_date" in contract.field_names
+    assert "ann_date" not in contract.field_names
+    assert contract.field("announce_date").aliases == ("ann_date",)
 
     _seed_calendar(tmp_path)
     pd.DataFrame({"symbol": ["600000.SH"], "name": ["test"]}).to_parquet(tmp_path / "meta/stock_info.parquet")
@@ -49,7 +50,7 @@ def test_audit_opinion_contract_and_announce_date_populated(tmp_path: Path) -> N
     data, origin = opt.optional(refresh, "audit_opinion")
     assert cache.append(tmp_path, "audit_opinion", data, origin)["added"] == 1
     stored = cache.read(tmp_path, "audit_opinion")
-    assert stored["ann_date"].tolist() == [date(2026, 10, 20)]
+    assert "ann_date" not in stored
     assert stored["announce_date"].tolist() == [date(2026, 10, 20)]
 
     # Rows containing only date columns (no observation value) must still be rejected.
@@ -96,7 +97,8 @@ def test_pledge_preserves_ratios_and_release_fields(tmp_path: Path, name: str) -
     assert row["pledge_shares"] == pytest.approx(500_000.0)
     assert row["pledge_ratio"] == pytest.approx(0.25)
     assert row["is_release"] == "N"
-    assert row["release_date"] == date(2027, 12, 20)
+    assert row["end_date"] == date(2027, 12, 20)
+    assert pd.isna(row.get("release_date"))
     if name == "equity_pledge":
         assert row["total_pledge_ratio"] == pytest.approx(0.40)
     else:

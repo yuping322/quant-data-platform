@@ -8,6 +8,7 @@ from qdata.providers import ProviderRequest
 from qdata.providers.tushare_etf import TushareETFProvider
 from scripts.fulla_coverage import read
 from scripts.fulla_intraday import complete_minutes, minute_coverage, minute_sessions, universe
+from scripts.fulla_news import SINA_NAME
 
 OPTIONAL = (
     "ah_premium",
@@ -35,8 +36,6 @@ OPTIONAL = (
 def option_surface(refresh):
     class Client:
         def query(self, api_name, params):
-            if api_name == "opt_basic":
-                return refresh.pages(api_name, **params).copy()
             return refresh.call(api_name, **params).copy()
 
     response = TushareETFProvider(client=Client()).fetch(
@@ -205,7 +204,9 @@ def optional(refresh, name):
         if raw.empty:
             return raw, "news"
         if name == "news_sources":
-            return pd.DataFrame([{"source_id": src, "name": src, "fetch_date": refresh.observed}]), "news"
+            return pd.DataFrame(
+                [{"source_id": src, "name": SINA_NAME, "fetch_date": refresh.observed}]
+            ), "news"
         raw = raw.dropna(subset=["content", "datetime"]).copy()
         raw["pub_ts"] = pd.to_datetime(raw.datetime)
         raw["date"] = raw.pub_ts.dt.date
@@ -342,8 +343,6 @@ def normalize_pledge(raw):
     ):
         if src in frame:
             frame[dest] = pd.to_numeric(frame[src], errors="raise") * scale
-    if "release_date" not in frame and "end_date" in frame:
-        frame["release_date"] = frame.end_date
     if "holder_name" in frame:
         if "pledgor" in frame and "pledgee" not in frame:
             frame["pledgee"] = frame.pledgor

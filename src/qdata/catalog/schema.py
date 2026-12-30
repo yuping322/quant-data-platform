@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS raw_artifacts (
 );
 
 CREATE TABLE IF NOT EXISTS canonical_versions (
-    version_id VARCHAR PRIMARY KEY,
+    version_id VARCHAR,
     dataset VARCHAR,
     partition_value VARCHAR,
     path VARCHAR,
@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS canonical_versions (
     materialization_id VARCHAR,
     contract_version VARCHAR,
     created_at TIMESTAMP,
-    metadata_json JSON
+    metadata_json JSON,
+    PRIMARY KEY (dataset, partition_value, version_id)
 );
 
 CREATE TABLE IF NOT EXISTS canonical_partitions (

@@ -52,6 +52,7 @@ def new_disclosures(name: str, folder: Path, data: pd.DataFrame, *, audit=None) 
 
 
 PAGE_SIZE = 5000
+REVIEW_LOOKBACK_DAYS = 30
 
 
 def split_disclosure(provider, name, day, source, prefix):
@@ -209,9 +210,18 @@ def weekly(
         retry_days = {date.fromisoformat(d) for d in (backlog or {}).get(name, [])}
         failed = []
         folder = root / "quarterly" / name
+        # Only automatically revisit recent disputes. Immutable evidence remains
+        # available for explicit historical trials. Outage checkpoints are separate.
+        cutoff = through - timedelta(days=REVIEW_LOOKBACK_DAYS - 1)
         for file in review.glob("*.parquet"):
-            unresolved = new_disclosures(name, folder, pd.read_parquet(file))
-            retry_days.update(date.fromisoformat(str(x)[:10]) for x in unresolved.pub_date)
+            pending = pd.read_parquet(file)
+            recent = pd.to_datetime(pending.pub_date.astype("string"), format="mixed").dt.date
+            pending = pending.loc[recent.between(cutoff, through)]
+            if not pending.empty:
+                unresolved = new_disclosures(name, folder, pending)
+                retry_days.update(
+                    pd.to_datetime(unresolved.pub_date.astype("string"), format="mixed").dt.date
+                )
         lookback = {through - timedelta(days=i) for i in range(days)}
         dates = [announcement_date] if announcement_date else sorted(lookback | retry_days, reverse=True)
         for index, day in enumerate(dates):
@@ -237,9 +247,13 @@ def weekly(
         if not frames:
             continue
         folder = root / "quarterly" / name
-        fresh = new_disclosures(name, folder, pd.concat(frames, ignore_index=True), audit=report[name])
         keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
-        fresh, pending, resolved = resolve_revisions(fresh, keys)
+        candidates, pending, resolved = resolve_revisions(pd.concat(frames, ignore_index=True), keys)
+        fresh = (
+            new_disclosures(name, folder, candidates, audit=report[name])
+            if not candidates.empty
+            else candidates
+        )
         held = len(pending)
         if held:
             print(f"::warning::{name} held {held} conflicting disclosure rows for review")
@@ -317,6 +331,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             priority=prior.get("deferred", []),
             retry_windows=prior.get("retry_windows"),
             disclosures=extra,
+            cached_coverage=prior.get("coverage") if prior.get("through") == str(end) else None,
             retry_only=retry_only,
         )
     current = fulla_snapshot.build(root, source)

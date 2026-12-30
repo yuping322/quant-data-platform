@@ -90,7 +90,7 @@ LEGACY = Profile(
         **STOCKS,
         **SECURITIES,
         **LIMITS,
-        "daily_basic": "circulating_shares turnover_rate",
+        "daily_basic": "circulating_shares_10k turnover_rate",
         "index_daily": "close",
         "industry": "industry_l1 industry_l2 industry_l3 in_date out_date",
     },

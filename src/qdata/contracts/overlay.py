@@ -37,7 +37,7 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "amount": {"unit": "currency", "currency": CNY, "description": "Traded turnover in yuan"},
         "turnover_rate": {
             "unit": "ratio",
-            "description": "Turnover against free float, as a fraction (0.05 means 5%)",
+            "description": "Ordinary turnover, as a fraction (0.05 means 5%)",
         },
         "adjust": {
             "enum": ("none", "qfq", "hfq"),
@@ -50,14 +50,18 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         "circ_mv": {"unit": "10k_CNY", "currency": CNY, "description": "Circulating market cap in 万元"},
         "total_mv": {"unit": "10k_CNY", "currency": CNY, "description": "Total market cap in 万元"},
         "total_share": {"unit": "10k_shares", "description": "Total shares outstanding in 万股"},
-        "circulating_shares": {"unit": "10k_shares", "description": "Circulating shares in 万股"},
+        "circulating_shares_10k": {
+            "unit": "10k_shares",
+            "description": "Circulating shares in 万股",
+            "aliases": ("circulating_shares",),
+        },
         "free_share": {"unit": "10k_shares", "description": "Free-float shares in 万股"},
         "pb": {"unit": "ratio", "description": "Price / book"},
     },
     "stock_valuation": {
         "symbol": {"description": "Exchange-local instrument code as published by the source"},
         "date": {"description": "Valuation as of this trading day"},
-        "pub_date": {"description": "When the source made this valuation observable"},
+        "pub_date": {"description": "End-of-day valuation date, not a source publication timestamp"},
         "pe_ratio": {"unit": "ratio", "description": "Price / earnings, static"},
         "pe_ttm": {"unit": "ratio", "description": "Price / trailing twelve month earnings"},
         "pb_ratio": {"unit": "ratio", "description": "Price / book"},
@@ -232,6 +236,9 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
     "etf_list": {
         "delist_date": {"description": "Exchange delisting date if provided, distinct from maturity"},
     },
+    "audit_opinion": {
+        "announce_date": {"aliases": ("ann_date",), "description": "Audit disclosure date"},
+    },
     "analyst_forecast": {
         "report_date": {"description": "FullA observation date, not an analyst publication time"},
         "forecast_year": {"description": "Fiscal year to which the EPS estimate applies"},
@@ -316,13 +323,15 @@ RESTATABLE = frozenset(
     {
         "financial_income", "financial_balance", "financial_cashflow", "finance_indicators",
         "income_detailed", "balance_detailed", "cashflow_detailed",
-        "fina_indicator", "performance_forecast", "analyst_forecast", "analyst_report",
+        "fina_indicator", "performance_forecast", "analyst_report", "goodwill",
         "stock_valuation", "stock_pledge_detail",
     }
 )
 
 # Datasets where a knowledge_time is meaningful but revisions are not expected.
-PIT_OPTIONAL = frozenset({"stock_announcement", "stock_news", "financial_news", "news_event"})
+# Analyst estimates are dated observations, without source publication timestamps.
+# They must never be backdated to the fiscal period of the estimate.
+PIT_OPTIONAL = frozenset({"analyst_forecast"})
 
 QUALITY_OVERRIDES: dict[str, QualityPolicy] = {
     # A trading day either has the whole market or it is not publishable.
@@ -344,7 +353,10 @@ def apply_overlay(contract: DatasetContract) -> DatasetContract:
 
     available = next((c for c in AVAILABLE_AT_CANDIDATES if c in names), None)
     business = contract.time_semantics.business_time_field
-    if available and available == business:
+    if contract.name in PIT_OPTIONAL:
+        business = None
+        available = "report_date"
+    elif available and available == business:
         # A single column cannot be both the business period and the moment it
         # became knowable; treating it as both is how look-ahead creeps in.
         available = None
@@ -359,8 +371,13 @@ def apply_overlay(contract: DatasetContract) -> DatasetContract:
 
     time_semantics = replace(
         contract.time_semantics,
+        # Event windows are indexed by the disclosure date itself. Retain
+        # availability as well so knowledge_time still bounds visible events.
+        business_time_field=business,
         available_at_field=available,
-        published_at_field=contract.time_semantics.published_at_field or available,
+        published_at_field=None if contract.name in PIT_OPTIONAL else (
+            contract.time_semantics.published_at_field or available
+        ),
         pit_policy=policy,
     )
     quality = QUALITY_OVERRIDES.get(contract.name, contract.quality_policy)

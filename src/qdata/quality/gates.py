@@ -41,23 +41,21 @@ def contract_gate(
     required: tuple[str, ...],
     primary_key: tuple[str, ...] | None,
     source_duplicates: dict[str, int] | None = None,
+    nullable_pk_cols: tuple[str, ...] = (),
     allow_empty: bool = False,
     table: str | None = None,
 ) -> GateResult:
     """Field presence, non-empty guard, key uniqueness, and optional value-sanity SSoT."""
     empty_reason = ["empty frame (0 rows)"] if (frame.empty and not allow_empty) else []
-    missing = [c for c in required if c not in frame.columns or frame[c].isna().any()]
+    nullable = set(nullable_pk_cols).intersection(primary_key or ())
+    missing = [c for c in required if c not in frame.columns or (c not in nullable and frame[c].isna().any())]
     missing_pk = [c for c in (primary_key or ()) if c not in frame.columns]
     null_pk = (
-        [c for c in (primary_key or ()) if c in frame.columns and frame[c].isna().any()]
+        [c for c in (primary_key or ()) if c not in nullable and c in frame.columns and frame[c].isna().any()]
         if primary_key
         else []
     )
-    duplicate = (
-        int(frame.duplicated(list(primary_key)).sum())
-        if primary_key and not missing_pk
-        else 0
-    )
+    duplicate = int(frame.duplicated(list(primary_key)).sum()) if primary_key and not missing_pk else 0
     value_reasons: list[str] = []
     if table and not frame.empty:
         for vi in check_frame_value_sanity(table, frame, allow_empty=allow_empty):
@@ -87,12 +85,14 @@ def contract_gate(
     )
 
 
-def dataset_gate(frame: pd.DataFrame, *, partition_field: str | None = None) -> GateResult:
+def dataset_gate(
+    frame: pd.DataFrame, *, partition_field: str | None = None, allow_null_partition: bool = False
+) -> GateResult:
     reasons = []
     if partition_field:
         if partition_field not in frame.columns:
             reasons.append(f"missing partition column: {partition_field}")
-        elif frame[partition_field].isna().any():
+        elif not allow_null_partition and frame[partition_field].isna().any():
             reasons.append("null partition values")
     return GateResult("dataset", not reasons, {"rows": len(frame)}, tuple(reasons))
 

@@ -14,6 +14,7 @@ import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -27,7 +28,8 @@ from qdata.providers.macro import (
 from qdata.providers.spi import ProviderRequest
 from qdata.providers.tencent import TencentQuoteProvider
 from qdata.providers.tushare_etf import TushareETFProvider
-from qdata.time_utils import shanghai_today
+from qdata.storage._lock import FileLock
+from qdata.time_utils import parse_date_series, parse_shanghai_series, shanghai_today
 
 BUNDLE_SCHEMA_VERSION = "etf_data_bundle_manifest/1.0"
 EXPORTER_RELEASE = "qdata.export.etf_bundle@1.0.0"
@@ -134,6 +136,28 @@ def _conservative_t1_open_known_at(dates: pd.Series) -> pd.Series:
     )
 
 
+def _nav_frame(source: pd.DataFrame) -> pd.DataFrame:
+    days = parse_date_series(source["date"], errors="raise")
+    announced = parse_date_series(source.reindex(columns=["ann_date"]).ann_date, errors="raise")
+    basis = announced.where(announced.ge(days), days)
+    return pd.DataFrame({
+        "trade_date": days.dt.strftime("%Y-%m-%d"),
+        "security_code": source["fund_code"].astype(str),
+        "nav": pd.to_numeric(source["nav"], errors="coerce"),
+        "iopv": pd.to_numeric(source.get("iopv"), errors="coerce"),
+        "known_at": _conservative_t1_open_known_at(basis),
+    })
+
+
+def _nav_floor(frame: pd.DataFrame) -> pd.DataFrame:
+    """Correct legacy T-close stamps without moving a later disclosure earlier."""
+    floor = _conservative_t1_open_known_at(frame["trade_date"])
+    if "known_at" in frame:
+        original = parse_shanghai_series(frame["known_at"], errors="raise").dt.tz_localize("Asia/Shanghai")
+        floor = original.where(original > floor, floor)
+    return frame.assign(known_at=floor)
+
+
 def _t_close_known_at(dates: pd.Series) -> pd.Series:
     """Stamp T 15:00:00+08:00 close availability on daily market bars."""
     ts = pd.to_datetime(dates, errors="coerce")
@@ -145,7 +169,7 @@ def _t_close_known_at(dates: pd.Series) -> pd.Series:
 def _table_entry(root: Path, logical_name: str, path: Path, frame: pd.DataFrame) -> dict[str, Any]:
     return {
         "logical_name": logical_name,
-        "relative_path": str(path.relative_to(root)),
+        "relative_path": path.relative_to(root).as_posix(),
         "row_count": len(frame),
         "columns": [str(c) for c in frame.columns],
         "file_sha256": _file_sha256(path),
@@ -228,7 +252,10 @@ def verify_etf_bundle_manifest(
     if not manifest_path.exists():
         return {"ok": False, "status": "BLOCK", "issues": ["missing_bundle_manifest"]}
 
-    data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return {"ok": False, "status": "BLOCK", "issues": ["invalid_bundle_manifest"]}
     if not isinstance(data, dict) or data.get("schema_version") != BUNDLE_SCHEMA_VERSION:
         issues.append("unsupported_bundle_manifest_schema")
         data = data if isinstance(data, dict) else {}
@@ -239,22 +266,44 @@ def verify_etf_bundle_manifest(
         issues.append("manifest_tables_invalid")
     else:
         for item in raw_tables:
-            if isinstance(item, dict) and isinstance(item.get("logical_name"), str):
-                entries[item["logical_name"]] = item
+            if not isinstance(item, dict) or not isinstance(item.get("logical_name"), str):
+                issues.append("invalid_table_entry")
+                continue
+            stem = item["logical_name"]
+            if stem in entries:
+                issues.append(f"duplicate_table_entry:{stem}")
+            entries[stem] = item
 
     for core in CORE_TABLES:
         if core not in entries:
             issues.append(f"missing_core_table:{core}")
 
     for stem, meta in entries.items():
-        rel = meta.get("relative_path") or f"{stem}.parquet"
+        rel = meta.get("relative_path")
+        # Every consumer reads the flat logical name. Do not allow the
+        # digest of a different file to vouch for that table.
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*", stem) or rel != f"{stem}.parquet":
+            issues.append(f"unsafe_table_path:{stem}")
+            continue
         pq = bundle_root / rel
-        if not pq.exists():
+        if pq.is_symlink():
+            issues.append(f"unsafe_table_path:{stem}")
+            continue
+        if not pq.is_file():
             issues.append(f"missing_table_file:{stem}")
             continue
         expected_sha = meta.get("file_sha256")
-        if expected_sha and _file_sha256(pq) != expected_sha:
-            issues.append(f"sha256_mismatch:{stem}")
+        if not isinstance(expected_sha, str) or not re.fullmatch("[a-fA-F0-9]{64}", expected_sha):
+            issues.append(f"invalid_sha256:{stem}")
+            continue
+        try:
+            if _file_sha256(pq) != expected_sha.lower():
+                issues.append(f"sha256_mismatch:{stem}")
+        except OSError:
+            issues.append(f"unreadable_table_file:{stem}")
+    for stem in OPTIONAL_TABLES:
+        if stem not in entries and (bundle_root / f"{stem}.parquet").exists():
+            issues.append(f"unlisted_table_file:{stem}")
 
     ok = len(issues) == 0
     return {
@@ -310,10 +359,10 @@ def _sanitize_ohlcv(out: pd.DataFrame) -> pd.DataFrame:
         & (out["high"] >= out["low"])
     )
     out = out[mask].copy()
-    out["volume"] = out["volume"].fillna(0.0).clip(lower=0.0)
-    out["amount"] = out["amount"].fillna(0.0).clip(lower=0.0)
+    out["volume"] = out["volume"].where(out["volume"] >= 0)
+    out["amount"] = out["amount"].where(out["amount"] >= 0)
     if "adj_factor" in out.columns:
-        out["adj_factor"] = out["adj_factor"].where(out["adj_factor"] > 0, 1.0).fillna(1.0)
+        out["adj_factor"] = out["adj_factor"].where(out["adj_factor"] > 0)
     return out
 
 
@@ -368,7 +417,7 @@ def _fetch_etf_with_failover(
             "close": pd.to_numeric(df["close"], errors="coerce"),
             "volume": pd.to_numeric(df["volume"], errors="coerce"),
             "amount": pd.to_numeric(df["amount"], errors="coerce"),
-            "adj_factor": pd.to_numeric(df.get("adj_factor", 1.0), errors="coerce").fillna(1.0),
+            "adj_factor": pd.to_numeric(df.reindex(columns=["adj_factor"]).adj_factor, errors="coerce"),
         }
     )
     out = _sanitize_ohlcv(out)
@@ -523,16 +572,7 @@ def export_etf_pit_bundle(
             )
         )
         if not nav_resp.error and nav_resp.data is not None and not nav_resp.data.empty:
-            ndf = nav_resp.data
-            nav_out = pd.DataFrame(
-                {
-                    "trade_date": pd.to_datetime(ndf["date"]).dt.strftime("%Y-%m-%d"),
-                    "security_code": ndf["fund_code"].astype(str),
-                    "nav": pd.to_numeric(ndf["nav"], errors="coerce"),
-                    "iopv": pd.to_numeric(ndf.get("iopv"), errors="coerce"),
-                }
-            )
-            nav_out["known_at"] = _t_close_known_at(nav_out["trade_date"])
+            nav_out = _nav_frame(nav_resp.data)
             _write_parquet_atomic(nav_out, out_root / "nav_iopv.parquet")
 
     write_etf_bundle_manifest(
@@ -579,16 +619,35 @@ def _merge_preserving_known_at(
     if "trade_date" in new_c.columns:
         new_c["trade_date"] = pd.to_datetime(new_c["trade_date"]).dt.strftime("%Y-%m-%d")
     if "known_at" in old_c.columns and "known_at" in new_c.columns:
-        prior = old_c[[*keys, "known_at"]].drop_duplicates(subset=keys, keep="last")
-        new_c = new_c.merge(
-            prior.rename(columns={"known_at": "_prior_known_at"}), on=keys, how="left"
+        for frame in (old_c, new_c):
+            frame["known_at"] = parse_shanghai_series(frame["known_at"], errors="raise").dt.tz_localize(
+                "Asia/Shanghai"
+            )
+        compare_shares = "fd_share" in old_c and "fd_share" in new_c
+        prior = old_c[[*keys, "known_at", *(["fd_share"] if compare_shares else [])]].drop_duplicates(
+            subset=keys, keep="last"
         )
-        has_prior = new_c["_prior_known_at"].notna()
-        if has_prior.any():
-            new_c["known_at"] = new_c["_prior_known_at"].where(has_prior, new_c["known_at"])
+        new_c = new_c.merge(
+            prior.rename(columns={"known_at": "_prior_known_at", "fd_share": "_prior_shares"}),
+            on=keys, how="left"
+        )
+        prior_times = new_c["_prior_known_at"]
+        # When a late disclosure changes the merged row, no part of that
+        # observation may be timestamped earlier than the later receipt.
+        use_prior = prior_times.notna() & (
+            new_c["known_at"].isna() | prior_times.gt(new_c["known_at"])
+        )
+        if compare_shares:
+            # A repeat sample is not a new first observation.
+            use_prior |= prior_times.notna() & new_c["fd_share"].eq(new_c.pop("_prior_shares"))
+        new_c["known_at"] = prior_times.where(use_prior, new_c["known_at"])
         new_c = new_c.drop(columns=["_prior_known_at"])
-    merged = pd.concat([old_c, new_c], ignore_index=True)
-    return merged.drop_duplicates(subset=keys, keep="last").sort_values(keys).reset_index(drop=True)
+    # Partial feeds such as us_tycr only supply a subset of the yield curve.
+    prior_rows = old_c.drop_duplicates(subset=keys, keep="last").set_index(keys)
+    incoming = new_c.drop_duplicates(subset=keys, keep="last").set_index(keys)
+    merged = incoming.combine_first(prior_rows)
+    columns = list(dict.fromkeys([*old_c.columns, *new_c.columns]))
+    return merged.reset_index()[columns].sort_values(keys).reset_index(drop=True)
 
 
 def update_etf_pit_bundle(
@@ -607,9 +666,45 @@ def update_etf_pit_bundle(
     """Incrementally update an ETF PIT bundle, refreshing ETF + index/benchmark bars."""
     prev_dir = Path(previous)
     target_d = _parse_date(target_date)
-    dest_dir = Path(output_root) / f"bundle_{target_d.isoformat()}"
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(output_root)
+    root.mkdir(parents=True, exist_ok=True)
+    if (prev_dir / "bundle_manifest.yaml").exists() and not verify_etf_bundle_manifest(prev_dir)["ok"]:
+        raise ValueError("Invalid source ETF bundle manifest")
+    with tempfile.TemporaryDirectory(prefix=".etf-", dir=root) as work:
+        stage = Path(work) / "candidate"
+        stage.mkdir()
+        _stage_update(prev_dir, stage, target_d, lookback_days, backfill_start, price_basis,
+                      skip_nav, tencent_provider, eastmoney_provider)
+        # Existing directories are immutable. A same-day reissue gets a
+        # distinct name, so readers never observe an absent or partial tree.
+        with FileLock(root / ".etf-update.lock", allowed_base=root):
+            dest = root / f"bundle_{target_d.isoformat()}"
+            if dest.exists() or dest.is_symlink():
+                dest = root / f"{dest.name}_{uuid4().hex}"
+            write_etf_bundle_manifest(stage, bundle_id=dest.name, price_basis=price_basis)
+            if not verify_etf_bundle_manifest(stage)["ok"]:
+                raise ValueError("ETF candidate failed manifest verification")
+            os.replace(stage, dest)
+            if pointer is not None:
+                try:
+                    _write_pointer_no_regress(Path(pointer), dest)
+                except Exception:
+                    os.replace(dest, stage)
+                    raise
+            return dest
 
+
+def _stage_update(
+    prev_dir: Path,
+    dest_dir: Path,
+    target_d: date,
+    lookback_days: int,
+    backfill_start: str | date | None,
+    price_basis: str,
+    skip_nav: bool,
+    tencent_provider: TencentQuoteProvider | None,
+    eastmoney_provider: EastMoneyMarketProvider | None,
+) -> None:
     old_master = pd.read_parquet(prev_dir / "instrument_master.parquet")
     old_market = pd.read_parquet(prev_dir / "etf_market_daily.parquet")
     symbols = sorted(old_master["security_code"].astype(str).unique().tolist())
@@ -662,7 +757,10 @@ def update_etf_pit_bundle(
         prev_pq = prev_dir / f"{stem}.parquet"
         dest_pq = dest_dir / f"{stem}.parquet"
         if prev_pq.exists() and not dest_pq.exists():
-            _copy_file_atomic(prev_pq, dest_pq)
+            if stem == "nav_iopv":
+                _write_parquet_atomic(_nav_floor(pd.read_parquet(prev_pq)), dest_pq)
+            else:
+                _copy_file_atomic(prev_pq, dest_pq)
 
     if not skip_nav:
         nav_resp = em.fetch(
@@ -674,16 +772,7 @@ def update_etf_pit_bundle(
             )
         )
         if not nav_resp.error and nav_resp.data is not None and not nav_resp.data.empty:
-            ndf = nav_resp.data
-            new_nav = pd.DataFrame(
-                {
-                    "trade_date": pd.to_datetime(ndf["date"]).dt.strftime("%Y-%m-%d"),
-                    "security_code": ndf["fund_code"].astype(str),
-                    "nav": pd.to_numeric(ndf["nav"], errors="coerce"),
-                    "iopv": pd.to_numeric(ndf.get("iopv"), errors="coerce"),
-                }
-            )
-            new_nav["known_at"] = _t_close_known_at(new_nav["trade_date"])
+            new_nav = _nav_frame(nav_resp.data)
             nav_path = dest_dir / "nav_iopv.parquet"
             if nav_path.exists():
                 old_nav = pd.read_parquet(nav_path)
@@ -691,16 +780,6 @@ def update_etf_pit_bundle(
                     old_nav, new_nav, keys=["trade_date", "security_code"]
                 )
             _write_parquet_atomic(new_nav, nav_path)
-
-    write_etf_bundle_manifest(
-        dest_dir,
-        source_provider="qdata",
-        source_version="1.0.0",
-        price_basis=price_basis,
-    )
-    if pointer is not None:
-        _write_pointer_no_regress(Path(pointer), dest_dir)
-    return dest_dir
 
 
 def sync_macro_datasets_to_bundle(
@@ -821,7 +900,7 @@ def sync_orthogonal_datasets_to_bundle(
     token: str | None = None,
     skip_options: bool = False,
     include_macro: bool = False,
-    max_option_days: int = 40,
+    max_option_days: int = 0,
     refresh_manifest: bool = True,
     tushare_provider: TushareETFProvider | None = None,
 ) -> dict[str, int]:
@@ -862,7 +941,13 @@ def sync_orthogonal_datasets_to_bundle(
                     "fd_share": pd.to_numeric(sdf["fd_share"], errors="coerce"),
                 }
             )
-            out_sf["known_at"] = _conservative_t1_open_known_at(out_sf["trade_date"])
+            available = parse_date_series(sdf.reindex(columns=["available_at"]).available_at)
+            announced = parse_date_series(sdf.reindex(columns=["ann_date"]).ann_date)
+            # Missing source announcement: never backdate a historical pull.
+            basis = available.fillna(announced).fillna(pd.Timestamp(shanghai_today()) + pd.Timedelta(days=1))
+            floor = _conservative_t1_open_known_at(out_sf["trade_date"])
+            receipt = (basis + pd.Timedelta(hours=8)).dt.tz_localize("Asia/Shanghai")
+            out_sf["known_at"] = receipt.where(receipt > floor, floor)
             sf_path = root / "etf_share_flow.parquet"
             if sf_path.exists():
                 out_sf = _merge_preserving_known_at(
@@ -940,6 +1025,8 @@ def sync_orthogonal_datasets_to_bundle(
                     "trade_date": pd.to_datetime(bdf["date"]).dt.strftime("%Y-%m-%d"),
                     "cn_10y": pd.to_numeric(bdf.get("yield_cn_10y"), errors="coerce"),
                     "us_10y": pd.to_numeric(bdf.get("yield_us_10y"), errors="coerce"),
+                    "cn_2y": pd.to_numeric(bdf.get("yield_cn_2y"), errors="coerce"),
+                    "us_2y": pd.to_numeric(bdf.get("yield_us_2y"), errors="coerce"),
                 }
             ).dropna(subset=["trade_date"])
             out_by["known_at"] = _conservative_t1_open_known_at(out_by["trade_date"])
@@ -997,6 +1084,8 @@ def build_historical_pit_bundle(source: str | Path, destination: str | Path) -> 
         if pq.stem == "etf_market_daily" and "trade_date" in df.columns:
             df = df.copy()
             df["known_at"] = _t_close_known_at(df["trade_date"])
+        if pq.stem == "nav_iopv":
+            df = _nav_floor(df)
         _write_parquet_atomic(df, dst_dir / pq.name)
 
     write_etf_bundle_manifest(

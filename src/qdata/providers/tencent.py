@@ -239,10 +239,7 @@ def parse_tencent_kline_bars(
     key = {"none": "day", "": "day", "qfq": "qfqday", "hfq": "hfqday"}.get(adjust, "day")
     bars = node.get(key)
     if not isinstance(bars, list):
-        if key != "day":
-            bars = node.get("day") or []
-        else:
-            return []
+        return []
     out: list[dict[str, Any]] = []
     for bar in bars:
         if not isinstance(bar, (list, tuple)) or len(bar) < 6:
@@ -260,7 +257,6 @@ def parse_tencent_kline_bars(
             continue
         assert o is not None and c is not None and h is not None and lo is not None
         vol_shares = round(vol_lots * 100.0, 2) if vol_lots is not None else None
-        amt = round(vol_shares * c, 2) if vol_shares is not None else None
         out.append(
             {
                 "date": d,
@@ -269,7 +265,7 @@ def parse_tencent_kline_bars(
                 "low": lo,
                 "close": c,
                 "volume": vol_shares,
-                "amount": amt,
+                "amount": None,  # OHLCV does not include traded turnover
             }
         )
     return out
@@ -372,6 +368,7 @@ class TencentQuoteProvider(Provider):
                     metadata=meta,
                 )
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=pd.DataFrame(rows),
             raw="\n".join(raw_chunks),
             status_code=last_status or 200,
@@ -434,6 +431,7 @@ class TencentQuoteProvider(Provider):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=df,
             raw=b"\n".join(raw_chunks),
             status_code=last_status or 200,
@@ -503,7 +501,7 @@ class TencentQuoteProvider(Provider):
                     if adjust == "raw_with_adj_factor" and hfq_c is not None and raw_c and raw_c > 0:
                         rec["adj_factor"] = round(hfq_c / raw_c, 8)
                     else:
-                        rec["adj_factor"] = 1.0
+                        rec["adj_factor"] = None
                 rows.append(rec)
 
         meta: dict[str, Any] = {"endpoint": "ifzq_kline", "count": len(rows), "adjust": adjust}
@@ -517,6 +515,7 @@ class TencentQuoteProvider(Provider):
                     metadata=meta,
                 )
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=pd.DataFrame(rows),
             status_code=last_status or 200,
             metadata=meta,

@@ -84,7 +84,7 @@ def test_backfill_preserves_old_keys_and_skips_satisfied_sessions(tmp_path):
     assert data.turnover_rate.tolist() == [0.8] * 4 + [0.05, 0.01, 0.005, 0.05, 0.01]
     assert data.turnover_rate_f.tolist() == [0.9] * 4 + [0.07, 0.025, 0.015, 0.07, 0.025]
     assert data.circ_mv.tolist() == [101] * 4 + [200, 300, 100, 200, 300]
-    assert data.circulating_shares.dropna().tolist() == [80] * 5
+    assert data.circulating_shares_10k.dropna().tolist() == [80] * 5
     calls.clear()
     repeat = _run(source, fetch)
     assert calls == [] and repeat["added_rows"] == 0

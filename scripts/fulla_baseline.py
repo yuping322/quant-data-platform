@@ -21,11 +21,11 @@ def inventory():
     policy = json.loads(Path(__file__).with_name("fulla_policy.json").read_text())
     if set(policy) != {t.name for t in DEFAULT_CONTRACTS.list()}:
         raise ValueError("Missing or obsolete FullA policy")
-    for name, (batch, priority, cadence) in policy.items():
+    for name, (batch, cadence) in policy.items():
         table = report["tables"].setdefault(name, {"required": [], "optional": []})
         table.update(
             batch=batch,
-            priority=priority,
+            priority=DEFAULT_CONTRACTS.get(name).metadata["legacy_priority"],
             target_cadence=cadence,
             fields=list(DEFAULT_CONTRACTS.get(name).field_names),
         )

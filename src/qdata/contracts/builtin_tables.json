@@ -37,7 +37,7 @@
       "symbol",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_ah_premium",
@@ -58,9 +58,10 @@
     },
     "primary_key": [
       "symbol",
-      "report_date"
+      "report_date",
+      "forecast_year"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_analyst_forecast",
@@ -85,7 +86,7 @@
       "pub_date",
       "broker"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_analyst_report",
@@ -100,7 +101,6 @@
       "symbol": "string",
       "report_date": "date",
       "announce_date": "date",
-      "ann_date": "date",
       "auditor": "string",
       "opinion_type": "string",
       "_source": "string"
@@ -109,7 +109,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_audit_opinion",
@@ -161,7 +161,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_balance_detailed",
@@ -186,7 +186,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_block_deal_summary",
@@ -249,7 +249,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_bond_yield",
@@ -273,7 +273,7 @@
       "broker",
       "symbol"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "monthly",
     "provider_method": "get_broker_recommend",
@@ -299,7 +299,7 @@
       "date",
       "time"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_call_auction",
@@ -338,7 +338,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_cashflow_detailed",
@@ -367,7 +367,7 @@
       "symbol",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_chip_distribution",
@@ -393,7 +393,7 @@
       "symbol",
       "date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_commodity_futures_daily",
@@ -416,7 +416,7 @@
       "concept_code",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_concept_list",
@@ -438,7 +438,7 @@
       "symbol",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_concept_constituents",
@@ -515,7 +515,7 @@
       "bond_code",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_convert_bond_list",
@@ -579,7 +579,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_currency_exchange_rate",
@@ -604,7 +604,7 @@
       "turnover_rate_f": "float64",
       "volume_ratio": "float64",
       "total_share": "float64",
-      "circulating_shares": "float64",
+      "circulating_shares_10k": "float64",
       "free_share": "float64",
       "_source": "string"
     },
@@ -657,7 +657,7 @@
       "symbol",
       "ex_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_dividend",
@@ -685,7 +685,7 @@
       "symbol",
       "ex_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "event",
     "frequency": "none",
     "provider_method": "get_dividend_detail",
@@ -732,15 +732,19 @@
       "sell_amount": "float64",
       "net_amount": "float64",
       "type": "string",
-      "_source": "string"
+      "_source": "string",
+      "reason": "string",
+      "rank": "int64"
     },
     "primary_key": [
       "date",
       "symbol",
       "broker",
-      "type"
+      "type",
+      "reason",
+      "rank"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_dragon_tiger_summary",
@@ -765,7 +769,7 @@
       "country",
       "event"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_eco_calendar",
@@ -786,14 +790,18 @@
       "total_pledge_ratio": "float64",
       "is_release": "string",
       "release_date": "date",
-      "_source": "string"
+      "_source": "string",
+      "rank": "int64",
+      "end_date": "date",
+      "start_date": "date"
     },
     "primary_key": [
       "symbol",
       "announce_date",
-      "pledgor"
+      "pledgor",
+      "rank"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_equity_pledge",
@@ -871,7 +879,7 @@
       "etf_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": null,
@@ -901,7 +909,7 @@
       "underlying_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": null,
@@ -917,13 +925,14 @@
       "date": "date",
       "fd_share": "float64",
       "ann_date": "date",
-      "_source": "string"
+      "_source": "string",
+      "available_at": "date"
     },
     "primary_key": [
       "etf_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": null,
@@ -1020,7 +1029,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_finance_indicators",
@@ -1085,7 +1094,8 @@
       "other_non_current_assets": "float64",
       "other_current_liabilities": "float64",
       "other_non_current_liabilities": "float64",
-      "_source": "string"
+      "_source": "string",
+      "goodwill_impairment": "float64"
     },
     "primary_key": [
       "symbol",
@@ -1215,7 +1225,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "monthly",
     "provider_method": "get_foreign_trade",
@@ -1242,7 +1252,7 @@
       "fund_code",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_fund_list",
@@ -1267,7 +1277,7 @@
       "fund_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_fund_nav",
@@ -1292,7 +1302,7 @@
       "date",
       "symbol"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "quarterly",
     "provider_method": "get_fund_portfolio",
@@ -1334,7 +1344,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_gold_price",
@@ -1351,13 +1361,14 @@
       "goodwill": "float64",
       "goodwill_impairment": "float64",
       "net_profit": "float64",
-      "_source": "string"
+      "_source": "string",
+      "pub_date": "date"
     },
     "primary_key": [
       "symbol",
       "report_date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_goodwill_data",
@@ -1403,7 +1414,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_income_detailed",
@@ -1425,7 +1436,7 @@
       "date",
       "symbol"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "snapshot",
     "frequency": "none",
     "provider_method": "get_index_components",
@@ -1506,7 +1517,7 @@
       "time",
       "freq"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_index_minute",
@@ -1532,7 +1543,7 @@
       "index_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "monthly",
     "provider_method": "get_index_monthly",
@@ -1587,7 +1598,7 @@
       "index_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_index_valuation",
@@ -1613,7 +1624,7 @@
       "index_code",
       "date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "weekly",
     "provider_method": "get_index_weekly",
@@ -1636,7 +1647,7 @@
       "date",
       "symbol"
     ],
-    "priority": "P1",
+    "priority": "P0",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_index_weight",
@@ -1747,7 +1758,7 @@
       "trade_date",
       "trader_name"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_insider_trade",
@@ -1766,7 +1777,8 @@
       "holding_shares": "float64",
       "holding_ratio": "float64",
       "change": "float64",
-      "_source": "string"
+      "_source": "string",
+      "ann_date": "date"
     },
     "primary_key": [
       "symbol",
@@ -1797,7 +1809,7 @@
       "survey_date",
       "institution"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_institutional_research",
@@ -1849,7 +1861,7 @@
       "date",
       "symbol"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_limit_down_pool",
@@ -1871,7 +1883,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_limit_stats",
@@ -1901,7 +1913,7 @@
       "symbol",
       "pool_type"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_limit_up_pool",
@@ -1923,7 +1935,7 @@
       "lof_code",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_lof_list",
@@ -1987,7 +1999,7 @@
       "date",
       "indicator"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_macro_series",
@@ -2013,7 +2025,7 @@
       "announce_date",
       "contract_name"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_major_contract",
@@ -2098,7 +2110,7 @@
       "symbol",
       "date"
     ],
-    "priority": "P1",
+    "priority": "P0",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_money_flow",
@@ -2170,7 +2182,7 @@
     "primary_key": [
       "content_hash"
     ],
-    "priority": "P1",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": null,
@@ -2216,7 +2228,7 @@
       "source_id",
       "fetch_date"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_news_sources",
@@ -2263,7 +2275,7 @@
     "primary_key": [
       "date"
     ],
-    "priority": "P1",
+    "priority": "P0",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_north_money",
@@ -2376,7 +2388,7 @@
       "announce_date",
       "period"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_performance_express",
@@ -2403,7 +2415,7 @@
       "announce_date",
       "period"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_performance_forecast",
@@ -2463,13 +2475,15 @@
       "price_low": "float64",
       "price_high": "float64",
       "status": "string",
-      "_source": "string"
+      "_source": "string",
+      "end_date": "date"
     },
     "primary_key": [
       "symbol",
-      "announce_date"
+      "announce_date",
+      "status"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_repurchase_data",
@@ -2492,7 +2506,7 @@
       "symbol",
       "release_date"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_restricted_release",
@@ -2513,7 +2527,9 @@
       "cost": "float64",
       "profit": "float64",
       "profit_ratio": "float64",
-      "_source": "string"
+      "_source": "string",
+      "ann_date": "date",
+      "available_at": "date"
     },
     "primary_key": [
       "symbol",
@@ -2569,7 +2585,7 @@
       "symbol",
       "report_date"
     ],
-    "priority": "P2",
+    "priority": "P0",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_shareholder_data",
@@ -2590,19 +2606,24 @@
       "after_shares": "float64",
       "avg_price": "float64",
       "direction": "string",
-      "_source": "string"
+      "_source": "string",
+      "rank": "int64"
     },
     "primary_key": [
       "symbol",
       "announce_date",
-      "shareholder"
+      "shareholder",
+      "direction",
+      "rank"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_shareholder_changes",
     "universe": "stocks",
-    "nullable_pk_cols": []
+    "nullable_pk_cols": [
+      "direction"
+    ]
   },
   {
     "name": "shibor_rate",
@@ -2710,9 +2731,10 @@
     "primary_key": [
       "symbol",
       "announce_date",
-      "title"
+      "title",
+      "url"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_stock_announcement",
@@ -2769,7 +2791,7 @@
       "symbol",
       "date"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_stock_hot_rank",
@@ -2824,7 +2846,7 @@
       "time",
       "freq"
     ],
-    "priority": "P0",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_stock_minute",
@@ -2853,7 +2875,7 @@
       "date",
       "adjust"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "monthly",
     "provider_method": "get_stock_monthly",
@@ -2878,7 +2900,7 @@
       "pub_date",
       "source_id"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "daily",
     "frequency": "daily",
     "provider_method": "get_stock_news",
@@ -2899,14 +2921,18 @@
       "total_shares_pledged": "float64",
       "total_shares": "float64",
       "is_release": "string",
-      "release_date": "date"
+      "release_date": "date",
+      "rank": "int64",
+      "end_date": "date",
+      "start_date": "date"
     },
     "primary_key": [
       "symbol",
       "announce_date",
-      "pledgor"
+      "pledgor",
+      "rank"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_pledge_detail",
@@ -2926,7 +2952,8 @@
     },
     "primary_key": [
       "symbol",
-      "date"
+      "date",
+      "suspend_type"
     ],
     "priority": "P0",
     "storage_layer": "event",
@@ -2991,7 +3018,7 @@
       "date",
       "adjust"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "daily",
     "frequency": "weekly",
     "provider_method": "get_stock_weekly",
@@ -3011,7 +3038,7 @@
     "primary_key": [
       "name"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_theme_list",
@@ -3031,7 +3058,7 @@
       "theme_name",
       "symbol"
     ],
-    "priority": "P0",
+    "priority": "P2",
     "storage_layer": "meta",
     "frequency": "none",
     "provider_method": "get_theme_basket",
@@ -3057,7 +3084,7 @@
       "report_date",
       "rank"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_top10_float_shareholders",
@@ -3085,7 +3112,7 @@
       "report_date",
       "rank"
     ],
-    "priority": "P2",
+    "priority": "P1",
     "storage_layer": "quarterly",
     "frequency": "quarterly",
     "provider_method": "get_top_shareholders",

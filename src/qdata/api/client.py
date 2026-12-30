@@ -22,7 +22,9 @@ from qdata.contracts import DEFAULT_CONTRACTS, ContractRegistry
 from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.storage import CanonicalStore, normalize_root_path
 from qdata.time_utils import _is_int_yyyymmdd, parse_date_series
-from qdata.transforms import apply_adjustment, as_of, factor_anchor
+from qdata.transforms import as_of
+from qdata.transforms.adjustment import adjustment_with_coverage
+from qdata.transforms.pit import _normalize_pit_timestamps
 
 from .coverage import CoverageResolver, missing_fields, missing_instruments
 from .models import (
@@ -37,7 +39,9 @@ from .models import (
     SnapshotNotFoundError,
     UnknownDatasetError,
     UnknownFieldError,
+    _date_only,
 )
+from .publication import snapshot_selector
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +83,7 @@ class DataClient:
         contracts: ContractRegistry | None = None,
     ):
         self.root = normalize_root_path(root)
-        self.default_snapshot = snapshot
+        self.default_snapshot = snapshot_selector(snapshot)
         self.contracts = contracts or DEFAULT_CONTRACTS
         self.catalog = Catalog(self.root, read_only=True)
         self.store = CanonicalStore(self.root, read_only=True)
@@ -181,8 +185,21 @@ class DataClient:
                 )
             )
         raw_frame = read.frame
+        # Legacy FullA column names are resolved only within this contract.
+        # Never fill an unavailable announcement from the reporting period.
+        for field in contract.fields:
+            for alias in field.aliases:
+                if alias in raw_frame and alias not in contract.field_names:
+                    if field.name not in raw_frame:
+                        raw_frame = raw_frame.rename(columns={alias: field.name})
+                    else:
+                        raw_frame[field.name] = raw_frame[field.name].fillna(raw_frame[alias])
         observed_dates = self._observed_dates(raw_frame, query, contract)
-        frame, instrument_frame = self._apply_query_with_coverage(raw_frame, query, contract)
+        aliases = (
+            self._resolve_aliases(query.instruments)
+            if query.instruments and "instrument_id" in raw_frame else {}
+        )
+        frame, instrument_frame = self._apply_query_with_coverage(raw_frame, query, contract, aliases)
 
         adjustment_algorithm = None
         if query.adjustment != "none":
@@ -197,14 +214,14 @@ class DataClient:
             sid=sid, query=query, contract=contract, frame=frame,
             present=[p["partition_value"] for p in partitions],
             requested_columns=requested_columns, unreadable=len(read.missing),
-            instrument_frame=instrument_frame,
+            instrument_frame=instrument_frame, aliases=aliases,
             observed_dates=observed_dates,
         )
         if coverage.method == "unverified" and (query.start is not None or query.end is not None):
             warnings.append(
                 DataWarning(
                     "COVERAGE_UNVERIFIED",
-                    "No trading_calendar in this snapshot; interior partition gaps were not checked",
+                    "No applicable daily calendar check for this dataset and partition range",
                 )
             )
 
@@ -234,6 +251,7 @@ class DataClient:
         needed |= set(_PIT_TIE_BREAKER_COLUMNS)
         for attr in (
             "business_time_field",
+            "event_time_field",
             "available_at_field",
             "published_at_field",
             "observed_at_field",
@@ -246,14 +264,16 @@ class DataClient:
         needed |= set(query.order_by)
         if query.adjustment != "none":
             needed |= set(contract.adjustment_policy.adjusted_fields)
-        return tuple(sorted(needed & set(contract.field_names)))
+        columns = needed & set(contract.field_names)
+        aliases = {a for f in contract.fields if f.name in columns for a in f.aliases}
+        return tuple(sorted(columns | aliases))
 
     def _apply_query(self, frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
         out, _ = self._apply_query_with_coverage(frame, query, contract)
         return out
 
     def _apply_query_with_coverage(
-        self, frame: pd.DataFrame, query: DataQuery, contract: Any
+        self, frame: pd.DataFrame, query: DataQuery, contract: Any, aliases: dict[str, str] | None = None
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Execute query predicates in provably PIT-safe order.
 
@@ -286,10 +306,11 @@ class DataClient:
             )
 
         pit_dedup = pit_active and not query.all_revisions
-        business_key = [k for k in contract.business_key if k in out.columns and k != available]
+        business_key = [k for k in contract.business_key if k in out.columns]
         pushdown_keys = set(business_key) if pit_dedup else set(out.columns)
 
-        time_field = contract.time_semantics.business_time_field
+        semantics = contract.time_semantics
+        time_field = semantics.business_time_field or semantics.event_time_field
         inst_candidates = [c for c in _INSTRUMENT_COLUMNS if c in out.columns]
         push_instruments = bool(
             query.instruments and inst_candidates and set(inst_candidates).issubset(pushdown_keys)
@@ -306,7 +327,7 @@ class DataClient:
 
         # 1. Provably safe key-only pushdown before PIT selection.
         if push_instruments:
-            out = self._filter_instruments(out, query.instruments)
+            out = self._filter_instruments(out, query.instruments, aliases)
         if push_time and not out.empty:
             out = self._filter_business_time(out, time_field, query.start, query.end)
         for condition in pre_pit_filters:
@@ -323,7 +344,7 @@ class DataClient:
 
         # 3. Any scope filters that were not provably safe to push before PIT.
         if query.instruments and not push_instruments and not out.empty:
-            out = self._filter_instruments(out, query.instruments)
+            out = self._filter_instruments(out, query.instruments, aliases)
         if (
             time_field
             and time_field in out.columns
@@ -352,7 +373,6 @@ class DataClient:
     def _filter_business_time(
         frame: pd.DataFrame, time_field: str, start: Any, end: Any
     ) -> pd.DataFrame:
-        from qdata.transforms.pit import _normalize_pit_timestamps
 
         out = frame
         if start is not None and not out.empty:
@@ -360,7 +380,10 @@ class DataClient:
             out = out.loc[(values >= start_ts).fillna(False)]
         if end is not None and not out.empty:
             values, end_ts = _normalize_pit_timestamps(out[time_field], end)
-            out = out.loc[(values <= end_ts).fillna(False)]
+            # A date denotes the entire Shanghai day, including subsecond
+            # observations. An explicit timestamp remains an exact bound.
+            within = values < end_ts + pd.Timedelta(days=1) if _date_only(end) else values <= end_ts
+            out = out.loc[within.fillna(False)]
         return out
 
     def _apply_pit(self, frame: pd.DataFrame, query: DataQuery, contract: Any) -> pd.DataFrame:
@@ -374,6 +397,13 @@ class DataClient:
                 f"{query.dataset} requires {available!r} for point-in-time reads but the "
                 "published partitions do not contain it"
             )
+        if query.dataset == "stock_valuation":
+            # Date-only queries represent the completed day. An explicit
+            # timestamp must not see end-of-day valuations before the close.
+            value = query.knowledge_time
+            if not _date_only(value):
+                values, cutoff = _normalize_pit_timestamps(frame[available], value)
+                frame = frame.loc[values + pd.Timedelta(hours=16) <= cutoff]
         if query.dataset in SHAREHOLDER_DISCLOSURES:
             # Older imports may report a publication before the holdings were measured.
             # Retain those records for raw inspection only, never for a dated decision.
@@ -385,7 +415,7 @@ class DataClient:
             # Caller explicitly asked for all revisions known as of knowledge_time.
             return as_of(frame, query.knowledge_time, available_at=available, business_key=())
         # Keep the latest revision known at knowledge_time, one row per business key.
-        business_key = [k for k in contract.business_key if k in frame.columns and k != available]
+        business_key = [k for k in contract.business_key if k in frame.columns]
         tie_breakers: list[str] = []
         for attr in ("published_at_field", "observed_at_field", "committed_at_field"):
             col = getattr(contract.time_semantics, attr, None)
@@ -402,20 +432,23 @@ class DataClient:
             tie_breakers=tie_breakers,
         )
 
-    def _filter_instruments(self, frame: pd.DataFrame, instruments: tuple[str, ...]) -> pd.DataFrame:
+    def _filter_instruments(
+        self, frame: pd.DataFrame, instruments: tuple[str, ...], aliases: dict[str, str] | None = None
+    ) -> pd.DataFrame:
         candidates = [c for c in _INSTRUMENT_COLUMNS if c in frame.columns]
         if not candidates:
             return frame.iloc[0:0]
         wanted = {str(x) for x in instruments}
         if "instrument_id" in candidates:
-            wanted |= self._resolve_aliases(instruments)
+            mapping = aliases if aliases is not None else self._resolve_aliases(instruments)
+            wanted.update(mapping.values())
         wanted_upper = {w.upper() for w in wanted}
         mask = pd.Series(False, index=frame.index)
         for col in candidates:
             mask |= frame[col].notna() & frame[col].astype(str).str.upper().isin(wanted_upper)
         return frame.loc[mask]
 
-    def _resolve_aliases(self, instruments: tuple[str, ...]) -> set[str]:
+    def _resolve_aliases(self, instruments: tuple[str, ...]) -> dict[str, str]:
         """Map caller aliases onto canonical instrument ids, refusing ambiguity."""
         from qdata.reference import InstrumentMaster
 
@@ -423,11 +456,11 @@ class DataClient:
             master = InstrumentMaster.attach(self.catalog)
         except (FileNotFoundError, RuntimeError) as exc:
             logger.debug("InstrumentMaster unavailable for alias resolution: %s", exc)
-            return set()
-        resolved: set[str] = set()
+            return {}
+        resolved: dict[str, str] = {}
         for alias in instruments:
             try:
-                resolved.add(master.resolve(str(alias)))
+                resolved[str(alias)] = master.resolve(str(alias))
             except AmbiguousInstrumentError:
                 raise
             except KeyError:
@@ -445,25 +478,48 @@ class DataClient:
             )
         if not policy.factor_dataset:
             return frame, None, None
-        factor_parts = self.catalog.snapshot_partitions(sid, policy.factor_dataset)
-        if not factor_parts:
-            return frame, None, DataWarning(
-                "ADJ_FACTOR_MISSING",
-                f"{policy.factor_dataset} is not available in snapshot {sid}; prices are unadjusted",
-            )
-        factors = self.store.read_paths([p["path"] for p in factor_parts]).frame
+        if frame.empty:
+            return frame, None, None
         date_col = contract.time_semantics.business_time_field or "date"
-        # Anchor on the whole factor dataset in this snapshot so the adjusted
-        # series does not move when the caller changes the query window.
-        anchor_date = factor_anchor(factors, query.adjustment, date_col=date_col)
-        adjusted, anchor = apply_adjustment(
-            frame, factors, query.adjustment, date_col=date_col,
-            fields=policy.adjusted_fields, anchor_date=anchor_date,
+        # Read a snapshot-wide factor projection, even when the query selects
+        # one day and requests only close. Never splice two differently scaled
+        # factor series for the same instrument.
+        factors = pd.DataFrame()
+        unreadable = 0
+        if "adj_factor" in contract.field_names:
+            parts = self.catalog.snapshot_partitions(sid, query.dataset)
+            inline = self.store.read_paths(
+                [p["path"] for p in parts],
+                columns=(*_INSTRUMENT_COLUMNS, date_col, "adj_factor"),
+            )
+            unreadable += len(inline.missing)
+            if "adj_factor" in inline.frame:
+                values = pd.to_numeric(inline.frame.adj_factor, errors="coerce")
+                factors = inline.frame.loc[values.gt(0) & np.isfinite(values)]
+        unresolved = set()
+        if "etf_code" in frame and "etf_code" in factors:
+            unresolved = set(frame.etf_code.dropna()) - set(factors.etf_code.dropna())
+        if factors.empty or unresolved:
+            parts = self.catalog.snapshot_partitions(sid, policy.factor_dataset)
+            external = self.store.read_paths([p["path"] for p in parts])
+            unreadable += len(external.missing)
+            if factors.empty:
+                factors = external.frame
+            elif "symbol" in external.frame:
+                extra = external.frame.loc[external.frame.symbol.isin(unresolved)]
+                if not extra.empty:
+                    factors = pd.concat(
+                        [factors, extra.rename(columns={"symbol": "etf_code"})], ignore_index=True
+                    )
+        adjusted, anchor, missing = adjustment_with_coverage(
+            frame, factors, query.adjustment, date_col=date_col, fields=policy.adjusted_fields,
         )
-        if anchor is None:
-            return frame, None, DataWarning(
-                "ADJ_FACTOR_UNUSABLE",
-                f"{policy.factor_dataset} has no usable factor column for this result",
+        if anchor is None or unreadable or missing:
+            code = "ADJ_FACTOR_MISSING" if factors.empty or missing else "ADJ_FACTOR_UNUSABLE"
+            return adjusted, None, DataWarning(
+                code,
+                "Factor coverage is incomplete; prices without usable factors are null",
+                {"instruments": missing, "unreadable_partitions": unreadable},
             )
         warning: DataWarning | None = None
         if (
@@ -504,7 +560,8 @@ class DataClient:
 
     @staticmethod
     def _observed_dates(frame: pd.DataFrame, query: DataQuery, contract: Any) -> tuple[str, ...]:
-        time_field = contract.time_semantics.business_time_field
+        semantics = contract.time_semantics
+        time_field = semantics.business_time_field or semantics.event_time_field
         if frame.empty or not time_field or time_field not in frame.columns:
             return ()
         from qdata.transforms.pit import _parse_pit_series
@@ -519,6 +576,7 @@ class DataClient:
         present: list[str], requested_columns: list[str], unreadable: int,
         instrument_frame: pd.DataFrame | None = None,
         observed_dates: tuple[str, ...] = (),
+        aliases: dict[str, str] | None = None,
     ) -> Coverage:
         partition_coverage = self._coverage.partitions(
             snapshot_id=sid, dataset=query.dataset, contract=contract,
@@ -534,7 +592,9 @@ class DataClient:
             expected_partitions=len(partition_coverage.expected) or None,
             present_partitions=len(partition_coverage.present),
             missing_partitions=partition_coverage.missing,
-            missing_instruments=missing_instruments(inst_src, query.instruments, _INSTRUMENT_COLUMNS),
+            missing_instruments=missing_instruments(
+                inst_src, query.instruments, _INSTRUMENT_COLUMNS, aliases
+            ),
             missing_fields=missing_fields(frame, tuple(requested_columns)),
             method="unverified" if unreadable else partition_coverage.method,
         )

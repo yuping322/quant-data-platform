@@ -20,14 +20,17 @@ import math
 import os
 import time
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import requests  # type: ignore[import-untyped]
 
-from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol
+from qdata.time_utils import parse_date_series, shanghai_today
+
+from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol, resolve_instruments
+from ._paging import collect_pages
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 TUSHARE_API_URL = "https://api.tushare.pro"
@@ -219,12 +222,7 @@ class TushareHTTPClient:
             "params": params or {},
             "fields": fields,
         }
-        if self._http_post is not None:
-            _, content = self._http_post(self.api_url, payload)
-            body = json.loads(content.decode("utf-8"))
-        else:
-            body = self._post_with_retry(payload)
-
+        body = self._post_with_retry(payload)
         code = body.get("code", 0)
         if code != 0:
             raise RuntimeError(f"Tushare API error ({api_name}): code={code} msg={body.get('msg')}")
@@ -237,17 +235,35 @@ class TushareHTTPClient:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                resp = requests.post(
-                    self.api_url,
-                    json=payload,
-                    headers={"User-Agent": DEFAULT_USER_AGENT},
-                    timeout=self.timeout,
+                if self._http_post is not None:
+                    status, content = self._http_post(self.api_url, payload)
+                    if status >= 400:
+                        if status in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                            time.sleep(max(self.pause, 0.25) * (attempt + 1))
+                            continue
+                        raise RuntimeError(f"Tushare HTTP status {status}")
+                    body: dict[str, Any] = json.loads(content.decode("utf-8"))
+                else:
+                    resp = requests.post(
+                        self.api_url,
+                        json=payload,
+                        headers={"User-Agent": DEFAULT_USER_AGENT},
+                        timeout=self.timeout,
+                    )
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                        time.sleep(max(self.pause, 0.25) * (attempt + 1))
+                        continue
+                    resp.raise_for_status()
+                    body = resp.json()
+                msg = str(body.get("msg", "")).lower()
+                limited = str(body.get("code")) in {"429", "-2001"} or (
+                    body.get("code") and any(
+                        hint in msg for hint in ("每分钟", "每小时", "频率", "限流", "rate limit", "too many")
+                    )
                 )
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
-                    time.sleep(max(self.pause, 0.25) * (attempt + 1))
+                if limited and attempt + 1 < self.max_retries:
+                    time.sleep(max(self.pause, 1.0) * (2**attempt))
                     continue
-                resp.raise_for_status()
-                body: dict[str, Any] = resp.json()
                 if self.pause > 0:
                     time.sleep(self.pause)
                 return body
@@ -297,14 +313,15 @@ class TushareETFProvider(Provider):
         )
 
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
         start_s = _fmt_ts_date(request.start)
         end_s = _fmt_ts_date(request.end)
         try:
             if request.dataset == "etf_share_flow":
-                df = self._fetch_etf_share_flow(request.instruments, start_s, end_s)
+                df = self._fetch_etf_share_flow(instruments, start_s, end_s)
             elif request.dataset == "etf_nav_premium":
                 df = self._fetch_etf_nav_premium(
-                    request.instruments,
+                    instruments,
                     start_s,
                     end_s,
                     existing_prices=request.parameters.get("existing_prices"),
@@ -314,16 +331,16 @@ class TushareETFProvider(Provider):
                     start_s,
                     end_s,
                     risk_free_rate=float(request.parameters.get("risk_free_rate", 0.02)),
-                    max_trade_dates=int(request.parameters.get("max_trade_dates", 40)),
+                    max_trade_dates=int(request.parameters.get("max_trade_dates", 0)),
                 )
             elif request.dataset == "etf_hist":
-                df = self._fetch_etf_hist(request.instruments, start_s, end_s)
+                df = self._fetch_etf_hist(instruments, start_s, end_s)
             elif request.dataset == "bond_yield":
                 df = self._fetch_bond_yield(start_s, end_s)
             elif request.dataset == "currency_exchange_rate":
                 df = self._fetch_fx(start_s, end_s)
             elif request.dataset == "index_valuation":
-                df = self._fetch_index_valuation(request.instruments, start_s, end_s)
+                df = self._fetch_index_valuation(instruments, start_s, end_s)
             else:
                 return ProviderResponse(
                     error=f"Unsupported dataset for TushareETFProvider: {request.dataset}"
@@ -332,11 +349,18 @@ class TushareETFProvider(Provider):
         except Exception as exc:
             return ProviderResponse(error=f"TushareETFProvider({request.dataset}) failed: {exc}")
 
+    def _pages(self, api_name: str, params: dict[str, Any]) -> pd.DataFrame:
+        return collect_pages(
+            lambda limit, offset: self._client.query(
+                api_name, params=dict(params, limit=limit, offset=offset)
+            )
+        )
+
     def _fetch_etf_share_flow(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:
         frames: list[pd.DataFrame] = []
         for sym in instruments:
             _, ts_code, _ = normalize_cn_symbol(sym)
-            raw = self._client.query(
+            raw = self._pages(
                 "fund_share",
                 params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
             )
@@ -345,12 +369,18 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "date": parse_date_series(raw["trade_date"]).dt.date,
                     "fd_share": pd.to_numeric(raw["fd_share"], errors="coerce"),
-                    "ann_date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "ann_date": parse_date_series(raw.reindex(columns=["ann_date"]).ann_date).dt.date,
                     "_source": TUSHARE_ETF_SHARE_FLOW_BINDING.source_id,
                 }
             ).dropna(subset=["date", "fd_share"])
+            # fund_share usually lacks an announcement. Do not backdate historical observations.
+            observed = pd.Timestamp(shanghai_today())
+            announced, days = parse_date_series(df.ann_date), parse_date_series(df.date)
+            if (days > observed).any() or (announced < days).any():
+                raise ValueError("Invalid share observation or disclosure date")
+            df["available_at"] = announced.fillna(observed + timedelta(days=1)).dt.date
             frames.append(df)
         if not frames:
             return pd.DataFrame(columns=["etf_code", "date", "fd_share", "ann_date", "_source"])
@@ -372,24 +402,24 @@ class TushareETFProvider(Provider):
         frames: list[pd.DataFrame] = []
         for sym in instruments:
             _, ts_code, _ = normalize_cn_symbol(sym)
-            raw = self._client.query(
+            raw = self._pages(
                 "fund_nav",
                 params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
             )
             if raw.empty:
                 continue
             date_col = "nav_date" if "nav_date" in raw.columns else "end_date"
-            ann_col = "ann_date" if "ann_date" in raw.columns else date_col
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": pd.to_datetime(raw[date_col], errors="coerce").dt.date,
+                    "date": parse_date_series(raw[date_col]).dt.date,
                     "unit_nav": pd.to_numeric(raw.get("unit_nav"), errors="coerce"),
                     "accum_nav": pd.to_numeric(raw.get("accum_nav"), errors="coerce"),
-                    "ann_date": pd.to_datetime(raw.get(ann_col), errors="coerce").dt.date,
+                    "ann_date": parse_date_series(raw.reindex(columns=["ann_date"]).ann_date).dt.date,
                 }
             ).dropna(subset=["date", "unit_nav"])
-            df["ann_date"] = df["ann_date"].fillna(df["date"])
+            if df.ann_date.isna().any() or (df.ann_date < df.date).any():
+                raise ValueError("Missing or invalid fund NAV disclosure date")
             frames.append(df)
         if not frames:
             return pd.DataFrame(
@@ -438,11 +468,11 @@ class TushareETFProvider(Provider):
         end_s: str,
         *,
         risk_free_rate: float = 0.02,
-        max_trade_dates: int = 40,
+        max_trade_dates: int = 0,
     ) -> pd.DataFrame:
         basics_frames: list[pd.DataFrame] = []
         for exch in ("SSE", "SZSE"):
-            b = self._client.query("opt_basic", params={"exchange": exch})
+            b = self._pages("opt_basic", params={"exchange": exch})
             if not b.empty:
                 b["exchange"] = exch
                 basics_frames.append(b)
@@ -460,7 +490,7 @@ class TushareETFProvider(Provider):
             return pd.DataFrame()
 
         # Query opt_daily per trading date (via trade_cal) to avoid Tushare 2000-row cap
-        cal = self._client.query(
+        cal = self._pages(
             "trade_cal",
             params={"exchange": "SSE", "start_date": start_s, "end_date": end_s, "is_open": "1"},
         )
@@ -474,12 +504,12 @@ class TushareETFProvider(Provider):
         if trade_dates:
             for td in trade_dates:
                 for exch in ("SSE", "SZSE"):
-                    d = self._client.query("opt_daily", params={"exchange": exch, "trade_date": td})
+                    d = self._pages("opt_daily", params={"exchange": exch, "trade_date": td})
                     if not d.empty:
                         daily_frames.append(d)
         else:
             for exch in ("SSE", "SZSE"):
-                d = self._client.query(
+                d = self._pages(
                     "opt_daily",
                     params={"exchange": exch, "start_date": start_s, "end_date": end_s},
                 )
@@ -496,8 +526,8 @@ class TushareETFProvider(Provider):
         if merged.empty:
             return pd.DataFrame()
 
-        merged["trade_dt"] = pd.to_datetime(merged["trade_date"], errors="coerce")
-        merged["mat_dt"] = pd.to_datetime(merged["maturity_date"], errors="coerce")
+        merged["trade_dt"] = parse_date_series(merged["trade_date"])
+        merged["mat_dt"] = parse_date_series(merged["maturity_date"])
         merged["ttm"] = (merged["mat_dt"] - merged["trade_dt"]).dt.days / 365.0
         merged["strike"] = pd.to_numeric(merged["exercise_price"], errors="coerce")
         merged["close"] = pd.to_numeric(merged["close"], errors="coerce")
@@ -587,7 +617,7 @@ class TushareETFProvider(Provider):
         frames: list[pd.DataFrame] = []
         for sym in instruments:
             _, ts_code, _ = normalize_cn_symbol(sym)
-            raw = self._client.query(
+            raw = self._pages(
                 "fund_daily",
                 params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
             )
@@ -596,7 +626,7 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "date": parse_date_series(raw["trade_date"]).dt.date,
                     "open": pd.to_numeric(raw["open"], errors="coerce"),
                     "high": pd.to_numeric(raw["high"], errors="coerce"),
                     "low": pd.to_numeric(raw["low"], errors="coerce"),
@@ -604,10 +634,23 @@ class TushareETFProvider(Provider):
                     # Tushare fund_daily: vol in lots (x100 shares), amount in kCNY (x1000 yuan)
                     "volume": pd.to_numeric(raw["vol"], errors="coerce") * 100.0,
                     "amount": pd.to_numeric(raw["amount"], errors="coerce") * 1000.0,
-                    "adj_factor": 1.0,
+                    "adj_factor": np.nan,
                     "_source": TUSHARE_ETF_HIST_BINDING.source_id,
                 }
             ).dropna(subset=["date", "close"])
+            factors = self._pages(
+                "fund_adj", params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
+            )
+            if not factors.empty:
+                if "ts_code" in factors and not factors.ts_code.eq(ts_code).all():
+                    raise ValueError("Fund adjustment request ignored instrument")
+                days = parse_date_series(factors.trade_date, errors="raise").dt.date
+                values = pd.to_numeric(factors.adj_factor, errors="raise")
+                if days.duplicated().any() or (values <= 0).any() or not np.isfinite(values).all():
+                    raise ValueError("Invalid fund adjustment series")
+                df["adj_factor"] = df.date.map(values.set_axis(days))
+            if "pre_close" in raw:
+                df["pre_close"] = pd.to_numeric(raw["pre_close"], errors="coerce")
             frames.append(df)
         if not frames:
             return pd.DataFrame()
@@ -619,7 +662,7 @@ class TushareETFProvider(Provider):
         )
 
     def _fetch_bond_yield(self, start_s: str, end_s: str) -> pd.DataFrame:
-        us = self._client.query("us_tycr", params={"start_date": start_s, "end_date": end_s})
+        us = self._pages("us_tycr", params={"start_date": start_s, "end_date": end_s})
         if us.empty:
             return pd.DataFrame()
         out = pd.DataFrame(
@@ -635,7 +678,7 @@ class TushareETFProvider(Provider):
         return out.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
 
     def _fetch_fx(self, start_s: str, end_s: str) -> pd.DataFrame:
-        raw = self._client.query(
+        raw = self._pages(
             "fx_daily",
             params={"ts_code": "USDCNH.FXCM", "start_date": start_s, "end_date": end_s},
         )
@@ -643,7 +686,7 @@ class TushareETFProvider(Provider):
             return pd.DataFrame()
         out = pd.DataFrame(
             {
-                "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                "date": parse_date_series(raw["trade_date"]).dt.date,
                 "usd_cny": pd.to_numeric(raw.get("bid_close", raw.get("close")), errors="coerce"),
                 "_source": TUSHARE_FX_BINDING.source_id,
             }
@@ -655,7 +698,7 @@ class TushareETFProvider(Provider):
         frames: list[pd.DataFrame] = []
         for sym in codes:
             _, ts_code, _ = normalize_cn_symbol(sym)
-            raw = self._client.query(
+            raw = self._pages(
                 "index_dailybasic",
                 params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
             )
@@ -664,7 +707,7 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "index_code": ts_code,
-                    "date": pd.to_datetime(raw["trade_date"], errors="coerce").dt.date,
+                    "date": parse_date_series(raw["trade_date"]).dt.date,
                     "pe": pd.to_numeric(raw.get("pe"), errors="coerce"),
                     "pe_ttm": pd.to_numeric(raw.get("pe_ttm"), errors="coerce"),
                     "pb": pd.to_numeric(raw.get("pb"), errors="coerce"),

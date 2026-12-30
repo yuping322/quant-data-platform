@@ -19,4 +19,4 @@ python -m pytest -q tests/test_consumer_replay.py
 - [Tushare](../src/qdata/providers/tushare.py) 的 `financial_income` 以 `end_date` 为报告期，`f_ann_date` 优先、`ann_date` 备用，`n_income` 对应 `net_profit`。原生三项 `operating_revenue_yoy`、`net_profit_yoy`、`net_profit_cut` 在该适配器中没有直接填充。不能把 `fina_indicator` 的同比值当扣非金额。日粒度披露无法证明开盘前已知，也不证明当时已抓取。
 - [东方财富](../src/qdata/providers/eastmoney.py) 映射 `DEDUCT_PARENT_NETPROFIT` 到 `net_profit_cut`，缺 `NOTICE_DATE` 时使用推定日，一次抓取同一业务键只保留最新披露。[新浪](../src/qdata/providers/sina.py) 使用推定日。这两种情况下，仅凭输出记录无法还原全部历史披露时间与修订。
 - [回购写入](../scripts/fulla_coverage.py) 按股票和公告日判断已存在的记录。后来同键不同值不能追加，同日同额两项计划也无法区分。日历只能证明日分区存在，无法证明供应商收全公告。判定无事件还需来源覆盖、冲突与公告身份的证据。
-- [FullA](../scripts/fulla_sessions.py) 与通用入口的 `stock_valuation.turnover_ratio` 单位不同。合并为小数时，只有确认来自该 FullA 转换的记录才除以 100。通用 Tushare 已转换。存量分区须另核来源与单位，不能按数值范围猜测。
+- [FullA](../scripts/fulla_sessions.py) 和通用入口新增的 `stock_valuation.turnover_ratio` 都是小数。原有 FullA 百分点需在核实后除以 100。存量分区须另核来源与单位，不能按数值范围猜测。

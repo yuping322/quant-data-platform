@@ -122,9 +122,10 @@ def test_routine_update_e2e_bootstrap_ingest_export_and_manifest_first_read(tmp_
     assert report["bootstrap"]["status"] == "bootstrapped"
     assert report["snapshot_id"]
 
-    # Manifest records v1_snapshot_id
+    # Manifest records only the portable snapshot id
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["v1_snapshot_id"] == report["snapshot_id"]
+    assert "v1_snapshot_id" not in manifest
+    assert manifest["v2_snapshot_id"] == report["snapshot_id"]
 
     # Delete DuckDB and verify open_client() reads BOTH bootstrapped (12-24) and ingested (12-25) rows
     (root / "catalog" / "qdata.duckdb").unlink()

@@ -54,7 +54,7 @@ on:
         type: boolean
 
 concurrency:
-  group: ${{ inputs.dry_run && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
+  group: ${{ inputs.dry_run && !inputs.checkpoint && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
 
 permissions:
@@ -85,6 +85,9 @@ jobs:
       GDRIVE_LAKE_PATH: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
 
     steps:
+      - name: Start release budget
+        run: echo "RELEASE_DEADLINE=$(( $(date +%s) + 345 * 60 ))" >> "$GITHUB_ENV"
+
       - name: Reject sampled publication
         if: ${{ !inputs.dry_run }}
         run: test "$MAX_AUDIT_SYMBOLS" = 0
@@ -136,12 +139,13 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=4 update -qq && sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
           umask 077
-          mkdir -p "$HOME/.config/rclone"
-          printf '%s\n' "$RCLONE_CONF" > "$HOME/.config/rclone/rclone.conf"
-          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          echo "RCLONE_CONFIG=$RCLONE_CONFIG" >> "$GITHUB_ENV"
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          chmod 600 "$RCLONE_CONFIG"
 
       - name: Download pinned baseline snapshot and FullA compatibility files
-        timeout-minutes: 75
+        timeout-minutes: 60
         run: |
           set -euo pipefail
           mkdir -p "$LOCAL_LAKE_DIR/snapshots" "$LOCAL_LAKE_DIR/canonical" "$LOCAL_LAKE_DIR/market_data"
@@ -164,21 +168,34 @@ jobs:
                       raise SystemExit("Invalid partition path")
                   print("/" + path + "/**", file=out)
           PYTHON
-          args=(--fast-list --transfers 12 --checkers 12 --tpslimit 6 --retries 5 --stats 1m)
+          args=(--fast-list --transfers 8 --checkers 8 --tpslimit 4 --retries 5 --stats 1m)
           rclone copy "$GDRIVE_LAKE_PATH" . --include-from include.txt "${args[@]}" &
           canonical_pid=$!
+          trap 'if kill -0 "$canonical_pid" 2>/dev/null; then kill "$canonical_pid"; fi' EXIT
           rclone copy "$GDRIVE_LAKE_PATH/market_data" market_data "${args[@]}" \
             --exclude '_rollback*/**' --exclude '_backup*/**' --exclude '**/.*'
           wait "$canonical_pid"
+          trap - EXIT
           rclone copyto "$GDRIVE_LAKE_PATH/manifest.json" manifest.json
+          if [[ -f "$RUNNER_TEMP/base-pointer" && "$(jq -r .v2_snapshot_id manifest.json)" != "$sid" ]]; then
+            rclone copyto "$GDRIVE_LAKE_PATH/snapshots/receipts/$sid.json" manifest.json --checksum
+            test "$(jq -r .v2_snapshot_id manifest.json)" = "$sid"
+          fi
           cp manifest.json "$RUNNER_TEMP/base-manifest.json"
 
           python "$GITHUB_WORKSPACE/scripts/fulla_snapshot.py" verify "$LOCAL_LAKE_DIR"
+          if [[ ",${TABLES// /}," == *,stock_suspend,* ]]; then
+            staged=_staging/backfill_20261229/stock_suspend.parquet
+            rclone lsf "$GDRIVE_LAKE_PATH" -R --files-only --include "/$staged" > "$RUNNER_TEMP/optional-staging"
+            if grep -Fxq "$staged" "$RUNNER_TEMP/optional-staging"; then
+              rclone copyto "$GDRIVE_LAKE_PATH/$staged" "$LOCAL_LAKE_DIR/$staged" --checksum
+            fi
+          fi
 
       - name: Load matching private pages for an explicit batch
         id: cache
         if: inputs.checkpoint != ''
-        timeout-minutes: 45
+        timeout-minutes: 18
         run: |
           set -euo pipefail
           prefix=$(python -m scripts.fulla_release checkpoint)
@@ -206,10 +223,18 @@ jobs:
               rclone copy "$remote" "$RUNNER_TEMP/pages" "${args[@]}" --immutable --include '*.parquet'
             fi
             python -m scripts.fulla_page_archive "$mode" "$RUNNER_TEMP/pages" "$incoming"
+            # Only this scope is guaranteed to be present on the next run.
+            # Repack legacy loose pages once before switching to ZIP-only reads.
+            if [[ "$scope" == "$prefix" ]]; then
+              : > "$RUNNER_TEMP/already-packed"
+              if compgen -G "$incoming/*.zip" >/dev/null; then
+                find "$RUNNER_TEMP/pages" -type f -name '*.parquet' -printf '%P\n' > "$RUNNER_TEMP/already-packed"
+              fi
+            fi
           done < "$RUNNER_TEMP/scopes"
 
       - name: Run historical backfill and rebuild snapshot
-        timeout-minutes: 145
+        timeout-minutes: 115
         run: |
           set -euo pipefail
           args=(
@@ -225,18 +250,31 @@ jobs:
 
       - name: Preserve only completed private checkpoint pages, including after interrupted work
         if: always() && steps.cache.outcome == 'success'
-        timeout-minutes: 25
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           outgoing="$RUNNER_TEMP/outgoing"
-          python -m scripts.fulla_page_archive pack "$FULLA_CHECKPOINT_DIR" "$outgoing"
+          python -m scripts.fulla_page_archive pack "$FULLA_CHECKPOINT_DIR" "$outgoing" \
+            --baseline "$RUNNER_TEMP/already-packed"
           if compgen -G "$outgoing/*.zip" >/dev/null; then
             remote="$GDRIVE_LAKE_PATH/$FULLA_STAGE"
             rclone copy "$outgoing" "$remote" --immutable --checksum --max-depth 1 --retries 5
             rclone check "$outgoing" "$remote" --one-way --download --max-depth 1
           fi
 
+      - name: Preserve quarantined evidence on private Drive only
+        if: always() && !inputs.dry_run && !cancelled()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [[ -d "$LOCAL_LAKE_DIR/disclosure_review" ]]; then
+            dest="$GDRIVE_LAKE_PATH/disclosure_review"
+            rclone copy "$LOCAL_LAKE_DIR/disclosure_review" "$dest" --immutable --checksum --retries 5
+            rclone check "$LOCAL_LAKE_DIR/disclosure_review" "$dest" --one-way
+          fi
+
       - name: Verify portable snapshot without local catalog
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           if [ -d "$LOCAL_LAKE_DIR/catalog" ]; then
@@ -253,6 +291,10 @@ jobs:
         id: publish
         timeout-minutes: 55
         run: |
+          if (( RELEASE_DEADLINE - $(date +%s) < 105 * 60 )); then
+            echo "::error::Insufficient budget to publish, verify and restore safely"
+            exit 1
+          fi
           set -euo pipefail
           args=(--fast-list --checkers 12 --tpslimit 6 --retries 5 --low-level-retries 12)
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
@@ -280,7 +322,7 @@ jobs:
 
       - name: Restore compatibility files and receipt if CURRENT did not move
         if: failure() && steps.publish.outcome == 'failure'
-        timeout-minutes: 45
+        timeout-minutes: 44
         run: |
           set -euo pipefail
           if [[ -f "$RUNNER_TEMP/release-ready" ]]; then
@@ -291,6 +333,25 @@ jobs:
               echo "::warning::CURRENT moved. Skipping automatic restore. Review $RELEASE_ARCHIVE"
             fi
           fi
+
+      - name: Archive fully reconciled suspension staging after publication
+        if: steps.publish.outcome == 'success' && !inputs.dry_run
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          staged=_staging/backfill_20261229/stock_suspend.parquet
+          if [[ -f "$LOCAL_LAKE_DIR/$staged" ]] && jq -e '
+            .results[] | select(.table=="stock_suspend" and .status=="ok" and
+              .staged_total > 0 and .staged_rows_verified==.staged_total)' "$REPORT_JSON" >/dev/null; then
+            rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$LOCAL_LAKE_DIR/snapshots/CURRENT"
+            rclone cat "$GDRIVE_LAKE_PATH/$staged" | cmp - "$LOCAL_LAKE_DIR/$staged"
+            rclone moveto "$GDRIVE_LAKE_PATH/$staged" "$GDRIVE_LAKE_PATH/$RELEASE_ARCHIVE/$staged" --immutable
+          fi
+
+      - name: Remove private Drive configuration
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/rclone.conf" ]]; then unlink "$RUNNER_TEMP/rclone.conf"; fi
 
       - name: Publish run summary
         if: always()

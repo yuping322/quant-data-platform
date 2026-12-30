@@ -98,17 +98,16 @@ def test_primary_checks_five_sessions_and_suspension(monkeypatch, tmp_path):
     assert coverage["suspended_by_day"] == {DAYS[-1]: [STOCK]}
 
 
-def test_partial_primary_uses_fallback_and_reports_gaps(monkeypatch, tmp_path):
+def test_sina_primary_reports_gaps_without_paid_request(monkeypatch, tmp_path):
     ref = context(tmp_path)
     monkeypatch.setattr(intraday.time, "sleep", lambda _: None)
-    primary_data = tushare(INDEX, SESSIONS).iloc[:-1]
-    ref.call = lambda *_args, **_kwargs: primary_data
+    ref.call = lambda *_args, **_kwargs: pytest.fail("unexpected paid request")
     monkeypatch.setattr(primary, "universe", lambda *_: [INDEX])
     monkeypatch.setattr(intraday, "universe", lambda *_: [INDEX, "000905.SH"])
     valid = pd.concat([bars(day) for day in SESSIONS], ignore_index=True)
     mock_sina(monkeypatch, valid.drop(index=300))
     result, origin = Refresh.inputs(ref, "index_minute")
-    assert origin == "sina.minute" and "index_minute" in ref.fallbacks
+    assert origin == "sina.minute" and "index_minute" not in ref.fallbacks
     coverage = result.attrs["coverage"]
     assert coverage["latest_codes"] == 2 and not coverage["missing_codes"]
     assert coverage["missing_by_day"] == {d: [INDEX, "000905.SH"] for d in DAYS[:2]}

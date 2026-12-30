@@ -118,6 +118,7 @@ def contract_from_spec(spec: dict[str, Any]) -> DatasetContract:
     name = str(spec["name"])
     schema: dict[str, str] = dict(spec["schema"])
     primary_key = tuple(str(k) for k in spec["primary_key"])
+    nullable_keys = set(spec.get("nullable_pk_cols", ()))
     partition_by = spec.get("partition_by")
     names = set(schema)
     financial = name.startswith("financial_") or name in {
@@ -131,10 +132,11 @@ def contract_from_spec(spec: dict[str, Any]) -> DatasetContract:
         FieldContract(
             name=col,
             dtype=dtype,
-            nullable=col not in primary_key,
-            required=col in primary_key,
+            nullable=col not in primary_key or col in nullable_keys,
+            required=col in primary_key and col not in nullable_keys,
             pit_role=(
-                "business" if col in {"date", "report_date", "announce_date", "event_time"} else None
+                "published" if col in {"announce_date", "ann_date", "pub_date"}
+                else "business" if col in {"date", "report_date", "event_time"} else None
             ),
         )
         for col, dtype in schema.items()
@@ -142,7 +144,7 @@ def contract_from_spec(spec: dict[str, Any]) -> DatasetContract:
     business = next(
         (
             x
-            for x in ("date", "report_date", "announce_date", "effective_date", "event_time", "fetch_date")
+            for x in ("date", "report_date", "effective_date", "event_time", "fetch_date")
             if x in names
         ),
         None,
@@ -153,9 +155,9 @@ def contract_from_spec(spec: dict[str, Any]) -> DatasetContract:
     )
     time = TimeSemantics(
         business_time_field=business,
-        event_time_field=("event_time" if "event_time" in names else business),
+        event_time_field=("event_time" if "event_time" in names else business or partition_by),
         published_at_field=next(
-            (x for x in ("published_at", "pub_date", "announce_date") if x in names), None
+            (x for x in ("published_at", "pub_date", "announce_date", "ann_date") if x in names), None
         ),
         available_at_field=("available_at" if "available_at" in names else (available if pit else None)),
         observed_at_field=("observed_at" if "observed_at" in names else None),

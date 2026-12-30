@@ -413,7 +413,7 @@ def test_p2_batch_fault_isolation_preserves_succeeded_instruments() -> None:
     em_resp = em.fetch(
         ProviderRequest(dataset="financial_income", instruments=("000001.SZ", "600546.SH"))
     )
-    assert em_resp.error is None
+    assert em_resp.error is not None
     assert len(em_resp.data) == 1
     assert em_resp.data.loc[0, "symbol"] == "600546.SH"
     assert "000001.SZ" in em_resp.metadata["failed_instruments"]
@@ -434,7 +434,7 @@ def test_p2_batch_fault_isolation_preserves_succeeded_instruments() -> None:
             end=date(2026, 12, 23),
         )
     )
-    assert tc_val.error is None
+    assert tc_val.error is not None
     assert len(tc_val.data) == 1
     assert "000001.SZ" in tc_val.metadata["failed_instruments"]
 
@@ -446,7 +446,7 @@ def test_p2_batch_fault_isolation_preserves_succeeded_instruments() -> None:
             end=date(2026, 12, 23),
         )
     )
-    assert tc_day.error is None
+    assert tc_day.error is not None
     assert len(tc_day.data) == 2
     assert "000001.SZ" in tc_day.metadata["failed_instruments"]
 
@@ -474,7 +474,7 @@ def test_p2_batch_fault_isolation_preserves_succeeded_instruments() -> None:
             end=date(2026, 12, 23),
         )
     )
-    assert sina_day.error is None
+    assert sina_day.error is not None
     assert len(sina_day.data) == 1
     assert "000001.SZ" in sina_day.metadata["failed_instruments"]
 
@@ -584,7 +584,7 @@ def test_tencent_etf_batch_fault_isolation_and_invalid_symbol():
             parameters={"adjust": "none"},
         )
     )
-    assert resp.error is None
+    assert resp.error is not None
     assert len(resp.data) == 1
     assert resp.data["etf_code"].iloc[0] == "510300.SH"
     assert set(resp.metadata["failed_instruments"]) == {"BAD_SYM", "510500.SH"}
@@ -613,7 +613,7 @@ def test_sina_invalid_symbol_isolated_in_batch():
             end="2025-01-05",
         )
     )
-    assert resp.error is None
+    assert resp.error is not None
     assert len(resp.data) == 1
     assert resp.data["symbol"].iloc[0] == "000001.SZ"
     assert "INVALID_CODE" in resp.metadata["failed_instruments"]

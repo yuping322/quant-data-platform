@@ -24,6 +24,7 @@ from qdata.providers import FieldState, default_bindings
 from qdata.quality import QualityLedger, contract_gate, dataset_gate
 from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import is_valid_parquet_file
+from qdata.time_utils import parse_iso_date_series
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,12 @@ def migrate_legacy(
 
     state_path = destination / "catalog" / MIGRATION_STATE_FILENAME
     prev_state: dict[str, str] = {}
-    if incremental and state_path.is_file():
+    baseline = catalog.current_snapshot()
+    previous = {
+        (part["dataset"], part["partition_value"]): part["path"]
+        for part in (catalog.snapshot_partitions(baseline) if incremental and baseline else [])
+    }
+    if previous and state_path.is_file():
         try:
             loaded = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -194,6 +200,10 @@ def migrate_legacy(
             elif dataset == "stock_valuation" and path_partition:
                 frame["pub_date"] = path_partition
 
+        for field_spec in contract.fields:
+            for alias in field_spec.aliases:
+                if alias in frame and field_spec.name not in frame:
+                    frame = frame.rename(columns={alias: field_spec.name})
         known = [c for c in frame.columns if c in set(contract.field_names)]
         if not known:
             report.quarantine.append(f"{path}: no column matches contract {dataset}")
@@ -204,7 +214,12 @@ def migrate_legacy(
         ):
             frame[part_col] = path_partition
 
-        if part_col and part_col in frame.columns:
+        for name in contract.storage_key:
+            spec = contract.field(name)
+            if spec and spec.dtype == "date" and name in frame:
+                frame[name] = parse_iso_date_series(frame[name], errors="raise")
+        nullable = contract.metadata.get("nullable_pk_cols", ())
+        if part_col and part_col in frame.columns and part_col not in nullable:
             groups = list(frame.groupby(part_col, dropna=False))
         else:
             groups = [("all", frame)]
@@ -235,9 +250,10 @@ def migrate_legacy(
         first_path = pieces[0][0]
         group = pd.concat([g for _, g in pieces], ignore_index=True)
 
-        key = [k for k in contract.storage_key if k in group.columns]
+        key = list(contract.storage_key)
+        nullable = contract.metadata.get("nullable_pk_cols", ())
         collapsed: dict[str, int] = {}
-        if key:
+        if key and set(key) <= set(group):
             extra = int(group.duplicated(key).sum())
             if extra:
                 collapsed[LEGACY_SOURCE_ID] = extra
@@ -247,6 +263,7 @@ def migrate_legacy(
             group,
             required=required,
             primary_key=tuple(key),
+            nullable_pk_cols=nullable,
             source_duplicates=collapsed,
             table=dataset,
         )
@@ -258,7 +275,7 @@ def migrate_legacy(
             status="PASSED" if gate.passed else "FAILED",
             metrics=dict(gate.metrics),
         )
-        shape = dataset_gate(group, partition_field=part_col)
+        shape = dataset_gate(group, partition_field=part_col, allow_null_partition=part_col in nullable)
         ledger.record(
             run_id=run_id,
             dataset=dataset,
@@ -275,6 +292,28 @@ def migrate_legacy(
                 f"{first_path}:{partition}: {'; '.join(gate.reasons + shape.reasons)}"
             )
             continue
+
+        prior = previous.get((dataset, partition))
+        if prior:
+            # Validate incoming rows before upsert. Only matching storage keys
+            # may supersede old observations. Keep separate disclosure dates.
+            materializer.store.verify(prior)
+            read = materializer.store.read_paths([prior])
+            if read.missing or not set(key) <= set(read.frame):
+                raise ValueError(f"Cannot merge incomplete baseline {dataset}/{partition}")
+            old = read.frame
+            for name in key:
+                spec = contract.field(name)
+                if spec and spec.dtype == "date":
+                    old[name] = parse_iso_date_series(old[name], errors="raise")
+            if old.duplicated(key).any():
+                raise ValueError(f"Ambiguous baseline keys in {dataset}/{partition}")
+            index = pd.MultiIndex.from_frame(old[key])
+            delta = pd.MultiIndex.from_frame(group[key])
+            # A partial-column correction must not erase unrelated fields.
+            for col in old.columns.difference(group.columns):
+                group[col] = pd.Series(old[col].array, index=index).reindex(delta).array
+            group = pd.concat([old.loc[~index.isin(delta)], group], ignore_index=True)
 
         state = pd.DataFrame(
             {
@@ -319,9 +358,10 @@ def migrate_legacy(
                 "granularity": granularity,
             },
             publish=publish,
-            inherit_from=catalog.current_snapshot(),
+            inherit_from=baseline,
+            expected_current=baseline,
         )
-    if incremental and not dry_run:
+    if incremental and publish:
         for src_path, (rel_key, file_hash) in candidate_hashes.items():
             if src_path not in rejected_paths:
                 new_state[rel_key] = file_hash

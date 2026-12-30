@@ -84,3 +84,22 @@ def test_v2_payload_matches_source(fault):
             verify_canonical("test", doc, days, counts, reader)
     else:
         verify_canonical("test", doc, days, counts, reader)
+
+
+@pytest.mark.parametrize("hour,expected", [(15, date(2026, 12, 31)), (16, date(2027, 1, 1))])
+def test_inspect_uses_same_shanghai_cutoff_as_release(monkeypatch, hour, expected):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from scripts import fulla_health as health
+
+    def verify(lake, doc, cutoff, *, counts):
+        assert cutoff == expected
+        raise RuntimeError("cutoff verified")
+
+    monkeypatch.setattr(
+        health, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 12, 31, hour, tzinfo=tz))
+    )
+    monkeypatch.setattr(health, "verify_sessions", verify)
+    with pytest.raises(RuntimeError, match="cutoff verified"):
+        health.inspect_published("lake", {})

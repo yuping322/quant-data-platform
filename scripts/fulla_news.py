@@ -15,6 +15,7 @@ from qdata.contracts import DEFAULT_CONTRACTS
 from scripts.fulla_coverage import max_day
 
 _URL = "https://zhibo.sina.com.cn/api/zhibo/feed"
+SINA_NAME = "新浪财经7x24"
 _PAGE_SIZE = 100
 _MAX_PAGES = 80
 DEFAULT_NEWS_DAYS = 3
@@ -151,5 +152,5 @@ def fetch_news(observed: date, *, days: int = DEFAULT_NEWS_DAYS) -> dict[str, pd
         "news_raw": pd.DataFrame(raw).drop_duplicates("content_hash", keep="last"),
         "news_flash": pd.DataFrame(flashes),
         "stock_news": pd.DataFrame(stocks, columns=DEFAULT_CONTRACTS.get("stock_news").field_names),
-        "news_sources": pd.DataFrame([{"source_id": "sina", "name": "新浪财经7x24", "fetch_date": observed}]),
+        "news_sources": pd.DataFrame([{"source_id": "sina", "name": SINA_NAME, "fetch_date": observed}]),
     }

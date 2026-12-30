@@ -88,9 +88,7 @@ def test_industry_contract_backfill_and_news_views_pit(tmp_path: Path) -> None:
         }
     )
     ind_view = news_views._industries(source, daily_news).set_index("date")
-    assert ind_view.industry.to_dict() == {
-        "2026-12-27": "原分类", "2026-12-28": "银行", "2026-12-29": "银行"
-    }
+    assert ind_view.industry.to_dict() == {"2026-12-27": "原分类", "2026-12-28": "银行", "2026-12-29": "银行"}
     current.loc[0, "l1_name"] = "冲突"
     with pytest.raises(ValueError, match="conflicting industry"):
         bf.backfill_industry(source, client, observed=observed)
@@ -175,6 +173,7 @@ def test_backfill_fina_indicator_and_financial_balance_enrich_without_dropping(t
     fi_res = bf.backfill_fina_indicator(
         source, client, start_year=2024, end_year=2024, observed=date(2026, 12, 28)
     )
+    assert {"update_flag", "inv_turn", "dt_eps"} <= set(client.calls[0][1]["fields"].split(","))
     assert fi_res["rows_before"] == 2
     assert fi_res["rows_after"] == 3  # Keeps both revisions of 000001.SZ + adds 000002.SZ.
     fi = cov.read(source, "fina_indicator")
@@ -274,7 +273,8 @@ def test_backfill_shareholder_changes_and_pledge_single_pass(tmp_path: Path) -> 
     assert ep["total_pledge_ratio"] == pytest.approx(0.40)
     assert ep["is_release"] == "N"
     assert sd["total_shares_pledged"] == pytest.approx(1_000_000.0)
-    assert sd["release_date"] == date(2027, 12, 20)
+    assert sd["end_date"] == date(2027, 12, 20)
+    assert pd.isna(sd.get("release_date"))
 
 
 @pytest.mark.parametrize("bulk_supported", [True, False])
@@ -310,7 +310,7 @@ def test_backfill_audit_opinion_bulk_and_fallback(tmp_path: Path, bulk_supported
     assert res["non_null_pct"]["announce_date"] == 100.0
     row = cov.read(source, "audit_opinion").iloc[0]
     assert row["announce_date"] == date(2025, 4, 20)
-    assert row["ann_date"] == date(2025, 4, 20)
+    assert "ann_date" not in row
 
 
 def test_run_backfill_allow_replace_and_immutability_guard(tmp_path: Path) -> None:
@@ -462,6 +462,188 @@ def test_backfill_keeps_distinct_filing_dates_and_rejects_ambiguous_revisions(tm
     saved = cov.read(source, "financial_balance").sort_values("pub_date")
     assert saved.bonds_payable.tolist() == [5, 7]
     assert saved.total_assets.tolist() == [100, 200]
-    with pytest.raises(ValueError, match="Ambiguous"):
-        backfill(pd.concat([raw, raw.iloc[:1].assign(bond_payable=80)]))
+
+    # Unflagged conflicting same-day duplicate is quarantined without modifying saved rows.
+    conflict_res = backfill(pd.concat([raw, raw.iloc[:1].assign(bond_payable=80)]))
+    assert conflict_res["revisions_resolved"] == 0
+    assert conflict_res["conflicting_rows_held"] == 2
+    assert list((tmp_path / "disclosure_review/financial_balance").glob("*.parquet"))
     pd.testing.assert_frame_equal(saved, cov.read(source, "financial_balance").sort_values("pub_date"))
+
+    # Explicitly flagged update_flag="0" vs "1" pair resolves cleanly to the revision.
+    flagged = pd.concat(
+        [
+            raw.iloc[:1].assign(update_flag="0", bond_payable=5),
+            raw.iloc[:1].assign(update_flag="1", bond_payable=80),
+            raw.iloc[1:2].assign(update_flag="0"),
+        ],
+        ignore_index=True,
+    )
+    resolved_res = backfill(flagged)
+    assert resolved_res["revisions_resolved"] == 1
+    assert resolved_res["conflicting_rows_held"] == 0
+
+
+def test_backfill_fina_indicator_resolves_update_flag_and_holds_unflagged_conflicts(tmp_path: Path) -> None:
+    source = tmp_path / "market_data"
+    folder = source / "quarterly/fina_indicator"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "symbol": ["000001.SZ", "000002.SZ"],
+            "report_date": [date(2024, 12, 31), date(2024, 12, 31)],
+            "pub_date": [date(2025, 3, 20), date(2025, 3, 25)],
+            "roe": [10.0, 20.0],
+        }
+    ).to_parquet(folder / "2024.parquet")
+
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ", "000002.SZ"],
+            "end_date": ["20241231"] * 4,
+            "ann_date": ["20250320", "20250320", "20250325", "20250325"],
+            "update_flag": ["0", "1", "1", "1"],
+            "roe_waa": [11.0, 12.5, 19.0, 21.0],
+            "dt_eps": [1.1, 1.3, 2.0, 2.5],
+            "profit_dedt": [100.0, 120.0, 200.0, 250.0],
+            "ocf_to_profit": [90.0, 95.0, 80.0, 85.0],
+        }
+    )
+    res = bf.backfill_fina_indicator(
+        source,
+        FakeBackfillClient({"fina_indicator_vip": raw}),
+        start_year=2024,
+        end_year=2024,
+        observed=date(2026, 12, 28),
+    )
+    assert res["status"] == "ok"
+    assert res["revisions_resolved"] == 1
+    assert res["conflicting_rows_held"] == 2
+    assert list((tmp_path / "disclosure_review/fina_indicator").glob("*.parquet"))
+    fi = cov.read(source, "fina_indicator").set_index("symbol")
+    assert fi.loc["000001.SZ", "roe_waa"] == pytest.approx(12.5)
+    assert fi.loc["000001.SZ", "dt_eps"] == pytest.approx(1.3)
+    assert fi.loc["000001.SZ", "profit_dedt"] == pytest.approx(120.0)
+    assert fi.loc["000001.SZ", "ocf_to_profit"] == pytest.approx(95.0)
+    assert pd.isna(fi.loc["000002.SZ", "roe_waa"])
+
+
+def test_suspension_backfill_reconciles_stage_and_keeps_both_types(tmp_path):
+    day = date(2015, 1, 5)
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    pd.DataFrame({"date": [day], "is_trading_day": [True]}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
+    baseline = snap.build(tmp_path, source, minimum=1)
+    staged = tmp_path / "_staging/backfill_20261229/stock_suspend.parquet"
+    staged.parent.mkdir(parents=True)
+    raw = pd.DataFrame({"ts_code": "000001.SZ", "trade_date": "20150105", "suspend_type": ["S", "R"]})
+    raw.to_parquet(staged)
+    with pytest.raises(ValueError, match="staging keys"):
+        bf.backfill_stock_suspend(source, FakeBackfillClient({"suspend_d": raw.iloc[:1]}), day, day)
+    assert not cov.files_for(source, "stock_suspend")
+
+    def run():
+        return bf.run_backfill(
+            tmp_path,
+            FakeBackfillClient({"suspend_d": raw}),
+            tables=["stock_suspend"],
+            start_year=2015,
+            end_year=2015,
+            observed=day,
+            start_date=day,
+            minimum_tables=1,
+        )
+
+    result = run()
+    assert result["publishable"] and result["new_snapshot"] != baseline
+    assert result["results"][0]["staged_rows_verified"] == 2
+    assert result["results"][0]["non_null_pct"]["reason"] == 0
+    assert set(cov.read(source, "stock_suspend").suspend_type) == {"S", "R"}
+    assert run()["results"][0]["added_rows"] == 0
+
+
+def test_2015_daily_basic_and_money_flow_isolate_short_year(tmp_path):
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    (source / "daily").mkdir()
+    first, last = date(2015, 12, 31), date(2016, 1, 4)
+    pd.DataFrame({"date": [first, last], "is_trading_day": True}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
+    symbols = ["000001.SZ", "600000.SH"]
+    pd.DataFrame({"symbol": symbols * 2, "date": [first, first, last, last], "close": 10.0}).to_parquet(
+        source / "daily/stock_daily.parquet"
+    )
+    baseline = snap.build(tmp_path, source, minimum=2)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"v2_snapshot_id": baseline, "routine": {"snapshot": baseline}}))
+
+    def raw(trade_date, **kwargs):
+        return pd.DataFrame(
+            {
+                "ts_code": symbols,
+                "trade_date": trade_date,
+                "pb": 1.0,
+                "circ_mv": 20.0,
+                "net_mf_vol": [-3, 1],
+                "turnover_rate": 1.0,
+                "turnover_rate_f": 2.0,
+            }
+        )
+
+    def flow(trade_date, **kwargs):
+        rows = raw(trade_date)
+        return rows.iloc[:1] if trade_date == "20160104" else rows
+
+    client = FakeBackfillClient({"daily_basic": raw, "moneyflow": flow})
+    for table in ("daily_basic", "money_flow"):
+        result = bf.run_backfill(
+            tmp_path,
+            client,
+            tables=[table],
+            start_year=2015,
+            end_year=2016,
+            start_date=first,
+            end_date=last,
+            observed=last,
+            minimum_tables=2,
+        )
+        assert result["publishable"]
+    assert result["results"][0]["skipped_years"] == [2016]
+    assert result["results"][0]["status"] == "partial"
+    assert set(cov.read(source, "money_flow").date) == {first}
+    assert set(cov.read(source, "daily_basic").date) == {first, last}
+    history = json.loads(manifest.read_text())["routine"]["historical_scopes"]
+    assert set(history["money_flow"]) == {"2015-12-31/2015-12-31"}
+
+
+def test_legacy_unsigned_event_only_matching_unique_quantity_gets_new_rank(tmp_path):
+    source = tmp_path / "market_data"
+    folder = source / "event/shareholder_changes"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        {"symbol": ["000001.SZ"], "announce_date": date(2024, 1, 4), "shareholder": "A", "change_shares": 100}
+    ).to_parquet(folder / "old.parquet")
+    raw = pd.DataFrame(
+        {
+            "ts_code": "000001.SZ",
+            "ann_date": "20240104",
+            "holder_name": "A",
+            "in_de": "DE",
+            "change_vol": [100, 200],
+            "after_share": [400, 200],
+        }
+    )
+    for rows in (raw, raw.iloc[::-1]):
+        result = bf.backfill_shareholder_changes(
+            source,
+            FakeBackfillClient({"stk_holdertrade": rows}),
+            start_year=2024,
+            end_year=2024,
+            observed=date(2025, 1, 1),
+        )
+        assert result["conflicting_rows_held"] == result["existing_key_conflicts"] == 0
+        data = cov.read(source, "shareholder_changes").sort_values("rank")
+        assert data.change_shares.tolist() == [-200, -100]

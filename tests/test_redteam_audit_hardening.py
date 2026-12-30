@@ -404,7 +404,7 @@ def test_b6_tencent_sina_stock_daily_schema_parity_and_eastmoney_isolation() -> 
         assert tc_res.data[col].dtype == np.float64
         assert sn_res.data[col].dtype == np.float64
 
-    # EastMoneyMarketProvider isolates bad symbol and still populates adj_factor for valid ETF
+    # EastMoneyMarketProvider isolates a bad symbol and preserves missing adjustment evidence
     def fake_em_get(url: str, params: dict[str, Any] | None) -> tuple[int, bytes]:
         if params and params.get("fqt") == "2":
             return 200, json.dumps({"data": {"klines": []}}).encode("utf-8")
@@ -418,9 +418,9 @@ def test_b6_tencent_sina_stock_daily_schema_parity_and_eastmoney_isolation() -> 
             dataset="etf_hist", instruments=("BADSYM", "510300.SH"), start="2026-01-02", end="2026-01-02"
         )
     )
-    assert em_res.error is None
+    assert em_res.error is not None
     assert em_res.data is not None and len(em_res.data) == 1
-    assert em_res.data["adj_factor"].iloc[0] == pytest.approx(1.0)
+    assert pd.isna(em_res.data["adj_factor"].iloc[0])
     assert "BADSYM" in em_res.metadata["failed_instruments"]
 
 

@@ -374,7 +374,7 @@ def test_n6_tushare_etf_dedup_and_http_retry(monkeypatch: pytest.MonkeyPatch) ->
 def test_n7_compare_logs_corrupt_and_handles_inf_and_null_keys(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    bad_pq = tmp_path / "daily_bars_bad.parquet"
+    bad_pq = tmp_path / "daily_bars.parquet"
     bad_pq.write_bytes(b"not a parquet")
     with caplog.at_level(logging.WARNING, logger="qdata.migration.compare"):
         df = read_legacy(tmp_path, "daily_bars")

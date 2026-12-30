@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
+
+from qdata.time_utils import SHANGHAI_TZ, _is_int_yyyymmdd
 
 
 class ResultStatus(str, Enum):
@@ -64,12 +66,9 @@ class DataQuery:
         if self.limit is not None and self.limit < 0:
             raise ValueError("limit must be >= 0")
         if self.start is not None and self.end is not None:
-            start_dt = _as_datetime(self.start)
-            end_dt = _as_datetime(self.end)
-            if start_dt.tzinfo is not None and end_dt.tzinfo is not None:
-                is_after = start_dt.astimezone(timezone.utc) > end_dt.astimezone(timezone.utc)
-            else:
-                is_after = start_dt.replace(tzinfo=None) > end_dt.replace(tzinfo=None)
+            start_dt = _query_bound(self.start)
+            end_dt = _query_bound(self.end)
+            is_after = start_dt >= end_dt + timedelta(days=1) if _date_only(self.end) else start_dt > end_dt
             if is_after:
                 raise ValueError("start must not be after end")
 
@@ -199,6 +198,24 @@ class DataResult(Generic[T]):
             detail = "; ".join(error.message for error in self.errors) or self.status.value
             raise DataFailureError(detail)
         return self
+
+
+def _date_only(value: object) -> bool:
+    if isinstance(value, date):
+        return not isinstance(value, datetime)
+    if isinstance(value, str):
+        text = value.strip()
+        return (len(text) == 8 and text.isdigit()) or (
+            len(text) == 10 and text[4] == text[7] == "-"
+        )
+    return _is_int_yyyymmdd(value)
+
+
+def _query_bound(value: date | datetime | str) -> datetime:
+    dt = _as_datetime(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=SHANGHAI_TZ)
+    return dt.astimezone(timezone.utc)
 
 
 def _as_datetime(value: date | datetime | str) -> datetime:

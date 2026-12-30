@@ -37,6 +37,7 @@ def test_whole_missing_sessions_and_repeat(tmp_path, monkeypatch):
                 "vol": 1,
                 "amount": 0.5,
                 "adj_factor": 1,
+                "turnover_rate": 5,
             }
         )
 
@@ -45,7 +46,7 @@ def test_whole_missing_sessions_and_repeat(tmp_path, monkeypatch):
     for count in (1, 0):
         (result,) = gaps.backfill_primary(tmp_path, client, FIRST, LAST, ["stock_daily"])
         assert result["added_rows"] == count and result["rows_after"] == 2
-    assert calls == ["daily", "adj_factor"]
+    assert calls == ["daily", "daily_basic", "adj_factor"]
     assert gaps.check_reference(tmp_path, FIRST, LAST) == 2
     frame = pd.read_parquet(folder / "2026_12_25.parquet")
     assert frame.volume.iloc[0] == 100 and frame.amount.iloc[0] == 500

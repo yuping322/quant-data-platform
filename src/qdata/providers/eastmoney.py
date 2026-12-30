@@ -281,7 +281,7 @@ class EastMoneyF10Provider(Provider):
         start_s = normalize_iso_date(request.start)
         end_s = normalize_iso_date(request.end)
 
-        deduped: dict[tuple[str, date, str], dict[str, Any]] = {}
+        deduped: dict[tuple[str, date, str, date], dict[str, Any]] = {}
         raw_payloads: list[dict[str, Any]] = []
         failed: dict[str, str] = {}
         last_status: int | None = None
@@ -327,16 +327,19 @@ class EastMoneyF10Provider(Provider):
                         continue
                     if end_s and rd_s > end_s:
                         continue
-                    pk = (mapped["symbol"], mapped["report_date"], mapped["report_type"])
-                    existing = deduped.get(pk)
-                    if existing is None or mapped["pub_date"] >= existing["pub_date"]:
-                        deduped[pk] = mapped
+                    pk = (mapped["symbol"], mapped["report_date"], mapped["report_type"], mapped["pub_date"])
+                    if pk in deduped and deduped[pk] != mapped:
+                        failed[sym] = "Conflicting financial rows for one disclosure date"
+                        continue
+                    deduped[pk] = mapped
                 total_pages = int(result_obj.get("pages") or 1) if isinstance(result_obj, dict) else 1
                 if page_num >= total_pages:
                     break
                 if start_s and min_rd_on_page is not None and min_rd_on_page < start_s:
                     break
                 page_num += 1
+            else:
+                failed[sym] = "Financial report page budget exhausted"
 
         rows = list(deduped.values())
         meta: dict[str, Any] = {"endpoint": report_name, "count": len(rows)}
@@ -350,6 +353,7 @@ class EastMoneyF10Provider(Provider):
                     metadata=meta,
                 )
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=pd.DataFrame(rows),
             raw=json.dumps(raw_payloads, ensure_ascii=False, allow_nan=False),
             status_code=last_status or 200,
@@ -437,7 +441,7 @@ def parse_eastmoney_kline_payload(
             "_source": source_id,
         }
         if id_col == "etf_code":
-            rec["adj_factor"] = 1.0
+            rec["adj_factor"] = None
         rows.append(rec)
     return rows
 
@@ -538,7 +542,10 @@ class EastMoneyMarketProvider(Provider):
         failed: dict[str, str] = {}
         last_status: int | None = None
 
-        for sym in request.instruments:
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
+        if not instruments:
+            return ProviderResponse(error="EastMoneyMarketProvider requires at least one instrument symbol")
+        for sym in instruments:
             canonical, secid = _to_eastmoney_secid(sym)
             if not is_valid_secucode(canonical):
                 failed[sym] = f"Invalid EastMoney symbol: {sym!r}"
@@ -579,7 +586,7 @@ class EastMoneyMarketProvider(Provider):
                         ):
                             r["adj_factor"] = round(hc / r["close"], 8)
                         else:
-                            r["adj_factor"] = 1.0
+                            r["adj_factor"] = None
                 rows.extend(parsed)
             except Exception as exc:
                 logger.warning("EastMoney kline failed for %s: %s", sym, exc)
@@ -588,7 +595,7 @@ class EastMoneyMarketProvider(Provider):
         meta: dict[str, Any] = {"endpoint": "push2his_kline", "count": len(rows)}
         if failed:
             meta["failed_instruments"] = failed
-            if not rows and len(failed) == len(request.instruments):
+            if not rows and len(failed) == len(instruments):
                 first_sym, first_err = next(iter(failed.items()))
                 return ProviderResponse(
                     data=pd.DataFrame(),
@@ -596,6 +603,7 @@ class EastMoneyMarketProvider(Provider):
                     metadata=meta,
                 )
         return ProviderResponse(
+            error=f"Partial response: {len(failed)} failed instrument(s)" if failed else None,
             data=pd.DataFrame(rows),
             status_code=last_status or 200,
             metadata=meta,
@@ -609,7 +617,10 @@ class EastMoneyMarketProvider(Provider):
         rows: list[dict[str, Any]] = []
         last_status: int | None = None
 
-        for sym in request.instruments:
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
+        if not instruments:
+            return ProviderResponse(error="EastMoneyMarketProvider requires at least one instrument symbol")
+        for sym in instruments:
             code6, canonical, _ = normalize_cn_symbol(sym)
             if not is_valid_secucode(canonical):
                 return ProviderResponse(error=f"Invalid EastMoney fund symbol: {sym!r}")

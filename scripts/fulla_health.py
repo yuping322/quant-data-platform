@@ -8,7 +8,7 @@ import json
 import re
 import subprocess
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -184,7 +184,11 @@ def check_receipt(doc, manifest):
 
 
 def inspect_published(lake, doc):
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    from scripts.fulla_release import read_receipt
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    # verify_sessions accepts an exclusive upper bound, as in fulla_release.healthy.
+    today = now.date() + timedelta(days=int(now.hour >= 16))
     counts = {}
     result = verify_sessions(lake, doc, today, counts=counts)
     print("Checked closed sessions", result)
@@ -194,7 +198,7 @@ def inspect_published(lake, doc):
     missing = sorted({contract.name for contract in DEFAULT_CONTRACTS.list()} - set(tables))
     print("Tables in published snapshot", len(tables))
     print("Absent from published snapshot", len(missing), ", ".join(missing))
-    report = json.loads(subprocess.check_output(["rclone", "cat", lake + "/manifest.json"], timeout=120))
+    report = json.loads(read_receipt(lake, doc))
     # Reuse the existing two manifests. This advisory inventory never fetches more data.
     from scripts.fulla_demand import audit, plan, summary
 

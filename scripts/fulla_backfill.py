@@ -6,7 +6,8 @@ Supports safe, idempotent, key-preserving backfill for:
 - financial_balance (enriches missing bonds_payable and contract cols)
 - shareholder_changes (signed change_shares from in_de + direction + avg_price)
 - equity_pledge / stock_pledge_detail (pledge_ratio, total_pledge_ratio, total_shares_pledged, release fields)
-- audit_opinion (announce_date + ann_date across annual reports)
+- audit_opinion (announce_date across annual reports; accepts legacy ann_date)
+- stock_suspend (verify archived suspension and resumption keys against paginated source)
 - daily_basic (opt-in missing daily cross sections, append only)
 """
 
@@ -24,6 +25,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from qdata.api import DataQuery, ResultStatus, open_client
@@ -31,17 +33,22 @@ from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.providers.tushare import (
+    FINA_FIELDS,
     _normalize_fina_indicator,
     _normalize_financial_balance,
     _normalize_financial_cashflow,
     _normalize_financial_income,
 )
+from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_snapshot
-from scripts.fulla_coverage import files_for, read
+from scripts.fulla_coverage import event_identity, files_for, read
 from scripts.fulla_daily_basic import backfill_daily_basic
-from scripts.fulla_gaps import PRIMARY, backfill_primary, check_reference
+from scripts.fulla_gaps import PRIMARY, backfill_primary, calendar, check_reference
+from scripts.fulla_maintenance import MAINTENANCE, run_maintenance
 from scripts.fulla_panels import backfill_money_flow, backfill_options, backfill_shareholder
+from scripts.fulla_supplement_history import SUPPLEMENT_HISTORY, backfill_supplements
+from scripts.fulla_views import STATEMENTS as DERIVED_STATEMENTS
 from scripts.routine_update import refresh_manifest
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -65,11 +72,16 @@ STATEMENTS = {
 EXTERNAL_TABLES = ("etf_nav_premium", "etf_share_flow", "fund_nav", "bond_yield", "currency_exchange_rate")
 ALL_TABLES = (
     *DEFAULT_TABLES,
+    *MAINTENANCE,
+    *SUPPLEMENT_HISTORY,
+    *DERIVED_STATEMENTS,
+    "option_stats_rebuild",
     *PRIMARY,
     "daily_basic",
     "financial_income",
     "financial_cashflow",
     "money_flow",
+    "stock_suspend",
     *sorted(SHAREHOLDER_DISCLOSURES),
     *EXTERNAL_TABLES,
     "option_list",
@@ -77,15 +89,10 @@ ALL_TABLES = (
     "option_stats",
 )
 
-FINA_ENRICH_COLS: tuple[str, ...] = (
-    "roe_waa",
-    "dt_eps",
-    "profit_dedt",
-    "ocf_to_profit",
-    "assets_turnover",
-    "ar_turnover",
-    "inventory_turnover",
-    "netprofit_cut_yoy",
+FINA_ENRICH_COLS = tuple(
+    field.name
+    for field in DEFAULT_CONTRACTS.get("fina_indicator").fields
+    if field.name not in (*DEFAULT_CONTRACTS.get("fina_indicator").storage_key, "_source")
 )
 
 _PERMANENT_ERR_TERMS = ("没有访问", "权限", "无权", "token", "积分不足")
@@ -128,6 +135,7 @@ class TushareBackfillClient:
         min_interval_sec: float = 0.25,
         max_retries: int = 5,
         checkpoint_dir: Path | None = None,
+        observed: date | None = None,
     ) -> None:
         self._token = (
             token or os.environ.get("QDATA_TUSHARE_TOKEN") or os.environ.get("TUSHARE_TOKEN") or ""
@@ -136,6 +144,7 @@ class TushareBackfillClient:
         self._min_interval_sec = min_interval_sec
         self._max_retries = max_retries
         self._last_call = 0.0
+        self.observed = observed or datetime.now(SH_TZ).date()
         self.checkpoint_dir = checkpoint_dir
         self.hits = self.requests = 0
 
@@ -157,9 +166,7 @@ class TushareBackfillClient:
         if self.checkpoint_dir is None:
             return self._request(api, **kwargs)
         as_of = (
-            datetime.now(SH_TZ).date().isoformat()
-            if api in {"index_classify", "index_member_all", "opt_basic"}
-            else None
+            self.observed.isoformat() if api in {"index_classify", "index_member_all", "opt_basic"} else None
         )
         query = json.dumps(
             [1, api, kwargs, as_of] if as_of else [1, api, kwargs],
@@ -301,6 +308,10 @@ def _write_by_year(
     date_col: str,
     schema: dict[str, str],
 ) -> tuple[list[str], str]:
+    if data.empty:
+        if files_for(source, name):
+            raise ValueError(f"{name}: refusing empty replacement")
+        return [], f"{DEFAULT_CONTRACTS.get(name).metadata['storage_layer']}/{name}"
     years = pd.to_datetime(data[date_col].astype("string"), format="mixed", errors="coerce").dt.year
     frames: dict[str, pd.DataFrame] = {}
     for year, grp in data.groupby(years, dropna=False):
@@ -378,6 +389,18 @@ def backfill_industry(
     }
 
 
+def _quarantine_conflicts(review_dir: Path, frame: pd.DataFrame) -> str | None:
+    """Write conflicting rows to disclosure_review without modifying existing history."""
+    if frame.empty:
+        return None
+    review_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(pd.util.hash_pandas_object(frame, index=False).values.tobytes()).hexdigest()
+    target = review_dir / f"{digest}.parquet"
+    if not target.exists():
+        write_atomic_parquet(frame, target)
+    return target.name
+
+
 def _enrich_quarterly(
     existing: pd.DataFrame,
     fetched: pd.DataFrame,
@@ -386,19 +409,52 @@ def _enrich_quarterly(
     enrich_cols: tuple[str, ...],
     schema: dict[str, str],
     observed: date,
-) -> pd.DataFrame:
+    name: str = "",
+    review_root: Path | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fill null values on existing rows by key without overwriting non-null values or dropping revisions."""
+    stats: dict[str, Any] = {"revisions_resolved": 0, "conflicting_rows_held": 0}
     old = _cast_to_schema(existing, schema).reset_index(drop=True)
     for col in existing.columns.difference(old.columns):
         old[col] = existing[col].reset_index(drop=True)
     if fetched.empty:
-        return old
+        return old, stats
 
     # A later filing is another observation, never a source for an earlier revision.
-    inc = _cast_to_schema(fetched, schema).dropna(subset=list(keys)).drop_duplicates()
-    inc = inc.loc[inc.pub_date.between(inc.report_date, observed)].reset_index(drop=True)
+    rev_flag = (
+        fetched["_revision_flag"].reset_index(drop=True) if "_revision_flag" in fetched.columns else None
+    )
+    inc = _cast_to_schema(fetched, schema).reset_index(drop=True)
+    if rev_flag is not None:
+        inc["_revision_flag"] = rev_flag
+    inc = inc.dropna(subset=list(keys)).copy()
+    if "report_type" in inc.columns:
+        inc["report_type"] = (
+            inc["report_type"].astype("string").str.replace(r"^(\d+)\.0+$", r"\1", regex=True)
+        )
+    valid = pd.to_datetime(inc.pub_date).between(pd.to_datetime(inc.report_date), pd.Timestamp(observed))
+    inc = inc.loc[valid].reset_index(drop=True)
+    stats["excluded_disclosure_rows"] = len(fetched) - len(inc)
     if inc.empty:
-        return old
+        return old, stats
+
+    from scripts.fulla_cycle import resolve_revisions
+
+    inc, pending, resolved = resolve_revisions(inc, list(keys))
+    stats["revisions_resolved"] = int(resolved)
+    stats["accepted_rows"] = len(inc)
+    if not pending.empty:
+        stats["conflicting_rows_held"] = len(pending)
+        print(
+            f"::warning::{name or 'quarterly'} held {len(pending)} conflicting disclosure rows for review",
+            flush=True,
+        )
+        if review_root is not None:
+            saved = _quarantine_conflicts(review_root / (name or "quarterly"), pending)
+            if saved is not None:
+                stats["review_file"] = saved
+    if inc.empty:
+        return old, stats
     if old.empty:
         old = inc.iloc[:0].copy()
 
@@ -410,14 +466,15 @@ def _enrich_quarterly(
         return pd.MultiIndex.from_frame(key)
 
     new_keys, old_keys = identity(inc), identity(old)
-    if new_keys.has_duplicates:
-        raise ValueError("Ambiguous same-day financial revisions")
+    if new_keys.has_duplicates or old_keys.has_duplicates:
+        raise ValueError(f"{name}: ambiguous financial identity after normalization")
     lookup = inc.set_axis(new_keys).reindex(old_keys).reset_index(drop=True)
     for col in enrich_cols:
         if col in lookup:
             old[col] = old[col].fillna(lookup[col]) if col in old else lookup[col]
     additions = inc.loc[~new_keys.isin(old_keys)]
-    return pd.concat([old, additions], ignore_index=True) if not additions.empty else old
+    combined = pd.concat([old, additions], ignore_index=True) if not additions.empty else old
+    return combined, stats
 
 
 def backfill_fina_indicator(
@@ -435,21 +492,28 @@ def backfill_fina_indicator(
     parts: list[pd.DataFrame] = []
     missing_periods = []
     for period in quarter_periods(start_year, end_year, observed):
-        raw = client.pages("fina_indicator_vip", period=period, limit=5000)
+        raw = client.pages("fina_indicator_vip", period=period, limit=5000, fields=FINA_FIELDS)
         if not raw.empty:
             raw = raw.loc[raw.end_date.astype("string").str.replace("-", "", regex=False).eq(period)]
         if raw.empty:
             missing_periods.append(period)
         else:
-            parts.append(_normalize_fina_indicator(raw))
+            if raw.ts_code.isna().any():
+                raise ValueError("fina_indicator: missing report identity")
+            norm = _normalize_fina_indicator(raw)
+            if "update_flag" in raw.columns:
+                norm["_revision_flag"] = raw["update_flag"].to_numpy()
+            parts.append(norm)
     fetched = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-    combined = _enrich_quarterly(
+    combined, rev_stats = _enrich_quarterly(
         existing,
         fetched,
         keys=DEFAULT_CONTRACTS.get("fina_indicator").storage_key,
         enrich_cols=FINA_ENRICH_COLS,
         schema=schema,
         observed=observed,
+        name="fina_indicator",
+        review_root=source.parent / "disclosure_review",
     )
     if len(combined) < rows_before:
         raise ValueError(f"fina_indicator shrank: {len(combined)} < {rows_before}")
@@ -457,7 +521,10 @@ def backfill_fina_indicator(
     return {
         "table": "fina_indicator",
         "missing_periods": missing_periods,
-        "status": "empty" if fetched.empty else "ok",
+        "status": "ok" if rev_stats.get("accepted_rows") else "empty",
+        "unavailable_fields": [
+            c for c in FINA_ENRICH_COLS if c not in fetched or not fetched[c].notna().any()
+        ],
         "table_path": table_path,
         "rows_before": rows_before,
         "rows_after": len(combined),
@@ -465,6 +532,7 @@ def backfill_fina_indicator(
         "non_null_pct_before": before_pct,
         "non_null_pct": _non_null_pct(combined, ("roe_waa", "dt_eps", "profit_dedt", "ocf_to_profit")),
         "replaced_files": replaced,
+        **rev_stats,
     }
 
 
@@ -494,25 +562,30 @@ def backfill_financial_balance(
         else:
             if "report_type" not in raw or raw[["report_type", "ts_code"]].isna().any().any():
                 raise ValueError(f"{api}: missing report identity")
-            parts.append(normalize(raw).assign(_source=api))
+            norm = normalize(raw).assign(_source=api)
+            if "update_flag" in raw.columns:
+                norm["_revision_flag"] = raw["update_flag"].to_numpy()
+            parts.append(norm)
     fetched = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     enrich_cols = tuple(
         c for c in schema if c not in ("symbol", "report_date", "report_type", "pub_date", "_source")
     )
-    combined = _enrich_quarterly(
+    combined, rev_stats = _enrich_quarterly(
         existing,
         fetched,
         keys=DEFAULT_CONTRACTS.get(name).storage_key,
         enrich_cols=enrich_cols,
         schema=schema,
         observed=observed,
+        name=name,
+        review_root=source.parent / "disclosure_review",
     )
     if len(combined) < rows_before:
         raise ValueError(f"{name} shrank: {len(combined)} < {rows_before}")
     replaced, table_path = _write_by_year(source, name, combined, "report_date", schema)
     return {
         "table": name,
-        "status": "ok" if not fetched.empty else "empty",
+        "status": "ok" if rev_stats.get("accepted_rows") else "empty",
         "missing_periods": missing_periods,
         "unavailable_fields": [c for c in metrics if c not in fetched or not fetched[c].notna().any()],
         "table_path": table_path,
@@ -522,6 +595,7 @@ def backfill_financial_balance(
         "non_null_pct_before": before_pct,
         "non_null_pct": _non_null_pct(combined, metrics),
         "replaced_files": replaced,
+        **rev_stats,
     }
 
 
@@ -533,27 +607,115 @@ def _legacy_events(existing, schema):
     return old
 
 
-def _merge_events(name, old, fresh):
-    """A coarse contract key is not a license to discard different source events."""
+def _align_legacy_ranks(name, old, fresh):
+    """Only use a unique, size-matched event to recover a legacy rank or trade direction."""
+    if old.empty or fresh.empty:
+        return old
+    changes = name == "shareholder_changes"
+    amount = "change_shares" if changes else "pledge_shares"
+    if amount not in old or amount not in fresh:
+        return old
+    group = ["symbol", "announce_date", "shareholder" if changes else "pledgor"]
+    old = old.copy()
+    if "rank" not in old:
+        old["rank"] = pd.Series(pd.NA, dtype="Int64", index=old.index)
+    if changes and "direction" not in old:
+        old["direction"] = pd.Series(pd.NA, dtype="string", index=old.index)
+    unknown = old["rank"].isna()
+    if changes:
+        unknown |= old.direction.isna()
+    if not unknown.any():
+        return old
+    rows = old.loc[unknown & old[amount].notna()].assign(_idx=lambda x: x.index)
+    candidates = rows.merge(fresh, on=group, suffixes=("", "_new"), how="inner")
+    matched = candidates[amount].abs().eq(candidates[amount + "_new"].abs())
+    checks = (
+        ["direction", "after_shares", "avg_price"] if changes else ["pledgee", "start_date", "is_release"]
+    )
+    for col in checks:
+        if col + "_new" in candidates:
+            x, y = candidates[col], candidates[col + "_new"]
+            matched &= x.isna() | y.isna() | x.eq(y)
+    candidates = candidates[matched]
+    matches = candidates.loc[~candidates._idx.duplicated(keep=False)].set_index("_idx")
+    if matches.empty:
+        return old
+    missing = matches.index[matches["rank"].isna()]
+    old.loc[missing, "rank"] = matches.loc[missing, "rank_new"]
+    if changes:
+        unsigned = matches.index[matches.direction.isna() & matches.direction_new.isin(["DE", "IN"])]
+        old.loc[unsigned, "direction"] = matches.loc[unsigned, "direction_new"]
+        old.loc[unsigned, amount] = matches.loc[unsigned, amount + "_new"]
+    return old
+
+
+def _merge_events(
+    name: str,
+    old: pd.DataFrame,
+    fresh: pd.DataFrame,
+    *,
+    review_root: Path | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Quarantine ambiguous duplicate or conflicting events instead of collapsing or aborting."""
+    stats: dict[str, Any] = {"conflicting_rows_held": 0, "existing_key_conflicts": 0}
     keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
-    for frame in (old, fresh):
-        if frame[keys].isna().any().any() or frame.duplicated(keys).any():
-            raise ValueError(f"{name}: ambiguous event identity")
+    if "rank" in keys:
+        old = event_identity(name, _align_legacy_ranks(name, old, fresh))
+    if not old.empty and old.duplicated(keys).any():
+        raise ValueError(f"{name}: ambiguous existing event identity")
+    fresh = fresh.drop_duplicates().reset_index(drop=True)
+    if not fresh.empty:
+        ambiguous = fresh[keys].isna().any(axis=1) | fresh.duplicated(keys, keep=False)
+        if not old.empty and old[keys].isna().any().any():
+            # An unresolved legacy key cannot license a second copy under a new identity.
+            coarse = [k for k in keys if k not in {"direction", "rank"}]
+            unknown = pd.MultiIndex.from_frame(old.loc[old[keys].isna().any(axis=1), coarse])
+            ambiguous |= pd.MultiIndex.from_frame(fresh[coarse]).isin(unknown)
+        if ambiguous.any():
+            held_df = fresh.loc[ambiguous].copy()
+            stats["conflicting_rows_held"] = len(held_df)
+            if review_root is not None:
+                stats["review_file"] = _quarantine_conflicts(review_root / name, held_df)
+            fresh = fresh.loc[~ambiguous].copy()
     if fresh.empty or old.empty:
-        return old if fresh.empty else fresh
+        return (old if fresh.empty else fresh).reset_index(drop=True), stats
+
     left, right = old.set_index(keys), fresh.set_index(keys)
     overlap = left.index.intersection(right.index)
-    if name == "shareholder_changes" and "direction" in right and "change_shares" in left:
-        previous = left.loc[overlap, "change_shares"]
-        incoming = right.loc[overlap, "change_shares"]
-        unsigned = left.reindex(columns=["direction"]).loc[overlap, "direction"].isna()
-        repair = unsigned & previous.gt(0) & previous.eq(-incoming) & right.loc[overlap, "direction"].eq("DE")
-        left.loc[overlap[repair.fillna(False)], "change_shares"] = incoming[repair]
+    conflict_mask = pd.Series(False, index=overlap)
     for col in left.columns.intersection(right.columns).difference(["_source", "fetch_date"]):
         x, y = left.loc[overlap, col], right.loc[overlap, col]
-        if (x.notna() & y.notna() & x.ne(y)).any():
-            raise ValueError(f"{name}: conflicting event field {col}")
-    return left.combine_first(right).reset_index()
+        if pd.api.types.is_numeric_dtype(x) or pd.api.types.is_numeric_dtype(y):
+            same = pd.Series(
+                np.isclose(
+                    pd.to_numeric(x, errors="coerce").to_numpy(float, na_value=np.nan),
+                    pd.to_numeric(y, errors="coerce").to_numpy(float, na_value=np.nan),
+                    atol=1e-12,
+                    rtol=1e-10,
+                ),
+                index=overlap,
+            )
+        elif col.endswith("date"):
+            xd = pd.to_datetime(x.astype("string"), format="mixed", errors="coerce").dt.date
+            yd = pd.to_datetime(y.astype("string"), format="mixed", errors="coerce").dt.date
+            same = xd.eq(yd).fillna(False)
+        else:
+            same = x.astype("string").str.strip().eq(y.astype("string").str.strip()).fillna(False)
+        conflict_mask = conflict_mask | (x.notna() & y.notna() & ~same)
+    conflict_keys = overlap[conflict_mask.fillna(False)]
+    if len(conflict_keys):
+        conflict_df = right.loc[conflict_keys].reset_index()
+        stats["existing_key_conflicts"] = len(conflict_df)
+        print(
+            f"::warning::{name} held {len(conflict_df)} conflicting existing-key updates for review",
+            flush=True,
+        )
+        if review_root is not None:
+            saved = _quarantine_conflicts(review_root / "existing_keys" / name, conflict_df)
+            if saved is not None:
+                stats["existing_key_review_file"] = saved
+        right = right.drop(index=conflict_keys)
+    return left.combine_first(right).reset_index(), stats
 
 
 def _event_rows(parts, first, stop):
@@ -580,7 +742,6 @@ def backfill_shareholder_changes(
         raw = client.pages("stk_holdertrade", start_date=s_str, end_date=e_str, limit=3000)
         if not raw.empty:
             parts.append(raw)
-    has_de = False
     if parts:
         raw_all = _event_rows(parts, date(start_year, 1, 1), end_day)
         frame = raw_all.rename(
@@ -595,7 +756,6 @@ def backfill_shareholder_changes(
         if "in_de" in frame.columns:
             direction = frame["in_de"].astype("string").str.strip().str.upper()
             frame["direction"] = direction
-            has_de = bool(direction.eq("DE").fillna(False).any())
             if "change_shares" in frame.columns:
                 raw_shares = pd.to_numeric(frame["change_shares"], errors="coerce")
                 is_de = direction.eq("DE").fillna(False)
@@ -609,23 +769,33 @@ def backfill_shareholder_changes(
     else:
         fresh = pd.DataFrame(columns=list(schema))
     old = _legacy_events(existing, schema) if not existing.empty else pd.DataFrame(columns=list(schema))
-    combined = _merge_events("shareholder_changes", old, fresh)
+    if "direction" not in fresh:
+        fresh["direction"] = pd.NA
+    fresh = event_identity("shareholder_changes", fresh)
+    combined, merge_stats = _merge_events(
+        "shareholder_changes",
+        old,
+        fresh,
+        review_root=source.parent / "disclosure_review",
+    )
     if len(combined) < rows_before:
         raise ValueError(f"shareholder_changes shrank: {len(combined)} < {rows_before}")
-    if has_de and not (combined["change_shares"] < 0).any():
-        raise ValueError("shareholder_changes contains DE rows but no negative change_shares")
     replaced, table_path = _write_by_year(source, "shareholder_changes", combined, "announce_date", schema)
+    no_new_accepted = merge_stats["conflicting_rows_held"] + merge_stats["existing_key_conflicts"] >= len(
+        fresh
+    )
     return {
         "table": "shareholder_changes",
-        "status": "empty" if fresh.empty else "ok",
+        "status": "empty" if fresh.empty or no_new_accepted else "ok",
         "table_path": table_path,
         "rows_before": rows_before,
         "rows_after": len(combined),
         "added_rows": len(combined) - rows_before,
-        "negative_rows": int((combined["change_shares"] < 0).sum()),
-        "positive_rows": int((combined["change_shares"] > 0).sum()),
+        "negative_rows": int((combined["change_shares"] < 0).sum()) if not combined.empty else 0,
+        "positive_rows": int((combined["change_shares"] > 0).sum()) if not combined.empty else 0,
         "non_null_pct": _non_null_pct(combined, ("direction", "avg_price", "change_shares")),
         "replaced_files": replaced,
+        **merge_stats,
     }
 
 
@@ -664,7 +834,13 @@ def backfill_pledge(
             if not norm.empty
             else pd.DataFrame(columns=list(schema))
         )
-        combined = _merge_events(name, old, fresh)
+        fresh = event_identity(name, fresh)
+        combined, merge_stats = _merge_events(
+            name,
+            old,
+            fresh,
+            review_root=source.parent / "disclosure_review",
+        )
         if len(combined) < rows_before:
             raise ValueError(f"{name} shrank: {len(combined)} < {rows_before}")
         replaced, table_path = _write_by_year(source, name, combined, "announce_date", schema)
@@ -683,9 +859,86 @@ def backfill_pledge(
                 "added_rows": len(combined) - rows_before,
                 "non_null_pct": _non_null_pct(combined, check_cols),
                 "replaced_files": replaced,
+                **merge_stats,
             }
         )
     return results
+
+
+def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -> dict[str, Any]:
+    """Re-fetch each session. The staging export is evidence, not an authoritative replacement."""
+    name = "stock_suspend"
+    schema = _table_schema(name)
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    if "suspend_type" not in keys:
+        raise ValueError("Suspension and resumption must have separate identities")
+    days = calendar(source, start, stop)
+    if not days:
+        raise ValueError("stock_suspend: no confirmed sessions")
+
+    def normalize(raw):
+        frame = raw.rename(columns={"ts_code": "symbol", "trade_date": "date", "suspend_reason": "reason"})
+        if frame.columns.duplicated().any() or not set(keys).issubset(frame):
+            raise ValueError("stock_suspend: missing or duplicated identity fields")
+        frame = _cast_to_schema(frame, schema)
+        if (
+            frame[keys].isna().any().any()
+            or not frame.suspend_type.isin(["S", "R"]).all()
+            or not frame.symbol.str.fullmatch(r"\d{6}\.(SH|SZ|BJ)").all()
+        ):
+            raise ValueError("stock_suspend: invalid event identity")
+        return frame.drop_duplicates()
+
+    parts = []
+    for day in days:
+        raw = client.pages("suspend_d", trade_date=day.replace("-", ""), limit=1000)
+        if raw.empty:
+            continue
+        frame = normalize(raw)
+        if not frame.date.eq(date.fromisoformat(day)).all():
+            raise ValueError("stock_suspend: unexpected trade date")
+        parts.append(frame)
+    fresh = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=list(schema))
+    # Never invent a reason or infer a resume date from the next quote.
+    fresh = fresh.reindex(columns=list(schema))
+    stage = source.parent / "_staging/backfill_20261229/stock_suspend.parquet"
+    staged_rows = staged_total = 0
+    if stage.is_file():
+        staged = normalize(pd.read_parquet(stage))
+        staged_total = len(staged)
+        staged = staged.loc[staged.date.between(start, stop)]
+        staged_rows = len(staged)
+        if (
+            staged.duplicated(keys).any()
+            or not pd.MultiIndex.from_frame(staged[keys]).isin(pd.MultiIndex.from_frame(fresh[keys])).all()
+        ):
+            raise ValueError("stock_suspend: staging keys not verified by source")
+        # Do not import additional claims that cannot be confirmed independently.
+        joined = staged.merge(fresh, on=keys, how="left", suffixes=("", "_verified"))
+        for field in ("reason", "resume_date"):
+            if field in staged:
+                conflicts = joined[field].notna() & joined[field].ne(joined[field + "_verified"]).fillna(True)
+                if conflicts.any():
+                    raise ValueError(f"stock_suspend: unverified staging {field}")
+    old = _legacy_events(read(source, name), schema)
+    combined, stats = _merge_events(name, old, fresh, review_root=source.parent / "disclosure_review")
+    if len(combined) < len(old):
+        raise ValueError("stock_suspend: existing events lost")
+    replaced, table_path = _write_by_year(source, name, combined, "date", schema)
+    return {
+        "table": name,
+        "status": "conflict" if any(stats.values()) else ("empty" if fresh.empty else "ok"),
+        "sessions": len(days),
+        "staged_rows_verified": staged_rows,
+        "staged_total": staged_total,
+        "table_path": table_path,
+        "rows_before": len(old),
+        "rows_after": len(combined),
+        "added_rows": len(combined) - len(old),
+        "non_null_pct": _non_null_pct(combined, ("suspend_type", "reason", "resume_date")),
+        "replaced_files": replaced,
+        **stats,
+    }
 
 
 def backfill_audit_opinion(
@@ -782,13 +1035,37 @@ def backfill_audit_opinion(
     if not existing.empty:
         old = _legacy_events(existing, schema)
         if "ann_date" in old.columns:
-            old["announce_date"] = old.get("announce_date", old["ann_date"]).fillna(old["ann_date"])
+            alias = pd.to_datetime(old.pop("ann_date").astype("string"), format="mixed").dt.date
+            disclosed = old.get("announce_date", alias)
+            if (disclosed.notna() & alias.notna() & disclosed.ne(alias)).any():
+                raise ValueError("audit_opinion: conflicting announcement dates")
+            old["announce_date"] = disclosed.fillna(alias)
     else:
         old = pd.DataFrame(columns=list(schema))
-    combined = _merge_events("audit_opinion", old, fresh)
+    # Recover an omitted announcement only when all known business facts
+    # identify exactly one provider filing. Never use the report date as a proxy.
+    if not old.empty:
+        if "announce_date" not in old:
+            old["announce_date"] = pd.Series(None, index=old.index, dtype=object)
+        for index, record in old.loc[old.announce_date.isna()].iterrows():
+            matches = fresh
+            for field in ("symbol", "report_date", "opinion_type", "auditor"):
+                if pd.notna(record.get(field)):
+                    if field not in matches:
+                        matches = matches.iloc[:0]
+                        break
+                    matches = matches.loc[matches[field].eq(record[field])]
+            if len(matches) == 1 and pd.notna(record.get("opinion_type")):
+                old.loc[index, "announce_date"] = matches.iloc[0].announce_date
+    combined, merge_stats = _merge_events(
+        "audit_opinion",
+        old,
+        fresh,
+        review_root=source.parent / "disclosure_review",
+    )
     if len(combined) < rows_before:
         raise ValueError(f"audit_opinion shrank: {len(combined)} < {rows_before}")
-    pct = _non_null_pct(combined, ("announce_date", "ann_date", "opinion_type"))
+    pct = _non_null_pct(combined, ("announce_date", "opinion_type"))
     if not combined.empty and pct["announce_date"] < 100.0:
         raise ValueError(f"audit_opinion announce_date has nulls: {pct['announce_date']}%")
     replaced, table_path = _write_by_year(source, "audit_opinion", combined, "report_date", schema)
@@ -802,6 +1079,7 @@ def backfill_audit_opinion(
         "added_rows": len(combined) - rows_before,
         "non_null_pct": pct,
         "replaced_files": replaced,
+        **merge_stats,
     }
 
 
@@ -837,6 +1115,10 @@ def run_backfill(
 
     from scripts.fulla_panels import option_windows
 
+    if set(tables).intersection(MAINTENANCE) and len(tables) != 1:
+        raise ValueError("Maintenance requires a separate verified snapshot")
+    if "option_stats_rebuild" in tables and len(tables) != 1:
+        raise ValueError("Recompute options independently of quote ingestion")
     if option_ranges and tables != ["option_stats"]:
         raise ValueError("Only option_stats supports explicit option ranges")
     if require_sh_sz and tables != ["daily_basic"]:
@@ -885,6 +1167,8 @@ def run_backfill(
                 observed=observed,
             )
         )
+    if "stock_suspend" in tables:
+        results.append(backfill_stock_suspend(source, client, start, stop))
     if "audit_opinion" in tables:
         results.append(
             backfill_audit_opinion(
@@ -907,11 +1191,21 @@ def run_backfill(
         reference_days = sum(check_reference(source, a, b) for a, b in windows)
     if "money_flow" in tables:
         results.append(backfill_money_flow(source, client, start, stop))
+    if tables[0] in MAINTENANCE:
+        results.extend(run_maintenance(source, tables[0], start, stop, client=client))
+        if not results:
+            raise ValueError("Nothing to maintain")
+    for name in (*DERIVED_STATEMENTS, "option_stats_rebuild"):
+        if name in tables:
+            from scripts.fulla_views import rebuild_view
+
+            results.append(rebuild_view(source, name, start, stop, observed))
     replaced_tables = [r["table"] for r in results]
     replaced_table_paths = sorted({r["table_path"] for r in results})
     replaced_files = sorted({p for r in results for p in r.get("replaced_files", [])})
 
     appended = primary
+    appended.extend(backfill_supplements(source, client, start, stop, observed, tables))
     if set(tables).intersection(EXTERNAL_TABLES):
         from scripts.fulla_cross_market import backfill_external
 
@@ -951,6 +1245,27 @@ def run_backfill(
         name = result["table"]
         if verification["by_table"].get(name, 0) != result["rows_after"]:
             raise ValueError(f"Row count mismatch for {name}")
+        if result.get("maintenance"):
+            # Build has compared the entire multiset of each touched partition.
+            # Exercise one bounded read without loading a 12-year daily panel.
+            part = DEFAULT_CONTRACTS.get(name).partition_spec
+            query = DataQuery(name, all_revisions=True, columns=(part,) if part else ())
+            if ro.query(query).status != ResultStatus.COMPLETE:
+                raise ValueError(f"Maintenance readback failed for {name}")
+            continue
+        if name == "money_flow":
+            for year in result.get("accepted_years", {}).values():
+                q = ro.query(
+                    DataQuery(
+                        name, columns=("date", "net_mf_volume_shares"), start=year["first"], end=year["last"]
+                    )
+                )
+                if (
+                    q.status != ResultStatus.COMPLETE
+                    or q.data.dropna(subset=["net_mf_volume_shares"]).date.nunique() != year["sessions"]
+                ):
+                    raise ValueError(f"Money flow readback failed for {year['first']} to {year['last']}")
+            continue
         if result["status"] != "ok" or name == "daily_basic":
             continue
         if name in ("option_daily", "option_stats") and option_ranges:
@@ -963,10 +1278,8 @@ def run_backfill(
                 ):
                     raise ValueError(f"Readback failed for {name} {first} to {last}: {q.status}")
             continue
-        bounds = (
-            {"start": start, "end": stop} if name in ("money_flow", "option_daily", "option_stats") else {}
-        )
-        if name in (*PRIMARY, "money_flow", "option_daily"):
+        bounds = {"start": start, "end": stop} if name in ("option_daily", "option_stats") else {}
+        if name in (*PRIMARY, "option_daily"):
             bounds["start"] = bounds["end"] = result["last_session"]
         q = ro.query(DataQuery(name, columns=(), all_revisions=True, **bounds))
         if q.status != ResultStatus.COMPLETE:
@@ -1001,6 +1314,14 @@ def run_backfill(
                 entry["latest"] = panel["latest"]
                 entry.setdefault("state", "cached")
             cov[tname] = entry
+        if "money_flow" in tables:
+            money = next(r for r in results if r["table"] == "money_flow")
+            scopes = dict(routine.get("historical_scopes") or {})
+            history = dict(scopes.get("money_flow") or {})
+            for window in money.get("accepted_years", {}).values():
+                history[f"{window['first']}/{window['last']}"] = {**window, "snapshot": new_sid}
+            scopes["money_flow"] = history
+            routine["historical_scopes"] = scopes
         if option_ranges:
             scopes = dict(routine.get("historical_scopes") or {})
             for dataset in ("option_daily", "option_stats"):
@@ -1021,7 +1342,8 @@ def run_backfill(
             routine["historical_scopes"] = scopes
         routine["coverage"] = cov
         updated_manifest["routine"] = routine
-        manifest_path.write_text(
+        write_text_atomic(
+            manifest_path,
             json.dumps(updated_manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
@@ -1031,7 +1353,14 @@ def run_backfill(
         "reference_sessions": reference_days,
         "requested_ranges": window_names,
         "publishable": max_audit_symbols == 0
-        and all(r["status"] == "ok" and not r.get("missing_periods") for r in results)
+        and all(
+            not r.get("missing_periods")
+            and (
+                r["status"] == "ok"
+                or (tables == ["money_flow"] and r["status"] == "partial" and bool(r.get("accepted_years")))
+            )
+            for r in results
+        )
         and (
             reference_days is not None
             or not set(tables).intersection({"daily_basic", "money_flow", "option_daily", "option_stats"})
@@ -1074,9 +1403,19 @@ def _render_markdown(report: dict[str, Any]) -> str:
     ]
     for r in report["results"]:
         pct = ", ".join(f"{k}={v}%" for k, v in r.get("non_null_pct", {}).items())
+        notes = []
+        if r.get("skipped_years"):
+            notes.append(f"NOT published: {r['skipped_years']}")
+        if r.get("revisions_resolved"):
+            notes.append(f"resolved={r['revisions_resolved']}")
+        if r.get("conflicting_rows_held"):
+            notes.append(f"held={r['conflicting_rows_held']}")
+        if r.get("existing_key_conflicts"):
+            notes.append(f"existing_conflicts={r['existing_key_conflicts']}")
+        status = r["status"] if not notes else f"{r['status']} ({', '.join(notes)})"
         lines.append(
             f"| `{r['table']}` | {r['rows_before']} | {r['rows_after']} | "
-            f"+{r['added_rows']} | {r['status']} | {pct} |"
+            f"+{r['added_rows']} | {status} | {pct} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1101,7 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
     end_year = int(args.end_year) if str(args.end_year).strip() else observed.year
     tables = _parse_tables(args.tables)
     cache = os.getenv("FULLA_CHECKPOINT_DIR")
-    client = TushareBackfillClient(checkpoint_dir=Path(cache) if cache else None)
+    client = TushareBackfillClient(checkpoint_dir=Path(cache) if cache else None, observed=observed)
     report = run_backfill(
         args.root,
         client,
@@ -1116,7 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
         end_date=args.end_date,
     )
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(
+    write_text_atomic(
+        args.report,
         json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )

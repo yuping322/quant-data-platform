@@ -63,3 +63,24 @@ def test_sealed_retry_requires_complete_days_and_real_page_keys(tmp_path):
     client.checkpoint_dir = new
     assert len(client.call("daily_basic", trade_date="20210104", offset=0, limit=5000)) == 5000
     assert client.hits == 1 and len(list(new.rglob("*.parquet"))) == 2
+
+
+def test_incremental_archive_skips_verified_pages_only(tmp_path):
+    pages, bundles, restored = (tmp_path / name for name in ("pages", "zips", "restored"))
+    old = pages / filename(b"first")
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"first")
+    assert bundle.pack(pages, bundles) == 1
+    baseline = tmp_path / "baseline"
+    baseline.write_text(filename(b"first") + "\n")
+    original = set(bundles.glob("*.zip"))
+    assert bundle.pack(pages, bundles, baseline=baseline) == 0
+    new = pages / filename(b"second").replace("a" * 64, "aa" + "b" * 62)
+    new.write_bytes(b"second")
+    assert bundle.pack(pages, bundles, baseline=baseline) == 1
+    with ZipFile(next(iter(set(bundles.glob("*.zip")) - original))) as delta:
+        assert delta.namelist() == [new.relative_to(pages).as_posix()]
+    assert bundle.unpack(restored, bundles) == 2
+    old.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Corrupt"):
+        bundle.pack(pages, bundles, baseline=baseline)

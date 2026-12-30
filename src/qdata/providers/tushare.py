@@ -25,8 +25,10 @@ from typing import Any
 
 import pandas as pd
 
-from qdata.time_utils import shanghai_today
+from qdata.time_utils import parse_iso_date_series, shanghai_today
 
+from ._free_utils import resolve_instruments
+from ._paging import collect_pages
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -232,17 +234,7 @@ def _fmt_ts_date(value: Any) -> str | None:
 
 
 def _iso_date_series(series: pd.Series) -> pd.Series:
-    raw = series
-    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
-        non_na = raw.dropna()
-        if (
-            not non_na.empty
-            and (non_na % 1 == 0).all()
-            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-        ):
-            str_ser = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
-            return pd.to_datetime(str_ser, format="%Y%m%d", errors="coerce").dt.strftime("%Y-%m-%d")
-    return pd.to_datetime(raw, errors="coerce").dt.strftime("%Y-%m-%d")
+    return parse_iso_date_series(series)
 
 
 def _num(frame: pd.DataFrame, col: str) -> pd.Series:
@@ -541,10 +533,13 @@ def _normalize_financial_income(df: pd.DataFrame) -> pd.DataFrame:
         "compr_inc_attr_p": "comprehensive_income_parent",
         "assets_impair_loss": "asset_impairment_loss",
         "credit_impa_loss": "credit_impairment_loss",
+        "fv_value_chg_gain": "fair_value_change_income",
     }
     for src, dst in mapping.items():
         if src in df.columns:
             out[dst] = _num(df, src)
+    if "total_revenue" in out:
+        out["total_operating_revenue"] = out["total_revenue"]
     return out
 
 
@@ -585,10 +580,32 @@ def _normalize_financial_balance(df: pd.DataFrame) -> pd.DataFrame:
         "contract_liab": "contract_liabilities",
         "minority_int": "minority_interest",
         "goodwill": "goodwill",
+        "oth_receiv": "other_receivables",
+        "notes_payable": "notes_payable",
+        "cip": "construction_in_progress",
+        "adv_receipts": "advance_receipts",
+        "payroll_payable": "employee_benefits_payable",
+        "taxes_payable": "tax_payable",
+        "div_payable": "dividend_payable",
+        "int_payable": "interest_payable",
+        "lt_eqt_invest": "long_term_equity_investment",
+        "invest_real_estate": "investment_property",
+        "defer_tax_assets": "deferred_tax_assets",
+        "defer_tax_liab": "deferred_tax_liabilities",
+        "oth_cur_assets": "other_current_assets",
+        "oth_nca": "other_non_current_assets",
+        "oth_cur_liab": "other_current_liabilities",
+        "oth_ncl": "other_non_current_liabilities",
+        "use_right_assets": "right_of_use_assets",
+        "oth_eqt_tools": "other_equity_instruments",
     }
     for src, dst in mapping.items():
         if src in df.columns:
             out[dst] = _num(df, src)
+    for source, target in (("total_current_assets", "current_assets"),
+                           ("total_current_liabilities", "current_liabilities")):
+        if source in out:
+            out[target] = out[source]
     return out
 
 
@@ -606,6 +623,10 @@ def _normalize_financial_cashflow(df: pd.DataFrame) -> pd.DataFrame:
         "n_cash_flows_fnc_act": "financing_cf",
         "n_incr_cash_cash_equ": "net_increase_cash",
         "c_pay_to_for_empl": "employee_cash",
+        "c_paid_to_for_empl": "employee_cash",
+        "c_paid_goods_s": "goods_service_cash",
+        "c_disp_withdrwl_invest": "invest_disposal_cash",
+        "c_recp_return_invest": "invest_income_cash",
         "c_paid_for_taxes": "tax_cash",
         "c_fr_sale_sg": "goods_sale_cash",
         "free_cashflow": "free_cash_flow",
@@ -621,6 +642,15 @@ def _normalize_financial_cashflow(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+# inv_turn is not in Tushare's default field set. Request ratios explicitly;
+# never substitute turnover days or a single-quarter figure for a yearly ratio.
+FINA_FIELDS = (
+    "ts_code,ann_date,end_date,eps,dt_eps,bps,roe,roe_waa,roa,grossprofit_margin,netprofit_margin,"
+    "debt_to_assets,current_ratio,quick_ratio,ocf_to_or,ocf_to_profit,or_yoy,op_yoy,netprofit_yoy,"
+    "dt_netprofit_yoy,profit_dedt,equity_yoy,assets_yoy,assets_turn,ar_turn,inv_turn,cash_ratio,update_flag"
+)
+
+
 def _normalize_fina_indicator(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame()
     out["symbol"] = df["ts_code"].astype(str)
@@ -630,18 +660,21 @@ def _normalize_fina_indicator(df: pd.DataFrame) -> pd.DataFrame:
         "eps", "dt_eps", "bps", "roe", "roe_waa", "roa", "grossprofit_margin", "netprofit_margin",
         "debt_to_assets", "current_ratio", "quick_ratio", "ocf_to_or", "ocf_to_profit",
         "or_yoy", "op_yoy", "netprofit_yoy", "profit_dedt", "equity_yoy", "assets_yoy",
-        "assets_turnover", "ar_turnover", "inv_turnover", "cash_ratio",
+        "assets_turnover", "ar_turnover", "inventory_turnover", "ap_turnover", "cash_ratio",
+        "netprofit_cut_yoy", "equity_to_asset", "free_cash_flow",
     ):
         if col in df.columns:
-            dst = "inventory_turnover" if col == "inv_turnover" else col
-            out[dst] = _num(df, col)
+            out[col] = _num(df, col)
     for src, dst in (
         ("assets_turn", "assets_turnover"),
         ("ar_turn", "ar_turnover"),
         ("inv_turn", "inventory_turnover"),
+        ("inv_turnover", "inventory_turnover"),
+        ("ap_turn", "ap_turnover"),
     ):
-        if src in df.columns and dst not in out.columns:
-            out[dst] = _num(df, src)
+        if src in df.columns:
+            values = _num(df, src)
+            out[dst] = out[dst].fillna(values) if dst in out else values
     if "dt_netprofit_yoy" in df.columns and "netprofit_cut_yoy" not in out.columns:
         out["netprofit_cut_yoy"] = _num(df, "dt_netprofit_yoy")
     return out
@@ -712,6 +745,9 @@ class TushareProvider(Provider):
         assert last_exc is not None
         raise last_exc
 
+    def _pages(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
+        return collect_pages(lambda limit, offset: self._call(endpoint, **kwargs, limit=limit, offset=offset))
+
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         ds = request.dataset
         start = _fmt_ts_date(request.start)
@@ -739,43 +775,35 @@ class TushareProvider(Provider):
     ) -> pd.DataFrame:
         fetch_date = _iso_date_str(trade_date)
 
-        # Daily cross-sectional endpoints (one call per trade_date)
-        if dataset == "stock_daily":
-            raw = self._call("daily", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_stock_daily(raw) if not raw.empty else raw
-        if dataset == "stock_valuation":
-            raw = self._call("daily_basic", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_stock_valuation(raw) if not raw.empty else raw
-        if dataset == "adj_factor":
-            raw = self._call("adj_factor", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_adj_factor(raw) if not raw.empty else raw
-        if dataset == "stk_limit_price":
-            raw = self._call("stk_limit", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_stk_limit(raw) if not raw.empty else raw
-        if dataset == "money_flow":
-            raw = self._call("moneyflow", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_money_flow(raw) if not raw.empty else raw
-        if dataset == "etf_hist":
-            raw = self._call("fund_daily", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_etf_hist(raw) if not raw.empty else raw
-        if dataset == "margin_trading":
-            raw = self._call("margin_detail", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_margin_trading(raw) if not raw.empty else raw
-        if dataset == "dragon_tiger":
-            raw = self._call("top_list", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_dragon_tiger(raw) if not raw.empty else raw
-        if dataset == "block_trade":
-            raw = self._call("block_trade", trade_date=trade_date) if trade_date else pd.DataFrame()
-            return _normalize_block_trade(raw) if not raw.empty else raw
-        if dataset == "north_money":
-            kwargs = {"trade_date": trade_date} if trade_date else {"start_date": start, "end_date": end}
-            raw = self._call("moneyflow_hsgt", **kwargs)
-            return _normalize_north_money(raw) if not raw.empty else raw
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
+        days = (
+            {"start_date": start, "end_date": end} if start and start != end else {"trade_date": trade_date}
+        )
+        daily: dict[str, tuple[str, Callable[[pd.DataFrame], pd.DataFrame]]] = {
+            "stock_daily": ("daily", _normalize_stock_daily),
+            "stock_valuation": ("daily_basic", _normalize_stock_valuation),
+            "adj_factor": ("adj_factor", _normalize_adj_factor),
+            "stk_limit_price": ("stk_limit", _normalize_stk_limit),
+            "money_flow": ("moneyflow", _normalize_money_flow),
+            "etf_hist": ("fund_daily", _normalize_etf_hist),
+            "margin_trading": ("margin_detail", _normalize_margin_trading),
+            "dragon_tiger": ("top_list", _normalize_dragon_tiger),
+            "block_trade": ("block_trade", _normalize_block_trade),
+            "north_money": ("moneyflow_hsgt", _normalize_north_money),
+        }
+        if dataset in daily:
+            if not trade_date:
+                return pd.DataFrame()
+            api, normalize = daily[dataset]
+            raw = self._pages(api, **days)
+            if instruments and "ts_code" in raw:
+                raw = raw.loc[raw.ts_code.isin(instruments)]
+            return normalize(raw) if not raw.empty else raw
         if dataset == "index_daily":
-            codes = tuple(request.instruments) if request.instruments else self._index_codes
+            codes = instruments or self._index_codes
             parts: list[pd.DataFrame] = []
             for code in codes:
-                raw = self._call(
+                raw = self._pages(
                     "index_daily",
                     ts_code=code,
                     start_date=start or trade_date,
@@ -789,10 +817,13 @@ class TushareProvider(Provider):
         if dataset == "trading_calendar":
             cal_start = str(request.parameters.get("cal_start") or "19900101")
             cal_end = str(request.parameters.get("cal_end") or f"{shanghai_today().year + 1}1231")
-            raw = self._call("trade_cal", exchange="SSE", start_date=cal_start, end_date=cal_end)
+            raw = self._pages("trade_cal", exchange="SSE", start_date=cal_start, end_date=cal_end)
             return _normalize_trade_cal(raw, fetch_date) if not raw.empty else raw
         if dataset == "stock_info":
-            raw = self._call("stock_basic", list_status="L")
+            listings = [self._pages("stock_basic", list_status=status) for status in ("L", "D", "P")]
+            raw = pd.concat(listings, ignore_index=True).drop_duplicates()
+            if not raw.empty and raw.ts_code.duplicated().any():
+                raise ValueError("Inconsistent listing status for stock_basic")
             return _normalize_stock_info(raw, fetch_date) if not raw.empty else raw
 
         # Quarterly PIT Financials (queried by ann_date for strict incremental PIT)
@@ -804,23 +835,26 @@ class TushareProvider(Provider):
         }
         if dataset in fin_dispatch:
             endpoint, norm_fn = fin_dispatch[dataset]
-            if trade_date:
-                page: dict[str, Any] = {
-                    key: request.parameters[key] for key in ("limit", "offset") if key in request.parameters
-                }
-                if request.instruments:
-                    page["ts_code"] = ",".join(request.instruments)
-                raw = self._call(endpoint, ann_date=trade_date, **page)
-                if request.instruments and not raw.empty and (
-                    "ts_code" not in raw or not raw.ts_code.isin(request.instruments).all()
-                ):
-                    raise ValueError("Financial request ignored security scope")
-                if page and not raw.empty and (
-                    "ann_date" not in raw or not raw.ann_date.astype(str).eq(trade_date).all()
-                ):
-                    raise ValueError("Financial page ignored announcement date")
+            single = trade_date and (not start or start == end)
+            params: dict[str, Any] = {"ann_date": trade_date} if single else days
+            if instruments:
+                params["ts_code"] = ",".join(instruments)
+            if dataset == "fina_indicator":
+                params["fields"] = FINA_FIELDS
+            page = {key: request.parameters[key] for key in ("limit", "offset") if key in request.parameters}
+            # FullA owns its page checkpoints, including the first (unbounded) call.
+            if page or request.parameters.get("include_revision_flag"):
+                raw = self._call(endpoint, **params, **page)
             else:
-                raw = self._call(endpoint, start_date=start, end_date=end)
+                raw = self._pages(endpoint, **params)
+            if instruments and not raw.empty and (
+                "ts_code" not in raw or not raw.ts_code.isin(instruments).all()
+            ):
+                raise ValueError("Financial request ignored security scope")
+            if single and (page or instruments) and not raw.empty and (
+                "ann_date" not in raw or not raw.ann_date.astype(str).eq(trade_date).all()
+            ):
+                raise ValueError("Financial page ignored announcement date")
             if raw.empty:
                 return raw
             result = norm_fn(raw)

@@ -38,7 +38,7 @@ def test_etf_without_visible_disclosure():
         feeds.etf_publication(nav.assign(ann_date="20261222"), DAY)
 
 
-def test_etf_replay_and_blocked_undated_shares(tmp_path):
+def test_etf_replay_and_conservative_undated_shares(tmp_path):
     (tmp_path / "meta").mkdir()
     pd.DataFrame({"date": [DAY], "is_trading_day": True}).to_parquet(
         tmp_path / "meta/trading_calendar.parquet"
@@ -63,7 +63,11 @@ def test_etf_replay_and_blocked_undated_shares(tmp_path):
     client = SimpleNamespace(call=query)
     names = ["etf_nav_premium", "etf_share_flow"]
     premium, shares = feeds.backfill_external(tmp_path, client, DAY, DAY, DAY, names)
-    assert shares["status"] == "missing_publication" and shares["added_rows"] == 0
+    assert shares["status"] == "ok" and shares["added_rows"] == shares["observation_only"] == 1
+    rows = pd.read_parquet(tmp_path / shares["table_path"])
+    assert rows.ann_date.isna().all() and rows.available_at.item() == date(2026, 12, 25)
+    replay = feeds.backfill_external(tmp_path, client, DAY, DAY, date(2026, 12, 26), names)
+    assert replay[1]["added_rows"] == 0
     assert premium["added_rows"] == 1
     assert feeds.backfill_external(tmp_path, client, DAY, DAY, DAY, names)[0]["added_rows"] == 0
 

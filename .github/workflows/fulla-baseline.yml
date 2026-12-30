@@ -60,6 +60,10 @@ jobs:
           [[ "$sid" =~ ^snap_[0-9]{14}_[a-f0-9]{10}$ ]]
           rclone copyto "$LAKE/snapshots/$sid.json" "$root/snapshots/$sid.json"
           rclone copyto "$LAKE/manifest.json" "$root/manifest.json"
+          if [[ "$(jq -r .v2_snapshot_id "$root/manifest.json")" != "$sid" ]]; then
+            rclone copyto "$LAKE/snapshots/receipts/$sid.json" "$root/manifest.json" --checksum
+            test "$(jq -r .v2_snapshot_id "$root/manifest.json")" = "$sid"
+          fi
           module=scripts.fulla_baseline
           if [[ "$PROBE" == true ]]; then module=scripts.fulla_panel_probe; fi
           if [[ -n "$SAMPLE_TABLES" ]]; then

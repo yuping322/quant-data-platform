@@ -82,7 +82,8 @@ def test_complete_days_and_tagged_shares_only(feed, tmp_path):
         assert append(tmp_path, name, frame, "sina")["added"] == len(frame)
     replay = news.fetch_news(TODAY)
     for name, frame in replay.items():
-        assert append(tmp_path, name, frame, "sina")["added"] == 0
+        report = append(tmp_path, name, frame, "sina")
+        assert report["added"] == 0 and report["state"] == "ok"
     assert read(tmp_path, "news_raw").first_seen_at.eq(raw.first_seen_at.iloc[0]).all()
 
 

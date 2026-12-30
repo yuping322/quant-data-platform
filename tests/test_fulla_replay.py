@@ -122,7 +122,12 @@ def test_replay_backfills_interior_gap_on_published_calendar(monkeypatch, tmp_pa
             return result
 
         monkeypatch.setattr(sessions, "update", skip_gap)
-    pro = SimpleNamespace(daily=daily, adj_factor=adj_factor, moneyflow_hsgt=moneyflow_hsgt)
+    def daily_basic(trade_date):
+        return pd.DataFrame({"trade_date": [trade_date], "ts_code": ["000001.SZ"], "turnover_rate": [5]})
+
+    pro = SimpleNamespace(
+        daily=daily, adj_factor=adj_factor, moneyflow_hsgt=moneyflow_hsgt, daily_basic=daily_basic
+    )
     monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda *a, **kw: pro))
     monkeypatch.setattr(replay, "weekly", weekly)
     if fault == "none":

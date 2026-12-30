@@ -16,6 +16,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from qdata.time_utils import parse_shanghai_series
+
 from .spi import ProviderBinding
 
 ROLE_ORDER = {"authoritative": 0, "supplement": 1, "verification": 2, "emergency": 3}
@@ -63,34 +65,29 @@ def _rank(binding: ProviderBinding) -> tuple[int, int, str]:
 
 
 def _is_date_like_series(series: pd.Series, col_name: str) -> bool:
+    if col_name == "date" or col_name.endswith("_date"):
+        return True
     if pd.api.types.is_datetime64_any_dtype(series):
         return True
     non_null = series.dropna()
     if non_null.empty:
-        return col_name == "date" or col_name.endswith("_date")
+        return False
     sample = non_null.iloc[0]
     return isinstance(sample, (date, datetime, pd.Timestamp))
 
 
 def _normalize_pk_column(series: pd.Series) -> pd.Series:
-    if pd.api.types.is_datetime64_any_dtype(series):
-        return series.dt.strftime("%Y-%m-%d")
-    raw = series
-    if pd.api.types.is_integer_dtype(raw) or pd.api.types.is_float_dtype(raw):
-        non_na = raw.dropna()
-        if (
-            not non_na.empty
-            and (non_na % 1 == 0).all()
-            and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-        ):
-            raw = raw.map(lambda v: f"{int(v)}" if pd.notna(v) else None).astype("string")
-    parsed = pd.to_datetime(raw, errors="coerce")
-    if parsed.notna().sum() == series.notna().sum() and series.notna().any():
+    parsed = parse_shanghai_series(series)
+    if (series.notna() & parsed.isna()).any():
+        raise ValueError(f"Invalid temporal key in {series.name}")
+    if parsed.dt.normalize().eq(parsed).where(parsed.notna(), True).all():
         return parsed.dt.strftime("%Y-%m-%d")
-    return series.map(
-        lambda v: v.strftime("%Y-%m-%d")
-        if isinstance(v, (date, datetime, pd.Timestamp))
-        else v
+    # Retain subsecond precision too. Normalize midnight consistently with
+    # date-only values from a second source for the same key.
+    return parsed.map(
+        lambda stamp: None if pd.isna(stamp) else (
+            stamp.date().isoformat() if stamp == stamp.normalize() else stamp.isoformat()
+        )
     )
 
 

@@ -9,7 +9,6 @@ and ``AkShareOptionStatsProvider`` (option_stats), plus native v2 Tushare ``Inge
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import time
 from dataclasses import dataclass
@@ -493,44 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    market_data_dir = args.root / "market_data"
-    market_data_dir.mkdir(parents=True, exist_ok=True)
-
-    results: list[dict[str, Any]] = []
-    macro_provider = MacroFreeProvider()
-    option_provider = AkShareOptionStatsProvider()
-    for spec in selected:
-        if spec.source == "akshare":
-            res = backfill_akshare_table(
-                spec,
-                market_data_dir,
-                start_date=args.start,
-                end_date=args.end,
-                macro_provider=macro_provider,
-                option_provider=option_provider,
-            )
-        else:
-            res = backfill_tushare_table(
-                spec,
-                market_data_dir,
-                start_date=args.start,
-                end_date=args.end,
-            )
-        results.append(res)
-        print(
-            f"[{res['status'].upper():16s}] {spec.table:26s} "
-            f"source={spec.source:7s} rows={res.get('rows', 0):6d} "
-            f"elapsed={res.get('elapsed_s', 0):4.1f}s"
-        )
-
-    from qdata.storage._io import write_text_atomic
-
-    report_path = args.root / "staging" / "_logs" / f"backfill_{args.end}.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(report_path, json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-
-    failed = [r for r in results if r["status"] == "failed"]
-    return 1 if results and len(failed) == len(results) else 0
+    parser.error("Retired write path. Use fulla-backfill or routine-data-update on a verified snapshot.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,144 @@
+"""Bounded view rebuild, sealed daily rows and source-specific option retries."""
+
+from datetime import date
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from scripts.fulla_coverage import append, read
+from scripts.fulla_news_views import _industries, _with_history
+from scripts.fulla_panels import _recover_options
+from scripts.fulla_views import option_stats, rebuild_view, statement_view
+
+DAY = date(2025, 4, 1)
+PERIOD = date(2025, 3, 31)
+LATER = date(2025, 4, 2)
+
+
+def test_derived_financial_rebuild_preserves_the_observed_revision_and_dates(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "symbol": "a",
+            "report_date": [PERIOD, PERIOD, PERIOD, DAY],
+            "pub_date": [DAY, LATER, PERIOD, PERIOD],
+            "or_yoy": [4, 5, 3, 0],
+            "netprofit_yoy": [5, 8, 1, 0],
+            "assets_turnover": [7, 8, 9, 0],
+        }
+    )
+    append(tmp_path, "fina_indicator", frame, "test")
+    old = pd.DataFrame({"symbol": ["a"], "report_date": PERIOD, "pub_date": DAY, "operating_revenue_yoy": 42})
+    append(tmp_path, "finance_indicators", old, "test")
+    report = rebuild_view(tmp_path, "finance_indicators", PERIOD, PERIOD, LATER)
+    assert report["filled_values"] == 2 and report["added_rows"] == 2
+    assert rebuild_view(tmp_path, "finance_indicators", PERIOD, PERIOD, LATER)["added_rows"] == 0
+    saved = read(tmp_path, "finance_indicators").sort_values("pub_date")
+    assert list(saved.operating_revenue_yoy) == [3, 42, 5]
+    assert list(saved.net_profit_yoy) == [1, 5, 8]
+    assert list(saved.total_asset_turnover) == [9, 7, 8]
+
+
+def test_goodwill_has_no_proxy_impairment_and_keeps_revisions(tmp_path):
+    data = pd.DataFrame(
+        {
+            "symbol": "a",
+            "report_type": "1",
+            "report_date": PERIOD,
+            "pub_date": [DAY, LATER],
+            "goodwill": [4, 5],
+            "asset_impairment_loss": [99, 98],
+            "goodwill_impairment": [None, 10],
+            "long_term_debt": [4, 7],
+        }
+    )
+    path = tmp_path / "quarterly/financial_balance.parquet"
+    path.parent.mkdir()
+    data.to_parquet(path)
+    report = statement_view(tmp_path, "goodwill", LATER)
+    assert len(report) == 2 and report.goodwill_impairment.dropna().tolist() == [10]
+    assert statement_view(tmp_path, "balance_detailed", DAY).long_term_loan.tolist() == [4]
+
+
+def test_sentiment_history_is_causal_and_ties_are_stable(tmp_path):
+    days = pd.date_range(end=PERIOD, periods=20)
+    history = pd.DataFrame({"symbol": "a", "date": days, "sentiment_mean": [-1, 1] * 10})
+    append(tmp_path, "news_sentiment_daily", history, "test")
+    incoming = pd.DataFrame(
+        {"symbol": ["b", "a", "a"], "date": [DAY, DAY, LATER], "sentiment_mean": [1, 1, 0], "news_volume": 1}
+    )
+    with_z = _with_history(tmp_path, incoming)
+    assert with_z.sentiment_zscore.iloc[1] == pytest.approx((19 / 20) ** 0.5)
+    assert pd.isna(with_z.sentiment_zscore.iloc[0])
+    append(
+        tmp_path,
+        "industry",
+        pd.DataFrame({"symbol": ["a", "b"], "industry_l1": "X", "fetch_date": DAY}),
+        "test",
+    )
+    groups = _industries(tmp_path, with_z)
+    assert groups.sentiment_zscore_mean.iloc[0] == with_z.sentiment_zscore.iloc[1]
+    assert groups.top_stocks.iloc[0].startswith('[{"symbol":"a"')
+
+
+def test_rebuild_pcr_checks_raw_session_and_conserves_bars(tmp_path):
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [DAY], "symbol": ["A"]}).to_parquet(tmp_path / "daily/stock_daily.parquet")
+    pd.DataFrame({"date": [DAY], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    info = pd.DataFrame(
+        {
+            "name": "300ETF",
+            "exchange": "SSE",
+            "ts_code": ["C", "P"],
+            "call_put": ["C", "P"],
+            "list_date": PERIOD,
+            "maturity_date": LATER,
+            "fetch_date": LATER,
+        }
+    )
+    bars = pd.DataFrame(
+        {
+            "ts_code": ["C", "P"],
+            "date": DAY,
+            "volume": [10, 20],
+            "amount": 1,
+            "open_interest": 2,
+            "exchange": [None, "SSE"],
+        }
+    )
+    append(tmp_path, "option_list", info, "test")
+    append(tmp_path, "option_daily", bars, "test")
+    append(
+        tmp_path,
+        "option_stats",
+        pd.DataFrame({"underlying_code": ["510300.SH"], "date": DAY, "pcr_volume": 0.3}),
+        "test",
+    )
+    sealed = option_stats(tmp_path, DAY, DAY)
+    assert sealed.empty and sealed.attrs["sealed_rows"] == 1
+    report = rebuild_view(tmp_path, "option_stats_rebuild", DAY, DAY, LATER)
+    assert report["recomputed_keys"] == 1
+    assert read(tmp_path, "option_stats").pcr_volume.item() == 2
+    append(tmp_path, "option_list", info.iloc[:1].assign(ts_code="missing"), "test")
+    with pytest.raises(ValueError, match="Incomplete options"):
+        rebuild_view(tmp_path, "option_stats_rebuild", DAY, DAY, LATER)
+    assert read(tmp_path, "option_stats").pcr_volume.item() == 2
+
+
+def test_missing_contract_day_retry_without_venue_filter():
+    master = pd.DataFrame(
+        {"ts_code": ["1001.SH"], "exchange": "SSE", "list_date": PERIOD, "maturity_date": LATER}
+    )
+    bars = pd.DataFrame({"ts_code": ["other"], "date": ["20250401"], "volume": 1})
+
+    def pages(api, **kwargs):
+        if "exchange" in kwargs:
+            return pd.DataFrame()
+        assert kwargs["ts_code"] == "1001.SH" and kwargs["trade_date"] == "20250401"
+        return pd.DataFrame({"ts_code": ["1001.SH"], "trade_date": ["20250401"], "vol": 12})
+
+    data, count = _recover_options(SimpleNamespace(pages=pages), master, bars, {str(DAY): 1})
+    assert count == 1 and data.volume.tolist() == [1, 12]

@@ -121,6 +121,28 @@ def parse_datetime_series(
     return pd.to_datetime(ser, errors=errors, utc=utc)
 
 
+def parse_shanghai_series(values: pd.Series, *, errors: str = "coerce") -> pd.Series:
+    """Parse instants into naive Shanghai wall time, including mixed offsets."""
+    try:
+        parsed = parse_datetime_series(values, errors=errors)
+        if pd.api.types.is_datetime64_any_dtype(parsed):
+            if parsed.dt.tz is not None:
+                return parsed.dt.tz_convert(SHANGHAI_TZ).dt.tz_localize(None)
+            return parsed
+    except (ValueError, TypeError):
+        pass
+
+    # Pandas refuses mixed offsets unless utc=True, which would also
+    # incorrectly interpret every naive timestamp in the column as UTC.
+    def local(value: Any) -> pd.Timestamp:
+        stamp = parse_datetime_series([value], errors=errors).iloc[0]
+        if pd.notna(stamp) and stamp.tzinfo is not None:
+            return stamp.tz_convert(SHANGHAI_TZ).tz_localize(None)
+        return stamp
+
+    return pd.to_datetime(values.map(local), errors=errors)
+
+
 def parse_date_series(values: pd.Series | Any, *, errors: str = "coerce") -> pd.Series:
     """Parse values into a date-normalized datetime64[ns] Series."""
     dt = parse_datetime_series(values, errors=errors)
@@ -173,6 +195,7 @@ __all__ = [
     "parse_date_series",
     "parse_datetime_series",
     "parse_iso_date_series",
+    "parse_shanghai_series",
     "shanghai_now",
     "shanghai_today",
     "utc_now",

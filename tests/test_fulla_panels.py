@@ -204,18 +204,47 @@ def test_ambiguous_events_never_coarsely_collapsed(tmp_path):
             "ann_date": "20240329",
             "holder_name": "A",
             "in_de": "IN",
-            "change_vol": [100, 200],
+            "change_vol": [100, 100],
+            "change_ratio": [0.01, 0.02],
         }
     )
-    with pytest.raises(ValueError, match="ambiguous event"):
-        bf.backfill_shareholder_changes(
-            tmp_path,
-            SimpleNamespace(pages=lambda *a, **kw: raw),
-            start_year=2024,
-            end_year=2024,
-            observed=OBSERVED,
-        )
-    assert read(tmp_path, "shareholder_changes").empty
+    res = bf.backfill_shareholder_changes(
+        tmp_path / "market_data",
+        SimpleNamespace(pages=lambda *a, **kw: raw),
+        start_year=2024,
+        end_year=2024,
+        observed=OBSERVED,
+    )
+    assert res["conflicting_rows_held"] == 2
+    assert read(tmp_path / "market_data", "shareholder_changes").empty
+    assert list((tmp_path / "disclosure_review/shareholder_changes").glob("*.parquet"))
+
+    mixed = pd.concat(
+        [
+            raw,
+            pd.DataFrame(
+                {
+                    "ts_code": ["000002.SZ"],
+                    "ann_date": ["20240329"],
+                    "holder_name": ["B"],
+                    "in_de": ["DE"],
+                    "change_vol": [50],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    res2 = bf.backfill_shareholder_changes(
+        tmp_path / "market_data",
+        SimpleNamespace(pages=lambda *a, **kw: mixed),
+        start_year=2024,
+        end_year=2024,
+        observed=OBSERVED,
+    )
+    assert res2["conflicting_rows_held"] == 2
+    saved = read(tmp_path / "market_data", "shareholder_changes")
+    assert saved["symbol"].tolist() == ["000002.SZ"]
+    assert saved["change_shares"].tolist() == [-50.0]
 
 
 def test_rank_shareholders_by_disclosure(tmp_path):
@@ -407,3 +436,17 @@ def test_separate_option_windows_do_not_claim_the_gap(tmp_path):
     ]:
         with pytest.raises(ValueError):
             option_windows(invalid, DAY, dates[-1])
+
+
+def test_checkpoint_observation_is_frozen_during_run(tmp_path, monkeypatch):
+    pro = SimpleNamespace(opt_basic=lambda **kw: pd.DataFrame({"symbol": ["test"]}))
+    client = bf.TushareBackfillClient(pro=pro, checkpoint_dir=tmp_path, min_interval_sec=0, observed=DAY)
+    client.call("opt_basic", exchange="SSE")
+    monkeypatch.setattr(bf, "datetime", None)
+    client.call("opt_basic", exchange="SSE")
+    assert (client.hits, client.requests) == (1, 1)
+    tomorrow = bf.TushareBackfillClient(
+        pro=pro, checkpoint_dir=tmp_path, min_interval_sec=0, observed=OBSERVED
+    )
+    tomorrow.call("opt_basic", exchange="SSE")
+    assert tomorrow.requests == 1

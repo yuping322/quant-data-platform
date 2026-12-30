@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -77,17 +78,24 @@ class RawArtifactStore:
         sdk_version: str | None = None,
     ) -> dict[str, Any]:
         attempt_id = attempt_id or uuid.uuid4().hex
-        base = self.root / f"source={source_id}" / f"dataset={dataset}" / f"request_id={request_id}"
+        # Preserve the exact identifiers in the manifest. Escape separators
+        # and colons on disk so opaque IDs are portable and collision-free.
+        def segment(value: str) -> str:
+            return quote(value, safe="").replace(".", "%2E") if value.endswith(".") else quote(value, safe="")
+
+        base = (self.root / f"source={segment(source_id)}" / f"dataset={segment(dataset)}"
+                / f"request_id={segment(request_id)}")
+        attempt = segment(attempt_id)
         base.mkdir(parents=True, exist_ok=True)
         if isinstance(response, pd.DataFrame):
             from qdata.storage._parquet import write_atomic_parquet
 
-            payload = base / f"attempt={attempt_id}.parquet"
+            payload = base / f"attempt={attempt}.parquet"
             write_atomic_parquet(response, payload)
             row_count = len(response)
             schema = ",".join(f"{c}:{response[c].dtype}" for c in response.columns)
         else:
-            payload = base / f"attempt={attempt_id}.bin.gz"
+            payload = base / f"attempt={attempt}.bin.gz"
             raw = (
                 response
                 if isinstance(response, bytes)
@@ -121,7 +129,7 @@ class RawArtifactStore:
             "error": redact_text(error) if isinstance(error, str) else error,
         }
         write_text_atomic(
-            base / f"attempt={attempt_id}.manifest.json",
+            base / f"attempt={attempt}.manifest.json",
             json_dumps_strict(manifest, default=str, sort_keys=True),
         )
         return manifest
@@ -144,7 +152,7 @@ class RawArtifactStore:
                 observed = datetime.fromisoformat(raw_observed)
                 if observed.tzinfo is None:
                     observed = observed.replace(tzinfo=timezone.utc)
-                if observed >= cutoff:
+                if observed >= cutoff or payload.get("disputed"):
                     continue
                 artifact_id = payload.get("artifact_id")
                 # An artifact a published snapshot still points at is evidence,
@@ -153,7 +161,11 @@ class RawArtifactStore:
                     continue
                 raw_path = Path(payload["path"])
                 data_path = raw_path if raw_path.is_absolute() else (self.root.parent / raw_path)
-                for path in (manifest_path, data_path):
+                if (data_path.resolve().parent != manifest_path.resolve().parent
+                        or not data_path.resolve().is_relative_to(self.root.resolve())
+                        or not data_path.name.startswith(manifest_path.name.removesuffix("manifest.json"))):
+                    raise ValueError("Invalid raw payload path")
+                for path in (data_path, manifest_path):
                     if path.exists():
                         path.unlink()
                         removed.append(str(path))

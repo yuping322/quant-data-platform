@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fulla-history-writer
+  group: ${{ inputs.dry_run && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
 jobs:
   backfill:

@@ -36,6 +36,7 @@ def probe(day: date) -> None:
     pro._DataApi__http_url = "https://api.waditu.com/dataapi"
     stamp = day.strftime("%Y%m%d")
     window = {"start_date": (day - timedelta(days=30)).strftime("%Y%m%d"), "end_date": stamp}
+    quarter = date(day.year, 3 * ((day.month - 1) // 3) + 1, 1) - timedelta(days=1)
     checks = {
         **{
             api: {"trade_date": stamp}
@@ -43,7 +44,7 @@ def probe(day: date) -> None:
                 "fund_share",
                 "suspend_d",
                 "stock_st",
-                "stk_auction",
+                "stk_auction_o",
                 "opt_daily",
                 "cb_yield",
                 "stk_limit",
@@ -72,7 +73,7 @@ def probe(day: date) -> None:
         "cn_pmi": {},
         "cn_gdp": {},
         "sf_month": {},
-        "disclosure_date": {"end_date": f"{day.year}0930"},
+        "disclosure_date": {"end_date": quarter.strftime("%Y%m%d")},
         "index_member_all": {"is_new": "Y"},
     }
     for api, params in checks.items():

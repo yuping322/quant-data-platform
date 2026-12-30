@@ -36,7 +36,7 @@ def factor_anchor(factors: pd.DataFrame, mode: str, *, date_col: str = "date") -
 
 def apply_adjustment(
     prices: pd.DataFrame,
-    factors: pd.DataFrame,
+    factors: pd.DataFrame | None,
     mode: str,
     *,
     date_col: str = "date",
@@ -49,48 +49,70 @@ def apply_adjustment(
     An anchor of ``None`` means no adjustment was applied; the caller must
     surface that rather than presenting raw prices as adjusted ones.
     """
+    result, anchor, _ = adjustment_with_coverage(
+        prices, factors, mode, date_col=date_col, instrument_col=instrument_col,
+        fields=fields, anchor_date=anchor_date,
+    )
+    return result, anchor
+
+
+def adjustment_with_coverage(
+    prices: pd.DataFrame,
+    factors: pd.DataFrame | None,
+    mode: str,
+    *,
+    date_col: str = "date",
+    instrument_col: str = "instrument_id",
+    fields: tuple[str, ...] = DEFAULT_FIELDS,
+    anchor_date: str | None = None,
+) -> tuple[pd.DataFrame, str | None, tuple[str, ...]]:
+    """Never present an unadjustable row as a valid adjusted price."""
     if mode == "none" or prices.empty:
-        return prices.copy(), None
+        return prices.copy(), None, ()
     if mode not in {"qfq", "hfq"}:
         raise ValueError(f"unsupported adjustment mode: {mode}")
     if factors is None or factors.empty:
-        return prices.copy(), None
+        factors = prices
 
-    key = next(
-        (
-            c
-            for c in (instrument_col, "symbol", "etf_code", "code", "ts_code")
-            if c in prices.columns and c in factors.columns
-        ),
-        None,
-    )
-    if key is None or date_col not in prices.columns or date_col not in factors.columns:
-        return prices.copy(), None
-    factor_col = next((c for c in ("adj_factor", "factor") if c in factors.columns), None)
-    if factor_col is None:
-        return prices.copy(), None
+    names = (instrument_col, "symbol", "etf_code", "code", "ts_code")
+    shared = next((c for c in names if c in prices and c in factors), None)
+    key = shared or next((c for c in names if c in prices), None)
+    factor_key = shared or next((c for c in names if c in factors), None)
+    factor_col = next((c for c in ("adj_factor", "factor") if c in factors), None)
+
+    def unavailable() -> tuple[pd.DataFrame, None, tuple[str, ...]]:
+        empty = prices.copy()
+        for name in fields:
+            if name in empty:
+                empty[name] = np.nan
+        return empty, None, tuple(sorted(set(prices[key].astype(str)))) if key else ()
+
+    if not key or not factor_key or not factor_col or date_col not in prices or date_col not in factors:
+        return unavailable()
 
     anchor = anchor_date or factor_anchor(factors, mode, date_col=date_col)
     if anchor is None:
-        return prices.copy(), None
+        return unavailable()
 
     tmp_factor_col = "__qdata_adj_factor__"
     tmp_order_col = "__qdata_orig_order__"
 
-    f = factors[[key, date_col, factor_col]].copy()
+    f = factors[[factor_key, date_col, factor_col]].rename(columns={factor_key: key}).copy()
+    f[key] = f[key].astype("string")
     f[date_col] = _to_datetime_safe(f[date_col])
     raw_factor = pd.to_numeric(f[factor_col], errors="coerce").astype("float64")
     raw_factor = raw_factor.where(np.isfinite(raw_factor) & (raw_factor > 0))
     f[tmp_factor_col] = raw_factor
     f = (
         f[[key, date_col, tmp_factor_col]]
-        .dropna(subset=[date_col, tmp_factor_col])
+        .dropna(subset=[key, date_col, tmp_factor_col])
         .drop_duplicates([key, date_col], keep="last")
         .sort_values([date_col, key], kind="mergesort")
         .reset_index(drop=True)
     )
 
     out = prices.copy()
+    out[key] = out[key].astype("string")
     original_dates = out[date_col].to_numpy()
     out[tmp_order_col] = range(len(out))
     out[date_col] = _to_datetime_safe(out[date_col])
@@ -98,7 +120,7 @@ def apply_adjustment(
     # Causal backward as-of join against the full factor history so a missing
     # factor at the start of a query window inherits the prior factor on or
     # before date_col instead of leaking a future post-split factor backward.
-    valid_dates = out[date_col].notna()
+    valid_dates = out[date_col].notna() & out[key].notna()
     left_valid = out.loc[valid_dates].sort_values([date_col, key, tmp_order_col], kind="mergesort")
     left_invalid = out.loc[~valid_dates].copy()
     left_invalid[tmp_factor_col] = np.nan
@@ -116,13 +138,6 @@ def apply_adjustment(
             by=key,
             direction="backward",
         )
-        # Only when an instrument has no factor on or before date_col in the
-        # entire snapshot (pre-history rows), fall back to its earliest known factor.
-        if merged_valid[tmp_factor_col].isna().any():
-            earliest_map = f_join.groupby(key, dropna=False)[tmp_factor_col].first()
-            merged_valid[tmp_factor_col] = merged_valid[tmp_factor_col].fillna(
-                merged_valid[key].map(earliest_map)
-            )
     else:
         merged_valid = left_valid.copy()
         merged_valid[tmp_factor_col] = np.nan
@@ -154,7 +169,7 @@ def apply_adjustment(
         & (factor_vals > 0)
         & (anchor_vals > 0)
     )
-    ratio_arr = np.ones(len(merged), dtype=float)
+    ratio_arr = np.full(len(merged), np.nan, dtype=float)
     ratio_arr[valid] = factor_vals[valid] / anchor_vals[valid]
     ratio = pd.Series(ratio_arr, index=merged.index)
 
@@ -163,7 +178,9 @@ def apply_adjustment(
             merged[col] = pd.to_numeric(merged[col], errors="coerce") * ratio
     merged = merged.drop(columns=[tmp_factor_col, tmp_order_col])
     merged[date_col] = original_dates
-    return merged, anchor
+    missing = tuple(sorted(set(merged.loc[~valid, key].fillna("<missing>").astype(str))))
+    merged[key] = prices[key].array
+    return merged, anchor, missing
 
 
 __all__ = ["DEFAULT_FIELDS", "apply_adjustment", "factor_anchor"]

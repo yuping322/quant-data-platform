@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -94,6 +95,7 @@ class Catalog:
         # other connection -- in this process or any other -- can even read.  So
         # the handle is scoped to a batch rather than to this object's lifetime;
         # readers are locked out for one task, never for a whole run.
+        self._batch_guard = threading.RLock()
         self._batch_conn: Any = None
         self._duckdb_usable: bool | None = None
         self._manifest_cache: dict[str, dict[str, Any]] = {}
@@ -103,10 +105,53 @@ class Catalog:
         self.catalog_dir.mkdir(parents=True, exist_ok=True)
         with self.lock, self._connect() as conn:
             conn.execute(CATALOG_DDL)
+            self._upgrade_versions(conn)
             conn.execute(
                 "INSERT INTO current_snapshot(singleton, snapshot_id) VALUES (TRUE, NULL)"
                 " ON CONFLICT(singleton) DO NOTHING"
             )
+
+    @staticmethod
+    def _upgrade_versions(conn: Any) -> None:
+        """Migrate the legacy global hash key without discarding any ledger tables."""
+        keys = {r[1] for r in conn.execute("PRAGMA table_info('canonical_versions')").fetchall() if r[5]}
+        if keys != {"version_id"}:
+            return
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute("ALTER TABLE canonical_versions RENAME TO old_versions")
+            conn.execute(CATALOG_DDL)
+            conn.execute("INSERT INTO canonical_versions SELECT * FROM old_versions")
+            # Recover paths overwritten by the old global hash key from the snapshot index.
+            conn.execute("""
+                INSERT OR IGNORE INTO canonical_versions
+                SELECT version_id, dataset, partition_value, path, NULL, NULL, NULL, NULL, '{}'
+                FROM snapshot_partitions
+            """)
+            conn.execute("""
+                UPDATE canonical_partitions AS p SET active = (ranked.rn = 1)
+                FROM (
+                  SELECT dataset, partition_value, version_id, row_number() OVER (
+                    PARTITION BY dataset, partition_value
+                    ORDER BY published DESC, created_at DESC, version_id DESC
+                  ) rn
+                  FROM (
+                    SELECT v.*, EXISTS (
+                      SELECT 1 FROM snapshot_partitions sp JOIN current_snapshot cs USING (snapshot_id)
+                      WHERE (sp.dataset,sp.partition_value,sp.version_id)
+                           =(v.dataset,v.partition_value,v.version_id)
+                    ) AS published
+                    FROM canonical_versions v
+                  ) recovered
+                ) ranked
+                WHERE (p.dataset,p.partition_value,p.version_id)
+                    =(ranked.dataset,ranked.partition_value,ranked.version_id)
+            """)
+            conn.execute("DROP TABLE old_versions")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------ portability
 
@@ -183,14 +228,8 @@ class Catalog:
                 sid = ""
             if _is_safe_snapshot_id(sid) and (self.snapshots_dir / f"{sid}.json").is_file():
                 return sid
-        if self.snapshots_dir.is_dir():
-            candidates = sorted(
-                (p.stem for p in self.snapshots_dir.glob("*.json") if p.is_file()),
-                reverse=True,
-            )
-            if candidates and not self.current_pointer.exists():
-                # Only fall back if CURRENT does not exist at all; never override a broken pointer silently
-                return candidates[0]
+        # A verified draft can have a manifest but no CURRENT. Never expose it
+        # to a latest reader, even during a writer's first publication.
         return None
 
     # ---------------------------------------------------------------- plumbing
@@ -208,38 +247,40 @@ class Catalog:
         """
         if self.read_only:
             raise PermissionError("Catalog is read-only")
-        if self._batch_conn is not None:
-            yield self
-            return
-        with self.lock:
-            self._batch_conn = self._connect()
-            try:
+        with self._batch_guard:
+            if self._batch_conn is not None:
                 yield self
-            finally:
-                self._batch_conn.close()
-                self._batch_conn = None
+                return
+            with self.lock:
+                self._batch_conn = self._connect()
+                try:
+                    yield self
+                finally:
+                    self._batch_conn.close()
+                    self._batch_conn = None
 
     @contextmanager
     def connect(self) -> Iterator[Any]:
         """Read-only connection for ad-hoc queries."""
         if not self.path.exists():
             raise FileNotFoundError(f"No catalog at {self.path}")
-        if self._batch_conn is not None:
-            # Our own batch holds the exclusive handle; reuse it instead of
-            # deadlocking against ourselves.
-            yield self._batch_conn
-            return
-        conn = self._connect(read_only=True)
-        try:
-            yield conn
-        finally:
-            conn.close()
+        with self._batch_guard:
+            if self._batch_conn is not None:
+                # Our own batch holds the exclusive handle; reuse it instead of
+                # deadlocking against ourselves.
+                yield self._batch_conn
+                return
+            conn = self._connect(read_only=True)
+            try:
+                yield conn
+            finally:
+                conn.close()
 
     @contextmanager
     def write(self) -> Iterator[Any]:
         if self.read_only:
             raise PermissionError("Catalog is read-only")
-        if self._batch_conn is not None:
+        with self.batch():
             conn = self._batch_conn
             conn.execute("BEGIN TRANSACTION")
             try:
@@ -248,18 +289,6 @@ class Catalog:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            return
-        with self.lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN TRANSACTION")
-                yield conn
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
 
     def _rows(self, sql: str, params: list[Any] | None = None) -> list[tuple[Any, ...]]:
         if not self.path.exists():
@@ -339,6 +368,11 @@ class Catalog:
                 ],
             )
             c.execute(
+                "UPDATE canonical_partitions SET active=FALSE WHERE dataset=? AND partition_value=?"
+                " AND active AND version_id<>?",
+                [dataset, partition_value, version_id],
+            )
+            c.execute(
                 "INSERT OR REPLACE INTO canonical_partitions VALUES (?, ?, ?, TRUE)",
                 [dataset, partition_value, version_id],
             )
@@ -349,7 +383,7 @@ class Catalog:
             return self.snapshot_partitions(sid, dataset) if sid else []
         rows = self._rows(
             "SELECT p.dataset, p.partition_value, p.version_id, v.path FROM canonical_partitions p"
-            " JOIN canonical_versions v USING (version_id)"
+            " JOIN canonical_versions v USING (dataset, partition_value, version_id)"
             " WHERE p.dataset=? AND p.active ORDER BY p.partition_value",
             [dataset],
         )
@@ -373,6 +407,7 @@ class Catalog:
         *,
         publish: bool = True,
         inherit_from: str | None = None,
+        expected_current: str | None = "latest",
     ) -> str:
         """Commit a snapshot with portable relative paths and atomic manifest files.
 
@@ -381,71 +416,100 @@ class Catalog:
         complete view rather than only the partitions it happened to touch.
         ``publish=False`` records the snapshot without moving the current
         pointer, which is what a verification or double-run needs.
+        For read-modify-write operations pass expected_current too,
+        including None for an initially empty store, to reject stale merges.
         """
-        now_utc = datetime.now(timezone.utc)
-        stamp = now_utc.strftime("%Y%m%d%H%M%S")
-        sid = snapshot_id or f"snap_{stamp}_{uuid.uuid4().hex[:10]}"
-        merged: dict[tuple[str, str], dict[str, Any]] = {}
-        if inherit_from:
-            for part in self.snapshot_partitions(inherit_from):
+        with self.batch():
+            if snapshot_id is not None:
+                if not _is_safe_snapshot_id(snapshot_id) or snapshot_id == "latest":
+                    raise ValueError("Invalid snapshot id")
+                if self.snapshot_exists(snapshot_id):
+                    raise FileExistsError(f"Snapshot already exists: {snapshot_id}")
+            if expected_current != "latest" and self.current_snapshot() != expected_current:
+                raise ValueError("Snapshot baseline moved, retry against CURRENT")
+            if inherit_from == "latest":
+                inherit_from = self.current_snapshot()
+            elif inherit_from:
+                if not self.snapshot_exists(inherit_from):
+                    raise KeyError(inherit_from)
+                if publish and inherit_from != self.current_snapshot():
+                    raise ValueError("Snapshot baseline moved, retry against CURRENT")
+            now_utc = datetime.now(timezone.utc)
+            stamp = now_utc.strftime("%Y%m%d%H%M%S")
+            sid = snapshot_id or f"snap_{stamp}_{uuid.uuid4().hex[:10]}"
+            merged: dict[tuple[str, str], dict[str, Any]] = {}
+            if inherit_from:
+                for part in self.snapshot_partitions(inherit_from):
+                    merged[(part["dataset"], str(part["partition_value"]))] = {
+                        **part,
+                        "path": self._store_path(part["path"]),
+                    }
+            for part in partitions:
                 merged[(part["dataset"], str(part["partition_value"]))] = {
-                    **part,
+                    "dataset": part["dataset"],
+                    "partition_value": str(part["partition_value"]),
+                    "version_id": part["version_id"],
                     "path": self._store_path(part["path"]),
                 }
-        for part in partitions:
-            merged[(part["dataset"], str(part["partition_value"]))] = {
-                "dataset": part["dataset"],
-                "partition_value": str(part["partition_value"]),
-                "version_id": part["version_id"],
-                "path": self._store_path(part["path"]),
+            stored_parts = [merged[k] for k in sorted(merged)]
+            manifest_payload = {
+                "snapshot_id": sid,
+                "created_at": now_utc.isoformat(),
+                "status": "COMMITTED",
+                "partitions": stored_parts,
+                "metadata": metadata or {},
             }
-        stored_parts = [merged[k] for k in sorted(merged)]
-        manifest_payload = {
-            "snapshot_id": sid,
-            "created_at": now_utc.isoformat(),
-            "status": "COMMITTED",
-            "partitions": stored_parts,
-            "metadata": metadata or {},
-        }
-        # Manifest-First write order: immutable manifest first, rebuildable DuckDB index second,
-        # atomic CURRENT pointer strictly LAST.
-        _write_text_atomic(self.snapshots_dir / f"{sid}.json", _json(manifest_payload))
-        self._manifest_cache[sid] = manifest_payload
-        with self.write() as c:
-            c.execute(
-                "INSERT INTO snapshots VALUES (?, ?, 'COMMITTED', ?)",
-                [sid, now_utc, _json(metadata or {})],
-            )
-            for p in stored_parts:
+            # Manifest-First write order: immutable manifest first, rebuildable DuckDB index second,
+            # atomic CURRENT pointer strictly LAST.
+            _write_text_atomic(self.snapshots_dir / f"{sid}.json", _json(manifest_payload))
+            self._manifest_cache[sid] = manifest_payload
+            with self.write() as c:
                 c.execute(
-                    "INSERT INTO snapshot_partitions VALUES (?, ?, ?, ?, ?)",
-                    [sid, p["dataset"], str(p["partition_value"]), p["version_id"], p["path"]],
+                    "INSERT INTO snapshots VALUES (?, ?, 'COMMITTED', ?)",
+                    [sid, now_utc, _json(metadata or {})],
                 )
+                for p in stored_parts:
+                    c.execute(
+                        "INSERT INTO snapshot_partitions VALUES (?, ?, ?, ?, ?)",
+                        [sid, p["dataset"], str(p["partition_value"]), p["version_id"], p["path"]],
+                    )
+                if publish:
+                    self._activate_snapshot(c, sid)
+                    c.execute(
+                        "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
+                        " WHERE singleton=TRUE",
+                        [sid],
+                    )
             if publish:
+                _write_text_atomic(self.current_pointer, f"{sid}\n")
+            return sid
+
+    @staticmethod
+    def _activate_snapshot(conn: Any, snapshot_id: str) -> None:
+        conn.execute("""
+            UPDATE canonical_partitions p SET active=EXISTS (
+                SELECT 1 FROM snapshot_partitions s WHERE s.snapshot_id=?
+                AND (s.dataset,s.partition_value,s.version_id)=(p.dataset,p.partition_value,p.version_id)
+            )
+        """, [snapshot_id])
+
+    def publish(self, snapshot_id: str) -> None:
+        with self.batch():
+            if not self.snapshot_exists(snapshot_id):
+                raise KeyError(snapshot_id)
+            with self.write() as c:
+                self._activate_snapshot(c, snapshot_id)
                 c.execute(
                     "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
                     " WHERE singleton=TRUE",
-                    [sid],
+                    [snapshot_id],
                 )
-        if publish:
-            _write_text_atomic(self.current_pointer, f"{sid}\n")
-        return sid
-
-    def publish(self, snapshot_id: str) -> None:
-        if not self.snapshot_exists(snapshot_id):
-            raise KeyError(snapshot_id)
-        with self.write() as c:
-            c.execute(
-                "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
-                " WHERE singleton=TRUE",
-                [snapshot_id],
-            )
-        _write_text_atomic(self.current_pointer, f"{snapshot_id}\n")
+            _write_text_atomic(self.current_pointer, f"{snapshot_id}\n")
 
     def current_snapshot(self) -> str | None:
         # Manifest-First authority: when snapshots/CURRENT exists, it is the single
         # source of truth regardless of whether DuckDB is present or stale.
-        if self.current_pointer.exists():
+        if self.current_pointer.exists() or self.snapshots_dir.is_dir():
             return self._current_from_pointer()
         if self.read_only and not self._can_use_duckdb():
             return self._current_from_pointer()
@@ -462,14 +526,16 @@ class Catalog:
     def snapshot_exists(self, snapshot_id: str) -> bool:
         if not _is_safe_snapshot_id(snapshot_id):
             return False
-        if self.read_only and not self._can_use_duckdb():
+        if self.snapshots_dir.is_dir():
             return (self.snapshots_dir / f"{snapshot_id}.json").is_file()
+        if self.read_only and not self._can_use_duckdb():
+            return False
         rows = self._rows("SELECT count(*) FROM snapshots WHERE snapshot_id=?", [snapshot_id])
-        return bool(rows and rows[0][0]) or (self.snapshots_dir / f"{snapshot_id}.json").is_file()
+        return bool(rows and rows[0][0])
 
     def list_snapshots(self, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(0, int(limit))
-        if self.read_only and not self._can_use_duckdb():
+        if self.read_only and (self.snapshots_dir.is_dir() or not self._can_use_duckdb()):
             current = self.current_snapshot()
             entries: list[dict[str, Any]] = []
             if self.snapshots_dir.is_dir():
@@ -583,8 +649,8 @@ class Catalog:
 
         snap_count = 0
         part_count = 0
-        current = self._current_from_pointer()
         with self.batch():
+            current = self._current_from_pointer()
             with self.write() as c:
                 c.execute("DELETE FROM snapshot_partitions")
                 c.execute("DELETE FROM snapshots")
@@ -660,13 +726,14 @@ class Catalog:
                                 ],
                             )
                             c.execute(
-                                "INSERT OR REPLACE INTO canonical_partitions VALUES (?, ?, ?, TRUE)",
+                                "INSERT OR REPLACE INTO canonical_partitions VALUES (?, ?, ?, FALSE)",
                                 [p["dataset"], str(p["partition_value"]), p["version_id"]],
                             )
                             part_count += 1
                     snap_count += 1
             if current:
                 with self.write() as c:
+                    self._activate_snapshot(c, current)
                     c.execute(
                         "UPDATE current_snapshot SET snapshot_id=?, updated_at=current_timestamp"
                         " WHERE singleton=TRUE",
@@ -755,7 +822,8 @@ class Catalog:
     def register_raw_artifact(self, manifest: dict[str, Any]) -> None:
         with self.write() as c:
             c.execute(
-                "INSERT OR REPLACE INTO raw_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)",
+                "INSERT OR REPLACE INTO raw_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                " ? OR COALESCE((SELECT disputed FROM raw_artifacts WHERE artifact_id=?), FALSE))",
                 [
                     manifest.get("artifact_id"),
                     manifest.get("request_id"),
@@ -769,6 +837,8 @@ class Catalog:
                     manifest.get("schema_fingerprint"),
                     manifest.get("observed_at"),
                     _json(manifest),
+                    bool(manifest.get("disputed")),
+                    manifest.get("artifact_id"),
                 ],
             )
 
@@ -780,7 +850,11 @@ class Catalog:
             )
 
     def is_raw_pinned(self, artifact_id: str) -> bool:
-        rows = self._rows("SELECT count(*) FROM retention_refs WHERE artifact_id=?", [artifact_id])
+        rows = self._rows(
+            "SELECT EXISTS(SELECT 1 FROM retention_refs WHERE artifact_id=? AND pinned)"
+            " OR EXISTS(SELECT 1 FROM raw_artifacts WHERE artifact_id=? AND disputed)",
+            [artifact_id, artifact_id],
+        )
         return bool(rows and rows[0][0])
 
     # ------------------------------------------------------------ observability

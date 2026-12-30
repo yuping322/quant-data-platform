@@ -2,10 +2,13 @@
 
 import re
 
+import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers.tushare_etf import match_option_underlying
+from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_derived import recent
 
@@ -19,57 +22,167 @@ STATEMENTS = {
 OTHER = ("share_structure", "block_deal_summary", "option_stats")
 
 
+# Equivalent source fields only. Asset impairment includes non-goodwill
+# losses and cannot populate goodwill_impairment. Read that item directly.
+ALIASES = {
+    "grossprofit_margin": "gross_profit_margin",
+    "netprofit_margin": "net_profit_margin",
+    "debt_to_assets": "debt_to_asset",
+    "total_current_assets": "current_assets",
+    "total_operating_cost": "total_cost",
+    "long_term_equity_investment": "long_term_equity",
+    "employee_benefits_payable": "employee_payable",
+    "long_term_debt": "long_term_loan",
+    "income_tax_expense": "income_tax",
+    "capex": "fixed_asset_purchase",
+    "dt_eps": "eps_diluted",
+    "or_yoy": "operating_revenue_yoy",
+    "op_yoy": "operating_profit_yoy",
+    "netprofit_yoy": "net_profit_yoy",
+    "profit_dedt": "net_profit_cut",
+    "netprofit_cut_yoy": "net_profit_cut_yoy",
+    "ar_turnover": "receivables_turnover",
+    "assets_turnover": "total_asset_turnover",
+}
+
+
 def statement_view(source, name, end):
     source_name = STATEMENTS[name]
-    cols = list(DEFAULT_CONTRACTS.get(name).field_names)
+    cols = set(DEFAULT_CONTRACTS.get(name).field_names)
+    aliases = {src: dst for src, dst in ALIASES.items() if dst in cols}
+    needed = cols | set(aliases) | {"report_type"}
     parts = []
-    import pyarrow.parquet as pq
-
     for file in files_for(source, source_name):
-        fields = pq.ParquetFile(file).schema_arrow.names
-        data = pd.read_parquet(
-            file,
-            columns=[
-                c
-                for c in fields
-                if c in cols
-                or c
-                in (
-                    "report_type",
-                    "pub_date",
-                    "grossprofit_margin",
-                    "netprofit_margin",
-                    "debt_to_assets",
-                    "total_current_assets",
-                    "total_operating_cost",
-                )
-            ],
-        )
+        fields = pq.read_schema(file).names
+        if not {"symbol", "report_date", "pub_date"} <= set(fields):
+            continue
+        data = pd.read_parquet(file, columns=[c for c in fields if c in needed])
         if source_name != "fina_indicator":
             if "report_type" not in data:
                 continue
             data = data.loc[pd.to_numeric(data.report_type, errors="coerce") == 1]
-        parts.append(data)
+        for key in ("pub_date", "report_date"):
+            data[key] = parse_date_series(data[key], errors="coerce")
+        parts.append(data.loc[data.pub_date.between(data.report_date, pd.Timestamp(end))])
     if not parts:
         return pd.DataFrame()
     data = pd.concat(parts, ignore_index=True)
-    for key in ("pub_date", "report_date"):
-        data[key] = pd.to_datetime(data[key].astype("string"), format="mixed", errors="coerce")
-    data = data[data.pub_date.dt.date.le(end) & data.report_date.notna()].copy()
-    for old, new in {
-        "grossprofit_margin": "gross_profit_margin",
-        "netprofit_margin": "net_profit_margin",
-        "debt_to_assets": "debt_to_asset",
-        "total_current_assets": "current_assets",
-        "total_operating_cost": "total_cost",
-    }.items():
-        if old in data and new in cols:
+    for old, new in aliases.items():
+        if old in data:
             data[new] = data[new].fillna(data[old]) if new in data else data[old]
     if name == "goodwill":
-        data = data.dropna(subset=["goodwill"]).sort_values("pub_date")
-        earliest = data.groupby(["symbol", "report_date"]).pub_date.transform("min")
-        data = data.loc[data.pub_date.eq(earliest)]
-    return data
+        # A subsequent restatement must not replace an earlier filing.
+        if "goodwill" not in data:
+            return data.iloc[:0]
+        data = data.dropna(subset=["goodwill"])
+    return data[[c for c in data if c in cols]]
+
+
+def sealed_view(source, name, frame):
+    """Rolling jobs keep published observations. Only an audited rebuild may change them."""
+    if frame.empty or not files_for(source, name):
+        return frame
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    old = read(source, name, keys)
+    old["date"] = parse_date_series(old.date)
+    current = frame[keys].assign(date=parse_date_series(frame.date))
+    sealed = pd.MultiIndex.from_frame(current).isin(pd.MultiIndex.from_frame(old))
+    result = frame.loc[~sealed].copy()
+    result.attrs["sealed_rows"] = int(sealed.sum())
+    return result
+
+
+def _reconciled_stats(source, start, stop):
+    from scripts.fulla_gaps import calendar, check_reference
+
+    sessions = check_reference(source, start, stop)
+    expected = set(calendar(source, start, stop))
+    bars = recent(source, "option_daily", start, stop)
+    if bars.empty or set(parse_date_series(bars.date).dt.strftime("%Y-%m-%d")) != expected:
+        raise ValueError("Missing option sessions")
+    stats = aggregate_options(read(source, "option_list"), bars)
+    if stats.attrs["coverage"]["missing_by_day"] or stats.date.nunique() != sessions:
+        raise ValueError("Incomplete options cannot replace published PCRs")
+    grouped = stats.groupby("date")
+    actual = bars.groupby("date")
+    for src, dst in (
+        ("volume", "total_volume"),
+        ("amount", "total_amount"),
+        ("open_interest", "open_interest"),
+    ):
+        if not np.allclose(actual[src].sum(), grouped[dst].sum(), rtol=1e-10):
+            raise ValueError("Option totals changed")
+    if not np.array_equal(actual.size(), grouped.contract_count.sum()):
+        raise ValueError("Option contract count changed")
+    return stats
+
+
+def rebuild_view(source, name, start, stop, observed):
+    """Reproject selected periods in an isolated backfill, retaining all other rows."""
+    from scripts.fulla_backfill import _enrich_quarterly, _table_schema, _write_by_year
+    from scripts.fulla_panels import _metadata
+
+    option = name == "option_stats_rebuild"
+    if option:
+        name = "option_stats"
+    info = _metadata(source, name)
+    schema = _table_schema(name)
+    keys = DEFAULT_CONTRACTS.get(name).storage_key
+    prior = read(source, name)
+    if option:
+        fresh = _reconciled_stats(source, start, stop).assign(_source="option_daily+option_list")
+        date_col = "date"
+        combined = fresh
+        if not prior.empty:
+            prior["date"] = parse_date_series(prior.date, errors="raise")
+            mask = prior.date.between(pd.Timestamp(start), pd.Timestamp(stop))
+            old = prior.loc[mask].set_index(list(keys))
+            new = fresh.set_index(list(keys))
+            if not old.index.is_unique or len(old.index.difference(new.index)):
+                raise ValueError("Cannot discard an existing option identity")
+            # Retain names and any non-derived legacy columns on the same key.
+            for col in old.columns.difference(new.columns):
+                new[col] = old[col].reindex(new.index)
+            combined = pd.concat([prior.loc[~mask], new.reset_index()], ignore_index=True)
+            info["recomputed_keys"] = len(old)
+    else:
+        fresh = statement_view(source, name, observed)
+        date_col = "report_date"
+        if not fresh.empty:
+            fresh = fresh.loc[fresh.report_date.between(pd.Timestamp(start), pd.Timestamp(stop))]
+        if fresh.empty:
+            return {**info, "status": "empty"}
+        fresh = fresh.assign(_source="fulla.view")
+        metrics = tuple(c for c in schema if c not in (*keys, "_source"))
+        combined, audit = _enrich_quarterly(
+            prior,
+            fresh,
+            keys=keys,
+            enrich_cols=metrics,
+            schema=schema,
+            observed=observed,
+            name=name,
+            review_root=source.parent / "disclosure_review",
+        )
+        info.update(audit)
+        if audit["conflicting_rows_held"]:
+            info["status"] = "partial"
+        if combined.empty:
+            return {**info, "status": "empty"}
+        info["filled_values"] = int(
+            combined.iloc[: len(prior)].reindex(columns=metrics).count().sum()
+            - prior.reindex(columns=metrics).count().sum()
+        )
+    if len(combined) < len(prior):
+        raise ValueError("Derived view lost history")
+    replaced, path = _write_by_year(source, name, combined, date_col, schema)
+    return {
+        **info,
+        "rows_after": len(combined),
+        "added_rows": len(combined) - len(prior),
+        "table_path": path,
+        "replaced_files": replaced,
+    }
 
 
 def structure(values):
@@ -112,7 +225,7 @@ def block_summary(trades, prices):
 def option_stats(source, start, end):
     info = read(source, "option_list")
     bars = recent(source, "option_daily", start, end)
-    return aggregate_options(info, bars)
+    return sealed_view(source, "option_stats", aggregate_options(info, bars))
 
 
 def _underlying(name, exchange, code):
@@ -134,11 +247,11 @@ def _underlying(name, exchange, code):
 def aggregate_options(info, bars):
     """Reconcile actual bars with static contract terms during their effective interval."""
     info, bars = info.copy(), bars.copy()
-    bars["date"] = pd.to_datetime(bars.date)
+    bars["date"] = parse_date_series(bars.date, errors="raise")
     if bars.duplicated(["ts_code", "date"]).any() or bars[["ts_code", "date"]].isna().any().any():
         raise ValueError("option_daily: invalid or duplicate bar")
     for col in ("list_date", "delist_date", "maturity_date"):
-        info[col] = pd.to_datetime(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
+        info[col] = parse_date_series(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
     info["expiry"] = info[["delist_date", "maturity_date"]].min(axis=1)
     info["underlying_code"] = [
         _underlying(n, x, c)
@@ -154,6 +267,11 @@ def aggregate_options(info, bars):
     terms = info[["ts_code", "exchange", "underlying_code", "call_put", "list_date", "expiry"]]
     terms = terms.dropna(subset=["ts_code", "list_date", "expiry"]).drop_duplicates()
     bars["_row"] = range(len(bars))
+    # Legacy bars omit exchange. Fill only when all master observations agree.
+    if "exchange" in bars and bars.exchange.isna().any():
+        unique = terms[["ts_code", "exchange"]].dropna().drop_duplicates()
+        known = unique.loc[~unique.ts_code.duplicated(keep=False)].set_index("ts_code").exchange
+        bars["exchange"] = bars.exchange.fillna(bars.ts_code.map(known))
     on = ["ts_code", "exchange"] if "exchange" in bars else ["ts_code"]
     f = bars.merge(terms, on=on, how="left")
     f = f.loc[f.date.between(f.list_date, f.expiry)].drop_duplicates(["_row", "underlying_code", "call_put"])
@@ -163,9 +281,12 @@ def aggregate_options(info, bars):
     unmatched = bars.loc[~bars._row.isin(f._row)]
     missing = {day.date().isoformat(): len(group) for day, group in unmatched.groupby("date")}
     absent = {}
+    absent_codes = set()
     for day, group in bars.groupby("date"):
         active = terms.loc[(terms.list_date <= day) & (terms.expiry >= day), "ts_code"]
-        count = len(set(active) - set(group.ts_code))
+        absent_today = set(active) - set(group.ts_code)
+        absent_codes.update(absent_today)
+        count = len(absent_today)
         if count:
             stamp = day.date().isoformat()
             absent[stamp] = count
@@ -188,6 +309,7 @@ def aggregate_options(info, bars):
         "unmatched_rows": len(unmatched),
         "missing_by_day": missing,
         "absent_bars_by_day": absent,
+        "absent_contracts": len(absent_codes),
         "raw_rows": len(bars),
     }
     return stats

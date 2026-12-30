@@ -34,6 +34,9 @@ def mock_drive(op, source, *args):
         return
     dest = Path(args[0])
     if op == "copyto":
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if "--immutable" in args and dest.exists() and dest.read_bytes() != source.read_bytes():
+            raise ValueError("Immutable receipt changed")
         shutil.copyfile(source, dest)
         return
     files = tree(source)
@@ -217,11 +220,11 @@ def test_checkpoint_only_reusable_with_explicit_matching_parameters():
 
 
 def test_workflows_guard_every_publication_and_share_writer_lock():
-    groups = set()
+    groups = {}
     for name in ["fulla-backfill", "routine-data-update"]:
         path = Path(__file__).parents[1] / ".github/workflows" / f"{name}.yml"
         workflow = yaml.safe_load(path.read_text())
-        groups.add(workflow["concurrency"]["group"])
+        groups[name] = workflow["concurrency"]["group"]
         steps = list(workflow["jobs"].values())[-1]["steps"]
         publish = next(step for step in steps if step.get("id") == "publish")
         assert "!inputs.dry_run" in publish["if"]
@@ -235,7 +238,11 @@ def test_workflows_guard_every_publication_and_share_writer_lock():
         for step in steps:
             if "actions/upload-artifact" in step.get("uses", ""):
                 assert step["with"]["path"].endswith("_report.json")
-    assert len(groups) == 1 and "routine-data-lake-update" in groups.pop()
+    history = Path(__file__).parents[1] / ".github/workflows/fulla-history.yml"
+    assert yaml.safe_load(history.read_text())["concurrency"]["group"] == groups["routine-data-update"]
+    assert groups["fulla-backfill"].replace(" && !inputs.checkpoint", "") == groups["routine-data-update"]
+    assert "inputs.dry_run && !inputs.checkpoint" in groups["fulla-backfill"]
+    assert "routine-data-lake-update" in groups["routine-data-update"]
 
 
 def test_page_reuse_validates_ancestry_and_source_identity(monkeypatch):
@@ -318,3 +325,53 @@ def test_sealed_scope_is_limited_to_previous_day_and_closed_sessions(monkeypatch
             release.checkpoint_key({**env, **changed}, archive_day=str(yesterday))
     with pytest.raises(ValueError):
         release.checkpoint_key(env, archive_day=str(yesterday - timedelta(days=1)))
+
+
+def test_versioned_receipt_survives_interrupted_cutover(prepared):
+    root, lake, archive, temp, report = prepared
+    before = (lake / release.RECEIPT).read_bytes()
+    after = (root / release.RECEIPT).read_bytes()
+    prior = json.loads((lake / f"snapshots/{OLD}.json").read_bytes())
+    new = json.loads((lake / f"snapshots/{NEW}.json").read_bytes())
+    assert release.read_receipt(lake, prior) == before  # legacy lake
+    release.stage(root, lake, archive, temp, report=report)
+    assert Path(release.receipt_path(lake, OLD)).read_bytes() == before
+    assert Path(release.receipt_path(lake, NEW)).read_bytes() == after
+    (lake / release.RECEIPT).write_bytes(after)
+    # A stale mirror never changes the data selected by CURRENT.
+    assert release.read_receipt(lake, prior) == before
+    release.check_base(lake, (temp / "base-pointer").read_bytes(), before)
+    release.seal_receipts(lake, (temp / "base-pointer").read_bytes(), temp / "backup", prior, new)
+    assert (lake / release.RECEIPT).read_bytes() == before
+    (lake / release.POINTER).write_text(NEW + "\n")
+    assert release.read_receipt(lake, new) == after
+    with pytest.raises(ValueError, match="CURRENT moved"):
+        release.restore(lake, archive, temp)
+
+
+def test_unrelated_mirror_or_inconsistent_archive_rejected(prepared):
+    root, lake, archive, temp, report = prepared
+    prior = json.loads((lake / f"snapshots/{OLD}.json").read_bytes())
+    new = json.loads((lake / f"snapshots/{NEW}.json").read_bytes())
+    release.stage(root, lake, archive, temp, report=report)
+    (lake / release.RECEIPT).write_bytes((root / release.RECEIPT).read_bytes() + b" ")
+    with pytest.raises(ValueError, match="Unrelated"):
+        release.seal_receipts(lake, (temp / "base-pointer").read_bytes(), temp / "backup", prior, new)
+    Path(release.receipt_path(lake, OLD)).write_bytes((root / release.RECEIPT).read_bytes())
+    with pytest.raises(ValueError, match="baseline mismatch"):
+        release.read_receipt(lake, prior)
+
+
+def test_receipt_copy_must_verify_before_compatibility_changes(prepared, monkeypatch):
+    root, lake, archive, temp, report = prepared
+
+    def interrupted(op, src, *args):
+        if op == "cat" and src == release.receipt_path(lake, NEW):
+            return b"truncated"
+        return mock_drive(op, src, *args)
+
+    monkeypatch.setattr(release, "remote", interrupted)
+    with pytest.raises(ValueError, match="verification failed"):
+        release.stage(root, lake, archive, temp, report=report)
+    assert not (temp / "release-ready").exists()
+    assert tree(lake / "market_data") == ORIGINAL

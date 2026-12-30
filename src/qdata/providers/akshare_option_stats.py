@@ -16,6 +16,7 @@ import pandas as pd
 
 from qdata.time_utils import shanghai_now
 
+from ._free_utils import normalize_cn_symbol, resolve_instruments
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -132,7 +133,7 @@ class AkShareOptionStatsProvider:
         if failed_dates:
             meta["failed_dates"] = failed_dates
         if not frames:
-            if len(failed_dates) == len(trade_dates):
+            if failed_dates:
                 first_date, first_err = next(iter(failed_dates.items()))
                 return ProviderResponse(
                     data=pd.DataFrame(),
@@ -141,8 +142,16 @@ class AkShareOptionStatsProvider:
                 )
             return ProviderResponse(data=pd.DataFrame(), metadata={**meta, "rows": 0})
         out = pd.concat(frames, ignore_index=True)
+        instruments = resolve_instruments(request.instruments, request.parameters, ())
+        if instruments:
+            if "underlying_code" not in out:
+                return ProviderResponse(error="Missing option underlying_code", metadata=meta)
+            codes = {normalize_cn_symbol(sym)[1] for sym in instruments}
+            actual = out.underlying_code.map(lambda sym: normalize_cn_symbol(sym)[1])
+            out = out.loc[actual.isin(codes)].reset_index(drop=True)
         meta["rows"] = len(out)
-        return ProviderResponse(data=out, metadata=meta)
+        error = f"Partial option response: {len(failed_dates)} failed date(s)" if failed_dates else None
+        return ProviderResponse(data=out, metadata=meta, error=error)
 
 
 def register_akshare_option_stats_provider(registry: Any) -> tuple[ProviderBinding, ...]:

@@ -306,7 +306,9 @@ def test_disclosed_reports_only(tmp_path, audit):
     f = extra.Refresh(tmp_path, date(2026, 12, 25), date(2026, 12, 27), 10, query)
     data, origin = f.inputs(name)
     assert cache.append(tmp_path, name, data, origin)["added"] == 1
-    assert cache.read(tmp_path, name).ann_date.tolist() == [date(2026, 10, 20)]
+    assert cache.read(tmp_path, name)["announce_date" if audit else "ann_date"].tolist() == [
+        date(2026, 10, 20)
+    ]
 
 
 @pytest.mark.parametrize(

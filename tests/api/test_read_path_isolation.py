@@ -15,10 +15,10 @@ from kernel_fixtures import TRADING_DAYS, publish_daily
 
 from qdata.api import DataQuery, open_client
 
-_PROVIDER_PREFIXES = ("qdata.data.", "akshare", "tushare", "baostock", "jqdatasdk", "efinance")
+_PROVIDER_PREFIXES = ("qdata.providers", "akshare", "tushare", "baostock", "jqdatasdk", "efinance")
 
 
-def test_importing_qdata_does_not_pull_in_the_legacy_data_layer():
+def test_importing_qdata_does_not_pull_in_providers():
     """Run in a subprocess: unloading qdata in-process would rebind the exception
     classes other tests hold references to."""
     import subprocess

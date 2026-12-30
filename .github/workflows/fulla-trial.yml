@@ -77,14 +77,16 @@ jobs:
                   print(path)
               sys.exit(0)
           files=(root/"list").read_text().splitlines()
-          years=[str(datetime.date.today().year-i) for i in range(2)]
+          from zoneinfo import ZoneInfo
+          year = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).year
+          years = [str(year - i) for i in range(2)]
           for f in files:
               if not f.endswith('.parquet') or any(p.startswith(('.','_')) for p in f.split('/')):
                   continue
               name=f.split('/')[1]
               if name not in APIS or re.search(r'/[0-9]{4}_[0-9]{2}_[0-9]{2}.parquet$', f):
                   print(f)
-              elif name in ('index_daily','stock_daily') and any('/'+y in f for y in years):
+              elif any('/'+y in f for y in years) or not re.match(r'^[0-9]{4}', Path(f).stem):
                   print(f)
           PY
           rclone copy "$LAKE/market_data" "$RUNNER_TEMP/test/market_data" --files-from "$RUNNER_TEMP/files" --transfers 12 --retries 4

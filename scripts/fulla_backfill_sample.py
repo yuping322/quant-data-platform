@@ -16,13 +16,17 @@ from scripts import fulla_backfill as bf
 from scripts import fulla_baseline, fulla_release, fulla_snapshot
 
 OPTIONS = {"option_stats", "option_daily", "option_list"}
-SUPPORTED = set(bf.ALL_TABLES) - {
-    "industry",
-    "audit_opinion",
-    "shareholder_changes",
-    "equity_pledge",
-    "stock_pledge_detail",
-}
+SUPPORTED = (
+    set(bf.ALL_TABLES)
+    - set(bf.MAINTENANCE)
+    - {
+        "industry",
+        "audit_opinion",
+        "shareholder_changes",
+        "equity_pledge",
+        "stock_pledge_detail",
+    }
+)
 
 
 def plan(tables, start, stop, files):
@@ -36,13 +40,24 @@ def plan(tables, start, stop, files):
         raise ValueError("Select supported sources and a window within one month and one year")
     groups = {}
     for name in tables:
-        names = OPTIONS if name in OPTIONS else {name}
+        names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
+        if name in bf.DERIVED_STATEMENTS:
+            names = {name, bf.DERIVED_STATEMENTS[name]}
         if name in OPTIONS:
             name = "option_stats"
         wanted = names | {"trading_calendar"}
-        if name in ("daily_basic", "money_flow", "option_stats", *bf.PRIMARY):
+        if name in (
+            "daily_basic",
+            "money_flow",
+            "option_stats",
+            "option_stats_rebuild",
+            "stock_suspend",
+            *bf.PRIMARY,
+        ):
             wanted.add("stock_daily")
-        if name in ("etf_nav_premium", "etf_share_flow"):
+        if name == "index_components":
+            wanted.add("index_weight")
+        if name == "etf_nav_premium":
             wanted.add("etf_hist")
         selected = []
         for path in files:
@@ -113,6 +128,13 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "missing_other_rows",
                                 "unresolved_by_day",
                                 "filled_rows",
+                                "filled_values",
+                                "recomputed_keys",
+                                "conflicting_rows_held",
+                                "revisions_resolved",
+                                "observation_only",
+                                "unavailable_fields",
+                                "staged_rows_verified",
                                 "recovered_rows",
                                 "invalid_nav",
                                 "missing_days",

@@ -1,7 +1,7 @@
 """Append missing post-close cross sections to the existing FullA coarse lake.
 
-FullA has one unadjusted bar per symbol. Keep its original column names,
-percentage points, units and Arrow types. Never mutate existing shards.
+FullA has one unadjusted bar per symbol. Use contract units, including
+fractional turnover, shares and CNY. Never mutate existing shards.
 """
 
 from __future__ import annotations
@@ -17,7 +17,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from qdata.storage._parquet import is_valid_parquet_file
+from qdata.contracts import DEFAULT_CONTRACTS
+from qdata.storage._parquet import _schema_to_arrow_type, is_valid_parquet_file
+
+UNIT_VERSION = "shares-cny-ratio-v1"
 
 APIS = {
     "stock_daily": "daily",
@@ -168,13 +171,23 @@ def write_shard(directory, sample, day, frame):
     frame["date"] = pd.Timestamp(day)
     frame["_source"] = "tushare"
     schema = pq.read_schema(sample).remove_metadata()
-    # Older FullA samples predate this column. Extend only the new shard.
-    if name == "money_flow" and "net_mf_volume_shares" not in schema.names:
-        schema = schema.append(pa.field("net_mf_volume_shares", pa.float64()))
+    # A historical Arrow null column carries no usable type information.
+    contract = DEFAULT_CONTRACTS.get(name)
+    for attr in contract.fields:
+        if attr.name in frame and attr.name not in schema.names:
+            schema = schema.append(pa.field(attr.name, _schema_to_arrow_type(attr.dtype)))
+    if "_unit_version" in frame and "_unit_version" not in schema.names:
+        schema = schema.append(pa.field("_unit_version", pa.string()))
     columns = {}
     for field in schema:
         values = frame.get(field.name)
-        if values is None or pa.types.is_null(field.type):
+        if values is not None and pa.types.is_null(field.type):
+            attr = contract.field(field.name)
+            if attr is None:
+                columns[field.name] = pa.array(values, from_pandas=True)
+                continue
+            field = pa.field(field.name, _schema_to_arrow_type(attr.dtype))
+        if values is None:
             col = pa.nulls(len(frame), type=field.type)
         else:
             if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
@@ -204,6 +217,17 @@ def write_shard(directory, sample, day, frame):
     return len(frame)
 
 
+def _lookup(fetch, api, day, field):
+    reference = fetch(api, day)
+    if reference.ts_code.isna().any() or reference.ts_code.duplicated().any():
+        raise ValueError(f"Ambiguous reference {api} for {day}")
+    if "trade_date" in reference:
+        stamps = reference.trade_date.astype("string").str.replace("-", "", regex=False)
+        if not stamps.eq(day.replace("-", "")).fillna(False).all():
+            raise ValueError(f"Unexpected reference date for {api}")
+    return pd.to_numeric(reference.set_index("ts_code")[field], errors="raise")
+
+
 def transform(name, raw, day, fetch):
     f = raw.rename(columns={"ts_code": "symbol", "vol": "volume", "pct_chg": "change_pct"}).copy()
     if name in ("stock_daily", "etf_hist"):
@@ -211,6 +235,10 @@ def transform(name, raw, day, fetch):
         f["amount"] *= 1000
         if name == "stock_daily":
             f["adjust"] = "none"
+            if fetch is not None:
+                # Ordinary float turnover, identical to stock_valuation.turnover_ratio.
+                rate = _lookup(fetch, "daily_basic", day, "turnover_rate")
+                f["turnover_rate"] = f.symbol.map(rate) / 100.0
             f["amplitude"] = (f.high - f.low) / f.pre_close.replace(0, float("nan")) * 100
         else:
             adj = (
@@ -241,6 +269,10 @@ def transform(name, raw, day, fetch):
         )
         for col in ["market_cap", "circulating_market_cap", "total_shares", "circulating_shares"]:
             f[col] *= 10000
+        if "turnover_ratio" in f:
+            f["turnover_ratio"] = pd.to_numeric(f.turnover_ratio, errors="raise") / 100.0
+        f["_unit_version"] = UNIT_VERSION
+        # Date-level end-of-session valuation, never an intraday disclosure time.
         f["pub_date"] = pd.Timestamp(day)
     elif name == "stk_limit_price":
         f = f.rename(columns={"up_limit": "limit_up_price", "down_limit": "limit_down_price"})
@@ -275,27 +307,24 @@ def transform(name, raw, day, fetch):
         f = f.rename(
             columns={"limit": "limit_type", "float_mv": "float_mkt_cap", "turnover_ratio": "turnover_rate"}
         )
-    elif name in ("dragon_tiger", "block_trade"):
-        f = f.rename(
-            columns={
-                "l_buy": "buy_amount",
-                "l_sell": "sell_amount",
-                "net_amount": "net_amount",
-                "buyer": "buyer_broker",
-                "seller": "seller_broker",
-            }
-        )
+    elif name == "dragon_tiger":
+        f = f.rename(columns={"l_buy": "buy_amount", "l_sell": "sell_amount"})
         f["rank"] = f.groupby("symbol").cumcount() + 1
+    elif name == "block_trade":
+        from qdata.providers.tushare import _normalize_block_trade
+
+        f = _normalize_block_trade(raw.assign(trade_date=day))
+        f["_unit_version"] = UNIT_VERSION
+        f["trade_count"] = 1
+        if fetch is not None:
+            prices = _lookup(fetch, "daily", day, "close")
+            f["close"] = f.symbol.map(prices.where(prices.gt(0)))
+            f["premium_rate"] = (f.price / f.close - 1.0) * 100
     elif name == "north_money":
-        f = f.rename(
-            columns={
-                "hgt": "sh_north_net_inflow",
-                "sgt": "sz_north_net_inflow",
-                "north_money": "north_net_inflow",
-                "south_money": "south_net_inflow",
-            }
-        )
-        f["net_inflow"] = f.north_net_inflow
+        from qdata.providers.tushare import _normalize_north_money
+
+        f = _normalize_north_money(raw.assign(trade_date=day))
+        f["_unit_version"] = UNIT_VERSION
     elif name.startswith("index_daily"):
         f = f.rename(columns={"symbol": "index_code", "change_pct": "pct_change"})
     return f

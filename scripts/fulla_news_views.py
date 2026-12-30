@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_news import DEFAULT_NEWS_DAYS, news_start
+from scripts.fulla_views import sealed_view
 
 # Lexicon and scoring rules from v1.0.1 src/qdata/data/news/sentiment_scorer.py.
 _LEXICON = json.loads(Path(__file__).with_name("fulla_news_lexicon.json").read_text(encoding="utf-8"))
@@ -150,8 +151,36 @@ def _daily(articles: pd.DataFrame) -> pd.DataFrame:
         )
     )
     daily["sentiment_std"] = daily.sentiment_std.fillna(0.0)
-    daily["sentiment_zscore"] = float("nan")  # No 20-day history in this view.
     return daily.round({"sentiment_mean": 4, "positive_ratio": 4})
+
+
+def _with_history(source, daily):
+    """Use 20 earlier observed daily means per stock. Do not pad absent trading days."""
+    if daily.empty:
+        return daily
+    keys = ["symbol", "date"]
+    data = daily.copy()
+    data["date"] = pd.to_datetime(data.date)
+    history = read(source, "news_sentiment_daily", [*keys, "sentiment_mean"])
+    if not history.empty:
+        history["date"] = pd.to_datetime(history.date.astype("string"), format="mixed", errors="raise")
+        history = history.loc[history.date <= data.date.max()].drop_duplicates()
+        if history.duplicated(keys).any():
+            raise ValueError("Ambiguous sentiment history")
+    # Prefer a previously sealed day to a late headline when measuring later days.
+    values = data[[*keys, "sentiment_mean"]].copy()
+    if not history.empty:
+        values = pd.concat([history, values], ignore_index=True)
+    values = values.drop_duplicates(keys).sort_values(keys)
+    values["sentiment_mean"] = pd.to_numeric(values.sentiment_mean, errors="raise")
+    previous = values.groupby("symbol").sentiment_mean.shift()
+    window = previous.groupby(values.symbol).rolling(20, min_periods=20)
+    mean = window.mean().droplevel(0)
+    std = window.std().droplevel(0)
+    values["sentiment_zscore"] = (values.sentiment_mean - mean) / std.where(std.gt(0))
+    data = data.merge(values[[*keys, "sentiment_zscore"]], on=keys, validate="1:1")
+    data["date"] = data.date.dt.date
+    return data
 
 
 def _asof(frame: pd.DataFrame, day: date, *, rotating: bool = False) -> pd.DataFrame:
@@ -192,7 +221,8 @@ def _industries(source: Path, daily: pd.DataFrame) -> pd.DataFrame:
         totals = members.industry_l1.value_counts()
         for industry, group in mapped.groupby("industry_l1"):
             values = group.sentiment_mean
-            ranking = group[["symbol", "sentiment_mean"]]
+            ranking = group[["symbol", "sentiment_mean"]].sort_values("symbol")
+            zscores = group.reindex(columns=["sentiment_zscore"]).sentiment_zscore
             rows.append(
                 {
                     "industry": industry,
@@ -203,7 +233,7 @@ def _industries(source: Path, daily: pd.DataFrame) -> pd.DataFrame:
                     "sentiment_std": round(values.std(), 4) if len(group) > 1 else 0.0,
                     "news_volume_total": group.news_volume.sum(),
                     "positive_ratio": round(values.gt(0).mean(), 4),
-                    "sentiment_zscore_mean": float("nan"),
+                    "sentiment_zscore_mean": zscores.mean(),
                     "top_stocks": ranking.nlargest(3, "sentiment_mean").to_json(orient="records"),
                     "bottom_stocks": ranking.nsmallest(3, "sentiment_mean").to_json(orient="records"),
                 }
@@ -275,9 +305,9 @@ def news_view(source: Path, name: str, observed: date, *, days: int = DEFAULT_NE
     start = news_start(observed, days)
     articles = _articles(source, "stock_news", start, observed)
     if name == "news_sentiment_daily":
-        return _daily(articles)
+        return sealed_view(source, name, _with_history(source, _daily(articles)))
     if name == "industry_news_sentiment":
-        return _industries(source, _daily(articles))
+        return sealed_view(source, name, _industries(source, _with_history(source, _daily(articles))))
     if name == "concept_sentiment":
-        return _concepts(source, articles, start, observed)
+        return sealed_view(source, name, _concepts(source, articles, start, observed))
     raise ValueError(f"Unknown news view: {name}")

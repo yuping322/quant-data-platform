@@ -90,9 +90,16 @@ def test_disclosure_replay_across_snapshots(tmp_path, monkeypatch):
 def test_repurchase_conflict_is_not_an_empty_source(tmp_path):
     source = tmp_path / "market_data"
     data = pd.DataFrame(
-        {"symbol": ["A", "A", "B"], "announce_date": "2025-01-02", "repurchase_amount": [10, 20, 30]}
+        {
+            "symbol": ["A", "A", "B"],
+            "announce_date": "2025-01-02",
+            "status": "A",
+            "repurchase_amount": [10, 20, 30],
+        }
     )
     report = fulla_coverage.append(source, "repurchase", data, "fixture")
+    quarantine = tmp_path / report.pop("ambiguous_review_file")
+    assert sorted(pd.read_parquet(quarantine).repurchase_amount) == [10, 20]
     assert report == {"state": "conflict", "held": 2, "added": 1}
     assert fulla_coverage.append(source, "repurchase", data, "fixture")["added"] == 0
     sid = fulla_snapshot.build(tmp_path, source, minimum=1)
@@ -105,9 +112,9 @@ def test_repurchase_conflict_is_not_an_empty_source(tmp_path):
     assert empty.data.empty and empty.coverage.method == "unverified"
 
 
-def test_repurchase_missing_partial_and_calendar_checked_empty(tmp_path):
+def test_repurchase_missing_dataset_and_non_daily_empty_range(tmp_path):
     day, later = "2025-01-02", "2025-01-03"
-    data = pd.DataFrame({"symbol": ["A"], "announce_date": [day], "repurchase_amount": [10.0]})
+    data = pd.DataFrame({"symbol": ["A"], "announce_date": [day], "status": "A", "repurchase_amount": [10.0]})
     service = service_with(
         tmp_path,
         {
@@ -124,13 +131,13 @@ def test_repurchase_missing_partial_and_calendar_checked_empty(tmp_path):
     assert missing.warnings[0].code == "DATASET_NOT_PUBLISHED"
     client = open_client(tmp_path, snapshot=second.snapshot_id)
     empty = client.query(query)
-    assert empty.status is ResultStatus.EMPTY and empty.coverage.method == "calendar"
-    assert empty.coverage.expected_partitions == empty.coverage.present_partitions == 1
+    assert empty.status is ResultStatus.EMPTY and empty.coverage.method == "unverified"
+    assert empty.coverage.expected_partitions is None
     gap = client.query(DataQuery("repurchase", start=later, end=later))
-    assert gap.status is ResultStatus.PARTIAL and gap.coverage.missing_partitions == (later,)
+    assert gap.status is ResultStatus.EMPTY and not gap.coverage.missing_partitions
 
 
-def test_turnover_units_are_producer_specific(tmp_path):
+def test_turnover_units_agree_across_producers(tmp_path):
     day = "2025-01-02"
     raw = pd.DataFrame(
         {
@@ -161,7 +168,7 @@ def test_turnover_units_are_producer_specific(tmp_path):
     sid = fulla_snapshot.build(fulla, source, minimum=1)
     query = DataQuery(name, columns=("symbol", "turnover_ratio"), knowledge_time=day, order_by=("symbol",))
     ratios = open_client(generic, snapshot=receipt.snapshot_id).query(query).data.turnover_ratio
-    points = open_client(fulla, snapshot=sid).query(query).data.turnover_ratio
-    assert points.iloc[:2].tolist() == [0.5, 5.0]
+    actual = open_client(fulla, snapshot=sid).query(query).data.turnover_ratio
+    pd.testing.assert_series_equal(actual, ratios)
     assert ratios.iloc[:2].tolist() == [0.005, 0.05]
-    assert pd.isna(points.iloc[2]) and pd.isna(ratios.iloc[2])
+    assert pd.isna(actual.iloc[2]) and pd.isna(ratios.iloc[2])

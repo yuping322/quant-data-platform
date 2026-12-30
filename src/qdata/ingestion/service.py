@@ -39,7 +39,7 @@ from qdata.providers import (
 )
 from qdata.quality import GateResult, QualityLedger, contract_gate, dataset_gate, publish_gate, raw_gate
 from qdata.storage import CanonicalStore, normalize_root_path
-from qdata.time_utils import parse_datetime_series, utc_now
+from qdata.time_utils import parse_shanghai_series, utc_now
 
 from .materializer import Materializer
 from .plan import IngestionPlan, IngestionStatus, IngestionTask
@@ -48,6 +48,14 @@ from .raw import RawArtifactStore
 logger = logging.getLogger(__name__)
 
 Granularity = Literal["day", "month", "year"]
+
+_UNIT_SCALES = {
+    "percent_to_ratio": 0.01,
+    "lots_to_shares": 100.0,
+    "thousand_to_yuan": 1000.0,
+    "ten_thousand_to_units": 10000.0,
+    "million_to_yuan": 1000000.0,
+}
 
 
 @dataclass
@@ -88,6 +96,10 @@ class IngestionReceipt:
                 {"dataset": o.dataset, "partition": o.partition_value, "error": o.error}
                 for o in self.failed
             ],
+            "partial": [
+                {"dataset": o.dataset, "partition": o.partition_value, "error": o.error}
+                for o in self.outcomes if o.status is IngestionStatus.PARTIAL
+            ],
             "rows": sum(o.rows for o in self.outcomes),
             "conflicts": sum(o.conflicts for o in self.outcomes),
         }
@@ -104,7 +116,7 @@ def _bucket_value(day: str, granularity: str) -> str:
 def _extract_day_set(frame: pd.DataFrame | None, col: str | None) -> set[str]:
     if frame is None or frame.empty or not col or col not in frame.columns:
         return set()
-    parsed = parse_datetime_series(frame[col], errors="coerce").dropna()
+    parsed = parse_shanghai_series(frame[col], errors="coerce").dropna()
     return {ts.strftime("%Y-%m-%d") for ts in parsed}
 
 
@@ -289,6 +301,10 @@ class IngestionService:
                 ],
             )
         self.catalog.record_run(plan.run_id, IngestionStatus.RUNNING.value, plan.metadata)
+        # Merged buckets must still be based on the active snapshot when
+        # committed. Independent partitions can inherit the latest under lock.
+        coarse = any(t.checkpoint.get("granularity") in ("month", "year") for t in plan.tasks)
+        base = self.catalog.current_snapshot() if coarse else "latest"
         outcomes: list[TaskOutcome] = []
         published: list[dict[str, Any]] = []
         for task in plan.tasks:
@@ -297,6 +313,8 @@ class IngestionService:
             with self.catalog.batch():
                 outcome = self._run_task(plan.run_id, task)
             outcomes.append(outcome)
+            if not outcome.version_id:
+                self._pin_candidates.pop(task.task_id, None)
             if outcome.version_id and outcome.path:
                 published.append(
                     {
@@ -314,7 +332,8 @@ class IngestionService:
                 published,
                 metadata={"run_id": plan.run_id, "status": status.value, **plan.metadata},
                 publish=publish,
-                inherit_from=self.catalog.current_snapshot(),
+                inherit_from=base,
+                expected_current=base,
             )
             for outcome in outcomes:
                 if outcome.version_id:
@@ -328,7 +347,7 @@ class IngestionService:
             return IngestionStatus.SUCCEEDED
         if all(o.status is IngestionStatus.SUCCEEDED for o in outcomes):
             return IngestionStatus.SUCCEEDED
-        if any(o.status is IngestionStatus.SUCCEEDED for o in outcomes):
+        if any(o.status in (IngestionStatus.SUCCEEDED, IngestionStatus.PARTIAL) for o in outcomes):
             return IngestionStatus.PARTIAL
         return IngestionStatus.FAILED
 
@@ -396,7 +415,7 @@ class IngestionService:
         source_ids: set[str] = set()
         total_conflicts: list[dict[str, Any]] = []
         duplicates: dict[str, int] = defaultdict(int)
-        last_field_state: pd.DataFrame | None = None
+        field_states: list[pd.DataFrame] = []
         day_errors: list[str] = []
 
         for day in target_dates:
@@ -409,22 +428,25 @@ class IngestionService:
             )
             frames, day_hashes, day_sources = self._collect(run_id, sub_task, contract, outcome)
             if not frames:
-                if outcome.error:
-                    day_errors.append(f"{day}: {outcome.error}")
-                    outcome.error = None
+                day_errors.append(f"{day}: {outcome.error or 'no usable rows'}")
+                outcome.error = None
                 continue
             merged_day = merge_sources(frames, tuple(contract.storage_key))
+            if merged_day.data.empty:
+                day_errors.append(f"{day}: missing storage key")
+                continue
             total_conflicts.extend(merged_day.conflicts)
             for src_id, count in merged_day.duplicates.items():
                 duplicates[src_id] += count
             all_new_frames.append(merged_day.data)
             raw_hashes |= day_hashes
             source_ids |= day_sources
-            last_field_state = merged_day.field_state
+            field_states.append(merged_day.field_state)
 
-        if not all_new_frames:
-            outcome.status = IngestionStatus.FAILED
-            outcome.error = "; ".join(day_errors[:3]) or "no source produced usable data"
+        if day_errors:
+            outcome.error = "; ".join(day_errors)
+            outcome.status = IngestionStatus.PARTIAL if all_new_frames else IngestionStatus.FAILED
+        if not all_new_frames or (day_errors and not contract.quality_policy.publish_on_partial):
             self.catalog.record_task(
                 task_id=task.task_id,
                 run_id=run_id,
@@ -435,24 +457,25 @@ class IngestionService:
             return outcome
 
         new_data = pd.concat(all_new_frames, ignore_index=True)
+        field_state = pd.concat(field_states, ignore_index=True)
         previous = self._previous_frame(task.dataset, bucket)
         combined = new_data
         if previous is not None and not previous.empty:
             date_fields = {f.name for f in contract.fields if f.dtype == "date"}
             prev_aligned = previous.copy()
             new_aligned = new_data.copy()
-            datetime_fields = {f.name for f in contract.fields if f.dtype == "datetime"}
+            datetime_fields = {f.name for f in contract.fields if f.dtype in ("datetime", "timestamp")}
             for col in contract.storage_key:
                 if col in datetime_fields:
                     continue
                 if col in date_fields or col == "date" or col.endswith("_date"):
                     if col in prev_aligned.columns:
-                        parsed_prev = parse_datetime_series(prev_aligned[col], errors="coerce")
+                        parsed_prev = parse_shanghai_series(prev_aligned[col], errors="coerce")
                         has_time = (parsed_prev.dropna().dt.time != pd.Timestamp("00:00:00").time()).any()
                         if not has_time:
                             prev_aligned[col] = parsed_prev.dt.strftime("%Y-%m-%d")
                     if col in new_aligned.columns:
-                        parsed_new = parse_datetime_series(new_aligned[col], errors="coerce")
+                        parsed_new = parse_shanghai_series(new_aligned[col], errors="coerce")
                         has_time = (parsed_new.dropna().dt.time != pd.Timestamp("00:00:00").time()).any()
                         if not has_time:
                             new_aligned[col] = parsed_new.dt.strftime("%Y-%m-%d")
@@ -461,9 +484,18 @@ class IngestionService:
             if key:
                 combined = combined.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
 
+            previous_state = self._previous_state(task.dataset, bucket)
+            if previous_state is not None and set(key) <= set(previous_state):
+                for col in set(key) & date_fields:
+                    previous_state[col] = parse_shanghai_series(previous_state[col]).dt.strftime("%Y-%m-%d")
+                # Replaced rows must not keep stale cell provenance.
+                refreshed = pd.MultiIndex.from_frame(new_aligned[key])
+                carried = ~pd.MultiIndex.from_frame(previous_state[key]).isin(refreshed)
+                field_state = pd.concat([previous_state.loc[carried], field_state], ignore_index=True)
+
         return self._validate_and_materialize(
             run_id, task, contract, bucket, combined, dict(duplicates),
-            total_conflicts, last_field_state, raw_hashes, source_ids, outcome,
+            total_conflicts, field_state, raw_hashes, source_ids, outcome,
             previous=previous,
             allow_growth=True,
         )
@@ -497,8 +529,10 @@ class IngestionService:
         required = tuple(
             sorted({f.name for f in contract.fields if f.required} | set(contract.storage_key))
         )
+        nullable = tuple(contract.metadata.get("nullable_pk_cols", ()))
         gate = contract_gate(
             data,
+            nullable_pk_cols=nullable,
             required=required,
             primary_key=tuple(contract.storage_key),
             source_duplicates=duplicates,
@@ -518,7 +552,11 @@ class IngestionService:
             )
             return outcome
 
-        gate = dataset_gate(data, partition_field=contract.partition_spec)
+        gate = dataset_gate(
+            data,
+            partition_field=contract.partition_spec,
+            allow_null_partition=contract.partition_spec in nullable,
+        )
         outcome.gates.append(gate)
         self._record_gate(run_id, task.dataset, partition, gate)
         if not gate.passed:
@@ -562,7 +600,8 @@ class IngestionService:
             provenance={"run_id": run_id, "source_ids": sorted(source_ids), "task_id": task.task_id},
             field_state=field_state,
         )
-        outcome.status = IngestionStatus.SUCCEEDED
+        if outcome.status is not IngestionStatus.PARTIAL:
+            outcome.status = IngestionStatus.SUCCEEDED
         outcome.rows = len(data)
         outcome.version_id = result["version_id"]
         outcome.path = result["path"]
@@ -577,6 +616,7 @@ class IngestionService:
                 "rows": outcome.rows,
                 "raw": sorted(raw_hashes),
             },
+            error={"message": outcome.error} if outcome.error else None,
         )
         return outcome
 
@@ -710,7 +750,20 @@ class IngestionService:
         if not parts:
             return None
         read = self.store.read_paths([p["path"] for p in parts])
+        if read.missing:
+            raise ValueError(f"{dataset}: existing partition {partition} is unreadable")
         return read.frame if not read.frame.empty else None
+
+    def _previous_state(self, dataset: str, partition: str) -> pd.DataFrame | None:
+        current = self.catalog.current_snapshot()
+        if current:
+            for part in self.catalog.snapshot_partitions(current, dataset):
+                if str(part["partition_value"]) != partition:
+                    continue
+                state = self.store.resolve_path(part["path"]) / "field_state.parquet"
+                if state.is_file():
+                    return pd.read_parquet(state)
+        return None
 
     def _record_gate(
         self,
@@ -775,24 +828,18 @@ def normalize_response(data: Any, binding: ProviderBinding, contract: Any) -> pd
     if not known:
         return frame.iloc[0:0]
     out = frame[known].copy()
+    for column, conversion in binding.converters.items():
+        # Converters are declarative unit conversions on canonical names.
+        if conversion not in _UNIT_SCALES or column not in contract.field_names:
+            raise ValueError(f"Invalid converter for {column}: {conversion}")
+        if column in out:
+            out[column] = pd.to_numeric(out[column], errors="raise") * _UNIT_SCALES[conversion]
     dtype_by_name = {f.name: f.dtype for f in contract.fields}
     for col in known:
         expected = dtype_by_name.get(col)
-        if expected == "date":
-            raw_col = out[col]
-            if pd.api.types.is_integer_dtype(raw_col) or pd.api.types.is_float_dtype(raw_col):
-                non_na = raw_col.dropna()
-                if (
-                    not non_na.empty
-                    and (non_na % 1 == 0).all()
-                    and ((non_na >= 19000101) & (non_na <= 21991231)).all()
-                ):
-                    raw_col = raw_col.map(
-                        lambda v: f"{int(v)}" if pd.notna(v) else None
-                    ).astype("string")
-            parsed = pd.to_datetime(raw_col, errors="coerce")
-            if parsed.notna().any() or out[col].isna().all():
-                out[col] = parsed.dt.strftime("%Y-%m-%d")
+        if expected in ("date", "datetime", "timestamp"):
+            parsed = parse_shanghai_series(out[col], errors="raise")
+            out[col] = parsed.dt.strftime("%Y-%m-%d") if expected == "date" else parsed
         elif expected in ("float", "float64", "double"):
             out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
     return out

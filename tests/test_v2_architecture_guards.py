@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 import numpy as np
@@ -31,8 +32,11 @@ def _imported_modules(path: Path) -> set[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mods.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mods.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            package = ".".join(path.parent.relative_to(SRC_QDATA.parent).parts)
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            mods.add(module)
+            mods.update(f"{module}.{alias.name}" for alias in node.names)
     return mods
 
 
@@ -144,3 +148,29 @@ def test_contract_gate_and_ohlcv_unit_mismatch():
     )
     af = compute_etf_hfq_adj_factor(df_etf)
     assert check_frame_value_sanity("etf_hist", df_etf.assign(adj_factor=af)) == []
+
+
+@pytest.mark.parametrize("layer", ["api", "storage", "contracts"])
+def test_read_layers_have_no_ingestion_or_sdk_dependencies(layer):
+    forbidden = (
+        "qdata.providers",
+        "qdata.ingestion",
+        "qdata.cli",
+        "qdata.migration",
+        "tushare",
+        "akshare",
+        "baostock",
+        "jqdatasdk",
+        "efinance",
+    )
+    if layer != "api":
+        forbidden += ("qdata.api",)
+    if layer == "contracts":
+        forbidden += ("qdata.storage", "qdata.catalog")
+    for path in sorted((SRC_QDATA / layer).rglob("*.py")):
+        leaking = [
+            mod
+            for mod in _imported_modules(path)
+            if any(mod == dep or mod.startswith(dep + ".") for dep in forbidden)
+        ]
+        assert not leaking, f"{path.name}: {leaking}"

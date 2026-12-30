@@ -46,7 +46,6 @@ jobs:
     # Provider-dependent tests run with optional SDKs installed.
     name: provider SDKs
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -71,3 +70,9 @@ jobs:
         run: ruff check src tests scripts
       - name: Type-check entire qdata package
         run: mypy --ignore-missing-imports --no-strict-optional src/qdata
+      - name: Type-check FullA publication and verification scripts
+        run: >-
+          mypy --ignore-missing-imports --no-strict-optional --check-untyped-defs
+          --explicit-package-bases --follow-imports=silent
+          scripts/fulla_release.py scripts/fulla_snapshot.py scripts/fulla_page_archive.py
+          scripts/fulla_status.py scripts/fulla_qualification.py
