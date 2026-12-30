@@ -140,3 +140,29 @@ def test_source_labels_are_not_value_conflicts():
     assert result.data._source.eq("a").all()
     fields = {c["field"] for c in result.conflicts}
     assert "close" in fields and "_source" not in fields
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_same_flag_sparse_copy_needs_a_real_covering_record(reverse):
+    from qdata.providers._disclosures import resolve_revisions
+
+    data = pd.DataFrame(
+        [
+            ("covered", 0, 10, None),
+            ("covered", 0, 10, 2),
+            ("competing", 0, 10, None),
+            ("competing", 0, 11, 2),
+            ("complementary", 0, None, 2),
+            ("complementary", 0, 10, None),
+            ("unknown", None, 10, None),
+            ("unknown", 0, 10, 2),
+            ("revised", 1, 10, None),
+            ("revised", 0, 10, 2),
+        ],
+        columns=["symbol", "_revision_flag", "assets", "cash"],
+    )
+    clean, held, resolved = resolve_revisions(data.iloc[::-1] if reverse else data, ["symbol"])
+    assert resolved == 2
+    assert clean.set_index("symbol").loc["covered", "cash"] == 2
+    assert pd.isna(clean.set_index("symbol").loc["revised", "cash"])
+    assert held.symbol.value_counts().to_dict() == {"competing": 2, "complementary": 2, "unknown": 2}

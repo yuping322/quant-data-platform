@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
 from datetime import date, timedelta
 
 from qdata.contracts import DEFAULT_CONTRACTS
@@ -93,7 +94,7 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("tushare", "free"))
+    parser.add_argument("source", choices=("tushare", "free", "eastmoney-kline"))
     parser.add_argument("session", type=date.fromisoformat)
     parser.add_argument("announcement", type=date.fromisoformat)
     args = parser.parse_args()
@@ -105,8 +106,14 @@ def main() -> int:
         )
     else:
         bindings = register_free_providers(registry)
+    if args.source == "eastmoney-kline":
+        bindings = tuple(b for b in bindings if b.endpoint in ("push2his_kline", "stock_zh_a_hist"))
+        if len(bindings) != 3:
+            raise SystemExit("Missing EastMoney market bindings")
     failed = 0
-    for binding in bindings:
+    for index, binding in enumerate(bindings):
+        if index and args.source != "tushare":
+            time.sleep(2)
         request = sample(binding, args.session, args.announcement)
         try:
             result = check(registry, binding, request)
