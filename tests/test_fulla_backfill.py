@@ -666,13 +666,23 @@ def test_only_legacy_detail_holding_ratio_is_moved_out_of_issuer_pledge_field(tm
         }
     ).to_parquet(folder / f"{name}.parquet")
     rows = pd.DataFrame(
-        {"ts_code": ["X"], "ann_date": "20250101", "holder_name": "holder", "pledge_amount": 1,
-         "h_total_ratio": 40, "holding_amount": 3}
+        {
+            "ts_code": ["X"],
+            "ann_date": "20250101",
+            "holder_name": "holder",
+            "pledge_amount": 1,
+            "h_total_ratio": 40,
+            "holding_amount": 3,
+        }
     )
     for _ in range(2):
         bf.backfill_pledge(
-            tmp_path, FakeBackfillClient({"pledge_detail": rows}), targets=(name,),
-            start_year=2025, end_year=2025, observed=date(2025, 1, 2),
+            tmp_path,
+            FakeBackfillClient({"pledge_detail": rows}),
+            targets=(name,),
+            start_year=2025,
+            end_year=2025,
+            observed=date(2025, 1, 2),
         )
     out = cov.read(tmp_path, name).set_index("symbol")
     assert pd.isna(out.loc["X", "total_pledge_ratio"])
@@ -704,3 +714,37 @@ def test_suspension_retry_uses_only_exact_provider_matches(tmp_path):
     assert report["staged_rows_recovered"] == 1
     assert report["staged_rows_verified"] == report["rows_after"] == 2
     assert set(cov.read(source, "stock_suspend").symbol) == {"000001.SZ"}
+
+
+def test_independently_documented_resumption_needs_both_archive_and_actual_trades(tmp_path):
+    day = date(2026, 1, 19)
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    (source / "daily").mkdir()
+    pd.DataFrame({"date": [day], "is_trading_day": [True]}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
+    bars = pd.DataFrame({"symbol": ["688005.SH"], "date": day, "open": 29.88, "close": 33.18, "volume": 1})
+    path = source / "daily/stock_daily.parquet"
+    bars.to_parquet(path)
+    stage = tmp_path / "_staging/backfill_20261229/stock_suspend.parquet"
+    stage.parent.mkdir(parents=True)
+    client = FakeBackfillClient({})
+    assert bf.backfill_stock_suspend(source, client, day, day)["added_rows"] == 0
+    event = pd.DataFrame({"symbol": ["688005.SH"], "date": day, "suspend_type": "R"})
+    event.assign(symbol="600001.SH").to_parquet(stage)
+    with pytest.raises(ValueError, match="staging keys"):
+        bf.backfill_stock_suspend(source, client, day, day)
+    event.to_parquet(stage)
+    for invalid in (
+        bars.assign(volume=0),
+        bars.assign(close=32),
+        pd.concat([bars, bars.assign(date=date(2026, 1, 16))]),
+    ):
+        invalid.to_parquet(path)
+        with pytest.raises(ValueError, match="corroborate"):
+            bf.backfill_stock_suspend(source, client, day, day)
+    bars.to_parquet(path)
+    result = bf.backfill_stock_suspend(source, client, day, day)
+    assert result["staged_rows_verified"] == len(result["documented_resumptions"]) == 1
+    assert result["non_null_pct"]["reason"] == result["non_null_pct"]["resume_date"] == 0

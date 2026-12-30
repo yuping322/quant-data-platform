@@ -930,6 +930,7 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
     fresh = fresh.reindex(columns=list(schema))
     stage = source.parent / "_staging/backfill_20261229/stock_suspend.parquet"
     staged_rows = staged_total = recovered = 0
+    evidence = []
     if stage.is_file():
         staged = normalize(pd.read_parquet(stage))
         staged_total = len(staged)
@@ -979,6 +980,13 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
             recovered += len(missing) - len(remaining)
             missing = remaining
         if not missing.empty:
+            from scripts.fulla_resume_evidence import corroborate
+
+            official, evidence = corroborate(source, missing, fresh)
+            if not official.empty:
+                fresh = pd.concat([fresh, official], ignore_index=True)
+                missing = unmatched()
+        if not missing.empty:
             where = _quarantine_conflicts(source.parent / "disclosure_review" / name, missing)
             raise ValueError(
                 f"stock_suspend: staging keys not verified by source: {len(missing)} "
@@ -1003,6 +1011,7 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
         "sessions": len(days),
         "staged_rows_verified": staged_rows,
         "staged_rows_recovered": recovered,
+        "documented_resumptions": evidence,
         "staged_total": staged_total,
         "table_path": table_path,
         "rows_before": len(old),
