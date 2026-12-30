@@ -83,7 +83,7 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         "duplicates": gate.metrics["duplicate_keys"],
         **{
             k: int(frame.attrs[k])
-            for k in ("input_rows", "resolved_revisions", "unresolved_rows")
+            for k in ("input_rows", "resolved_revisions", "confirmed_filings", "unresolved_rows")
             if k in frame.attrs
         },
         "missing_keys": gate.metrics["missing_pk_columns"],

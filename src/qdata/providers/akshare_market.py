@@ -35,7 +35,8 @@ class AkShareMarketProvider:
 
             if request.dataset == "trading_calendar":
                 # This verification source lists open dates only.
-                days = pd.to_datetime(ak.tool_trade_date_hist_sina()["trade_date"]).dt.strftime("%Y-%m-%d")
+                calendar = getattr(ak, "calendar_trade_date_hist_sina", None) or ak.tool_trade_date_hist_sina
+                days = pd.to_datetime(calendar()["trade_date"]).dt.strftime("%Y-%m-%d")
                 frame = pd.DataFrame(
                     {"date": days[days.between(start, end)], "is_trading_day": True, "fetch_date": end}
                 )
@@ -45,12 +46,13 @@ class AkShareMarketProvider:
             symbols = resolve_instruments(request.instruments, request.parameters, ())
             if not symbols:
                 return ProviderResponse(error="stock_zh_a_hist requires instruments")
+            prices = getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
             frames = []
             for symbol in symbols:
                 code, full, _ = normalize_cn_symbol(symbol)
                 for attempt in range(3):
                     try:
-                        raw = ak.stock_zh_a_hist(
+                        raw = prices(
                             symbol=code,
                             period="daily",
                             adjust="",

@@ -750,6 +750,41 @@ class TushareProvider(Provider):
     def _pages(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
         return collect_pages(lambda limit, offset: self._call(endpoint, **kwargs, limit=limit, offset=offset))
 
+    def _confirm_balance(self, group: pd.DataFrame, keys: list[str]) -> pd.DataFrame | None:
+        """Accept only a single actual filing covering every value in the sparse VIP copies."""
+        if "_revision_flag" not in group or group[keys].isna().any().any():
+            return None
+        flags = pd.to_numeric(group["_revision_flag"], errors="coerce")
+        values = group.drop(columns="_revision_flag")
+        if not flags.eq(0).all() or values.nunique(dropna=True).gt(1).any():
+            return None
+        row = values.iloc[0]
+        try:
+            raw = self._pages(
+                "balancesheet",
+                ts_code=row["symbol"],
+                period=_fmt_ts_date(row["report_date"]),
+                report_type=row["report_type"],
+            )
+            if raw.empty or not {"report_type", "update_flag"} <= set(raw):
+                return None
+            candidate = _normalize_financial_balance(raw)
+            same = candidate[keys].eq(row[keys], axis="columns").all(axis=1)
+            matched = candidate.loc[same].drop_duplicates()
+            if len(matched) != 1 or not pd.to_numeric(raw.loc[same, "update_flag"]).eq(0).all():
+                return None
+            observed = values.notna().any()
+            fields = list(observed.index[observed])
+            if not set(fields) <= set(matched):
+                return None
+            equal = values[fields].eq(matched.iloc[0][fields], axis="columns")
+            if not (values[fields].isna() | equal.fillna(False)).all().all():
+                return None
+            return matched.reindex(columns=values.columns)
+        except Exception:
+            # Missing access, unavailable endpoint or malformed response cannot clear a conflict.
+            return None
+
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         ds = request.dataset
         start = _fmt_ts_date(request.start)
@@ -880,11 +915,20 @@ class TushareProvider(Provider):
                 return result
             keys = list(DEFAULT_CONTRACTS.get(dataset).storage_key)
             clean, held, resolved = resolve_revisions(result, keys)
+            confirmed = 0
+            if dataset == "financial_balance" and not held.empty and len(held) <= 6:
+                for _, group in held.groupby(keys, dropna=False):
+                    confirmation = self._confirm_balance(group, keys)
+                    if confirmation is not None:
+                        clean = pd.concat([clean, confirmation], ignore_index=True)
+                        held = held.drop(index=group.index)
+                        confirmed += 1
             if not held.empty:
                 # Preserve every unresolved row for raw capture and duplicate-key rejection.
                 clean = pd.concat([clean, held.drop(columns="_revision_flag", errors="ignore")],
                                   ignore_index=True)
-            clean.attrs.update(input_rows=len(raw), resolved_revisions=resolved, unresolved_rows=len(held))
+            clean.attrs.update(input_rows=len(raw), resolved_revisions=resolved,
+                               confirmed_filings=confirmed, unresolved_rows=len(held))
             return clean
 
         raise ValueError(f"Unsupported dataset for TushareProvider: {dataset}")

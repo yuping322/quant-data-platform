@@ -124,3 +124,32 @@ def test_fxcm_offshore_cannot_fill_onshore_rate(monkeypatch):
     assert "usd_cnh" in DEFAULT_CONTRACTS.get("currency_exchange_rate").field_names
     assert data.usd_cnh.item() == 7.12
     assert "usd_cny" not in data
+
+
+def test_renamed_akshare_market_and_macro_endpoints(monkeypatch):
+    import sys
+
+    from qdata.providers import MacroFreeProvider
+    from qdata.providers.akshare_market import AkShareMarketProvider
+
+    sdk = SimpleNamespace(
+        calendar_trade_date_hist_sina=lambda: pd.DataFrame({"trade_date": [DAY]}),
+        stock_zh_a_hist_em=lambda **kw: pd.DataFrame({"日期": [DAY], "收盘": [100], "成交量": [12]}),
+        fx_central_parity_safe=lambda: pd.DataFrame({"日期": [DAY], "美元": [713.35]}),
+        bond_zh_us_yield_em=lambda **kw: pd.DataFrame({"日期": [DAY], "中国国债收益率10年": [2.3]}),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", sdk)
+    market = AkShareMarketProvider()
+    assert (
+        market.fetch(ProviderRequest("trading_calendar", start=DAY, end=DAY)).data.date.item()
+        == DAY.isoformat()
+    )
+    assert market.fetch(ProviderRequest("stock_daily", ("600519.SH",), DAY, DAY)).data.volume.item() == 1200
+    macro = MacroFreeProvider(fx_source="safe")
+    assert (
+        round(
+            macro.fetch(ProviderRequest("currency_exchange_rate", start=DAY, end=DAY)).data.usd_cny.item(), 4
+        )
+        == 7.1335
+    )
+    assert len(macro.fetch(ProviderRequest("bond_yield", start=DAY, end=DAY)).data) == 1

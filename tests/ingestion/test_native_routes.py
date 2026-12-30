@@ -166,3 +166,40 @@ def test_same_flag_sparse_copy_needs_a_real_covering_record(reverse):
     assert clean.set_index("symbol").loc["covered", "cash"] == 2
     assert pd.isna(clean.set_index("symbol").loc["revised", "cash"])
     assert held.symbol.value_counts().to_dict() == {"competing": 2, "complementary": 2, "unknown": 2}
+
+
+@pytest.mark.parametrize(
+    "case", ["confirmed", "different_date", "different_value", "incomplete", "unavailable"]
+)
+def test_verify_sparse_balance_against_single_filing(case):
+    keys = {
+        "ts_code": "600000.SH",
+        "end_date": "20250930",
+        "ann_date": "20251020",
+        "report_type": "1",
+        "update_flag": "0",
+    }
+
+    def vip(**params):
+        return pd.DataFrame([dict(keys, total_assets=100), dict(keys, total_liab=70)])
+
+    def one(**params):
+        assert (params["ts_code"], params["period"], params["report_type"]) == ("600000.SH", "20250930", "1")
+        if case == "unavailable":
+            raise RuntimeError
+        data = dict(keys, total_assets=100, total_liab=70)
+        if case == "different_date":
+            data.update(ann_date="20251021")
+        if case == "different_value":
+            data.update(total_assets=110)
+        if case == "incomplete":
+            data.pop("total_liab")
+        return pd.DataFrame([data])
+
+    provider = TushareProvider(pro_api=SimpleNamespace(balancesheet_vip=vip, balancesheet=one), max_retries=1)
+    data = provider.fetch(ProviderRequest("financial_balance", start="20251020")).data
+    if case == "confirmed":
+        assert data.attrs["confirmed_filings"] == 1
+        assert data.total_assets.item() == 100 and data.total_liabilities.item() == 70
+    else:
+        assert len(data) == 2 and data.attrs["unresolved_rows"] == 2

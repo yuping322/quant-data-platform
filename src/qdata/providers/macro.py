@@ -356,7 +356,8 @@ class MacroFreeProvider(Provider):
             return ProviderResponse(error=f"akshare unavailable for bond_yield: {exc}")
         try:
             start_str = start.strftime("%Y%m%d") if start is not None else "20150101"
-            raw = ak.bond_zh_us_rate(start_date=start_str)
+            yields = getattr(ak, "bond_zh_us_yield_em", None) or ak.bond_zh_us_rate
+            raw = yields(start_date=start_str)
             df = parse_bond_zh_us_rate(raw, start=start, end=end)
             return ProviderResponse(
                 data=df,
@@ -422,7 +423,8 @@ class MacroFreeProvider(Provider):
             try:
                 import akshare as ak  # lazy import
 
-                raw = ak.currency_boc_safe()
+                rates = getattr(ak, "fx_central_parity_safe", None) or ak.currency_boc_safe
+                raw = rates()
                 df = normalize_usdcny_frame(
                     raw, start=start, end=end, source_label=AKSHARE_FX_BINDING.source_id
                 )
