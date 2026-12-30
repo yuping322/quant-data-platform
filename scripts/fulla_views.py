@@ -11,7 +11,7 @@ from qdata.providers.tushare_etf import TushareETFProvider, match_option_underly
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_derived import recent
-from scripts.fulla_option_events import DELISTINGS, active_terms, verify_exchange_totals
+from scripts.fulla_option_events import DELISTINGS, SZSE_SESSION_DIGESTS, active_terms, verify_exchange_totals
 
 STATEMENTS = {
     "balance_detailed": "financial_balance",
@@ -106,8 +106,19 @@ def _reconciled_stats(source, start, stop, *, surface=False):
     stats = aggregate_options(info, bars)
     if stats.attrs["coverage"]["missing_by_day"] or stats.date.nunique() != sessions:
         raise ValueError("Incomplete options cannot replace published PCRs")
-    if info.ts_code.isin(DELISTINGS).any() and verify_exchange_totals(stats, expected).get("szse_mismatches"):
-        raise ValueError("Recomputed options differ from SZSE session totals")
+    if info.ts_code.isin(DELISTINGS).any() and expected.intersection(SZSE_SESSION_DIGESTS):
+        prior = recent(source, "option_stats", start, stop)
+        if "exchange_open_interest" in prior:
+            keys = ["underlying_code", "date"]
+            prior["date"] = parse_date_series(prior.date, errors="raise")
+            stats = stats.merge(
+                prior[[*keys, "exchange_open_interest", "exchange_oi_source"]],
+                on=keys,
+                how="left",
+                validate="1:1",
+            )
+        if verify_exchange_totals(stats, expected).get("szse_mismatches"):
+            raise ValueError("Recomputed options differ from SZSE session totals")
     grouped = stats.groupby("date")
     actual = bars.groupby("date")
     for src, dst in (

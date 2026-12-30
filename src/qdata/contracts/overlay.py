@@ -44,6 +44,11 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "description": "Physical adjustment of the stored row; canonical rows are 'none'",
         },
     },
+    "option_stats": {
+        "open_interest": {"unit": "contracts", "description": "FullA sum of per-contract reported OI"},
+        "exchange_open_interest": {"unit": "contracts", "description": "Separately published exchange total"},
+        "exchange_oi_source": {"description": "Source of the verified exchange aggregate"},
+    },
     "daily_basic": {
         "turnover_rate": {"unit": "ratio", "description": "Ordinary turnover as a fraction"},
         "turnover_rate_f": {"unit": "ratio", "description": "Free-float turnover as a fraction"},

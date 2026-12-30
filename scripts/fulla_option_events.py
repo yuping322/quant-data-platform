@@ -103,6 +103,8 @@ def verify_exchange_totals(stats, sessions):
     mismatches = {}
     if not stats.empty:
         values = stats.loc[stats.underlying_code.str.endswith(".SZ")]
+        if "exchange_open_interest" in values:
+            values = values.assign(open_interest=values.exchange_open_interest.fillna(values.open_interest))
         for day, group in values.groupby(values.date.dt.strftime("%Y-%m-%d")):
             counts = group.set_index("underlying_code")[fields]
             if counts.index.has_duplicates or not counts.eq(counts.astype("int64")).all().all():
@@ -117,3 +119,79 @@ def verify_exchange_totals(stats, sessions):
         "szse_checked": len(expected),
         "szse_mismatches": [d for d in expected if rows.get(d) != SZSE_SESSION_DIGESTS[d]],
     }
+
+
+def published_positions(client, days):
+    """Get exchange OI separately. An aggregate is never evidence of a single contract quote."""
+    import requests
+
+    rows = {}
+    try:
+        daily = client.pages(
+            "opt_mkt_d",
+            exchange="SZSE",
+            start_date=min(days).replace("-", ""),
+            end_date=max(days).replace("-", ""),
+            limit=1000,
+        )
+    except (PermissionError, RuntimeError):
+        daily = pd.DataFrame()
+    if {"ts_code", "trade_date", "oi_total", "exchange"} <= set(daily.columns):
+        for record in daily.itertuples(index=False):
+            if record.exchange != "SZSE":
+                raise ValueError("Wrong exchange in published OI")
+            day = str(pd.Timestamp(str(record.trade_date)).date())
+            if day not in days:
+                continue
+            code = str(record.ts_code).split(".")[0]
+            if code in rows.setdefault(day, {}):
+                raise ValueError("Duplicate exchange OI")
+            rows[day][code] = record.oi_total
+    matched = {"159901", "159915", "159919", "159922"}
+    via = {}
+    with requests.Session() as session:
+        for day in days:
+            if set(rows.get(day, {})) == matched:
+                via[day] = "tushare.opt_mkt_d"
+                continue
+            response = session.get(
+                "https://www.szse.cn/api/report/ShowReport/data",
+                params={"SHOWTYPE": "JSON", "CATALOGID": "ysprdzb", "TABKEY": "tab1", "txtQueryDate": day},
+                timeout=12,
+            )
+            response.raise_for_status()
+            report = response.json()[0]
+            metadata = report["metadata"]
+            if (
+                metadata["catalogid"] != "ysprdzb"
+                or len(report["data"]) != 4
+                or not any(
+                    p["name"] == "txtQueryDate" and p["defaultValue"] == day for p in metadata["conditions"]
+                )
+            ):
+                raise ValueError("Wrong daily SZSE publication")
+            rows[day] = {x["bddm"]: int(str(x["wpchyzs"]).replace(",", "")) for x in report["data"]}
+            if set(rows[day]) != matched:
+                raise ValueError("Incomplete daily SZSE publication")
+            via[day] = "szse.ysprdzb"
+    return rows, via
+
+
+def reconcile_positions(stats, days, client):
+    """Retain the contract sum and validate the official figure against the archived daily digest."""
+    targets = sorted(set(days).intersection(SZSE_SESSION_DIGESTS))
+    if not targets or stats.empty:
+        return verify_exchange_totals(stats, days)
+    observations, sources = published_positions(client, targets)
+    stamps = stats.date.dt.strftime("%Y-%m-%d")
+    selected = stamps.isin(targets) & stats.underlying_code.str.endswith(".SZ")
+    stats.loc[selected, "exchange_open_interest"] = [
+        observations[day][code[:6]]
+        for day, code in zip(stamps[selected], stats.loc[selected, "underlying_code"], strict=True)
+    ]
+    stats.loc[selected, "exchange_oi_source"] = stamps[selected].map(sources)
+    report = verify_exchange_totals(stats, targets)
+    report["szse_oi_differences"] = int(
+        stats.loc[selected, "open_interest"].ne(stats.loc[selected, "exchange_open_interest"]).sum()
+    )
+    return report

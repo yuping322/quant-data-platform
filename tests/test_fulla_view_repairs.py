@@ -325,3 +325,38 @@ def test_szse_session_verification_rejects_omissions_and_turnover_changes():
         "szse_examples": {day: {"159919": [1, 1, 0, 1]}},
     }
     assert verify_exchange_totals(frame, ["2025-06-03"]) == {}
+
+
+def test_position_aggregate_keeps_contract_sum_and_checks_each_volume(monkeypatch):
+    import hashlib
+    import json
+
+    from scripts import fulla_option_events as events
+
+    day = "2025-04-03"
+    positions = dict.fromkeys(["159901", "159915", "159919", "159922"], 30)
+    expected = {k: [12, 10, 2, 30] for k in positions}
+    payload = json.dumps(expected, allow_nan=False, sort_keys=True).encode()
+    monkeypatch.setitem(events.SZSE_SESSION_DIGESTS, day, hashlib.sha256(payload).hexdigest())
+    stats = pd.DataFrame(
+        {
+            "date": pd.Timestamp(day),
+            "underlying_code": [k + ".SZ" for k in positions],
+            "total_volume": 12,
+            "call_volume": 10,
+            "put_volume": 2,
+            "open_interest": 32,
+        }
+    )
+
+    def pages(api, **params):
+        assert api == "opt_mkt_d"
+        return pd.DataFrame(
+            {"ts_code": list(positions), "trade_date": "20250403", "exchange": "SZSE", "oi_total": 30}
+        )
+
+    report = events.reconcile_positions(stats, [day], SimpleNamespace(pages=pages))
+    assert not report["szse_mismatches"] and report["szse_oi_differences"] == 4
+    assert stats.open_interest.eq(32).all() and stats.exchange_open_interest.eq(30).all()
+    assert stats.exchange_oi_source.eq("tushare.opt_mkt_d").all()
+    assert events.verify_exchange_totals(stats.assign(put_volume=3), [day])["szse_mismatches"] == [day]

@@ -17,7 +17,7 @@ from qdata.providers.tushare import _normalize_money_flow
 from qdata.storage._parquet import write_atomic_parquet
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import append, files_for, read
-from scripts.fulla_option_events import DELISTINGS, active_terms, verify_exchange_totals
+from scripts.fulla_option_events import DELISTINGS, active_terms, reconcile_positions
 from scripts.fulla_optional import optional
 from scripts.fulla_snapshot import digest
 from scripts.fulla_views import aggregate_options
@@ -250,7 +250,7 @@ def backfill_options(source, client, start, end, observed, tables, *, windows=No
     else:
         stats, coverage = pd.DataFrame(), {"missing_by_day": missing}
     if "option_stats" in tables and not master.empty and master.ts_code.isin(DELISTINGS).any():
-        coverage.update(verify_exchange_totals(stats, [str(d) for d in days]))
+        coverage.update(reconcile_positions(stats, [str(d) for d in days], client))
     daily = _append(source, "option_daily", bars, "opt_daily")
     daily.update(
         last_session=days[-1].isoformat(), coverage=coverage, recovered_rows=recovered, sessions=len(days)

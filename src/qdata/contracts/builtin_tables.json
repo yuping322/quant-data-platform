@@ -2356,6 +2356,8 @@
       "put_volume": "float64",
       "pcr_volume": "float64",
       "open_interest": "float64",
+      "exchange_open_interest": "float64",
+      "exchange_oi_source": "string",
       "_source": "string"
     },
     "primary_key": [
