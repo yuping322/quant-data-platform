@@ -11,6 +11,7 @@ permissions:
 concurrency:
   group: ${{ inputs.archive && 'routine-data-lake-update' || format('fulla-review-{0}', github.run_id) }}
   cancel-in-progress: false
+  queue: max
 jobs:
   verify:
     if: github.repository == 'yuping322/quant-data-platform' && github.ref == 'refs/heads/main'

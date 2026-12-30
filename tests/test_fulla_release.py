@@ -401,7 +401,9 @@ def test_manual_recovery_is_serialized_and_never_promotes_a_snapshot():
     path = Path(__file__).parents[1] / ".github/workflows/fulla-recover.yml"
     workflow = yaml.safe_load(path.read_text())
     assert set(workflow.get("on") or workflow[True]) == {"workflow_dispatch"}
-    assert workflow["concurrency"] == {"group": "routine-data-lake-update", "cancel-in-progress": False}
+    assert workflow["concurrency"] == {
+        "group": "routine-data-lake-update", "cancel-in-progress": False, "queue": "max",
+    }
     shell = workflow["jobs"]["recover"]["steps"][-1]["run"]
     assert "scripts.fulla_release restore" in shell and "copyto" not in shell
     assert "expected != actual" in shell and "release.check_base" in shell
@@ -449,3 +451,20 @@ def test_bundle_faults_never_write_unverified_bytes(prepared, monkeypatch, probl
         release.restore(lake, archive, temp)
     assert tree(lake / "market_data") == TARGET
     assert not (temp / "surprise").exists()
+
+
+
+def test_production_writers_queue_instead_of_replacing_pending_backfills():
+    directory = Path(__file__).parents[1] / ".github/workflows"
+    writers = set()
+    for path in directory.glob("*.yml"):
+        group = yaml.safe_load(path.read_text()).get("concurrency", {})
+        if "routine-data-lake-update" not in str(group):
+            continue
+        writers.add(path.stem)
+        assert set(group) == {"group", "cancel-in-progress", "queue"}
+        assert group["queue"] == "max" and group["cancel-in-progress"] is False
+    assert writers == {
+        "fulla-backfill", "fulla-history", "fulla-review", "fulla-recover",
+        "prepare-fulla-v2", "routine-data-update",
+    }

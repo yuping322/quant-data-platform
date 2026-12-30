@@ -13,6 +13,7 @@ permissions:
 concurrency:
   group: ${{ inputs.dry_run && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
+  queue: max
 jobs:
   backfill:
     if: github.repository == 'yuping322/quant-data-platform' && github.ref == 'refs/heads/main'
