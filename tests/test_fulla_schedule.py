@@ -145,6 +145,7 @@ def test_all_fulla_shell_blocks_parse():
         "fulla-status",
         "fulla-history",
         "fulla-backfill",
+        "fulla-recover",
         "lake-inventory",
         "prepare-fulla-v2",
         "fulla-baseline",

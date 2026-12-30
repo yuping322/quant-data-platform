@@ -395,3 +395,13 @@ def test_batch_retirement_uses_only_literal_verified_files(monkeypatch):
             release.retire_shards(folder, names | {bad})
     release.retire_shards(folder, names)
     assert calls == [sorted(names)]
+
+
+def test_manual_recovery_is_serialized_and_never_promotes_a_snapshot():
+    path = Path(__file__).parents[1] / ".github/workflows/fulla-recover.yml"
+    workflow = yaml.safe_load(path.read_text())
+    assert set(workflow.get("on") or workflow[True]) == {"workflow_dispatch"}
+    assert workflow["concurrency"] == {"group": "routine-data-lake-update", "cancel-in-progress": False}
+    shell = workflow["jobs"]["recover"]["steps"][-1]["run"]
+    assert "scripts.fulla_release restore" in shell and "copyto" not in shell
+    assert "expected != actual" in shell and "release.check_base" in shell
