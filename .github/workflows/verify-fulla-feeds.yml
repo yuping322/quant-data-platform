@@ -6,6 +6,10 @@ on:
         description: "Optional YYYY-MM-DD. Only probe source availability without accessing Drive"
         required: false
         type: string
+      suspension_session:
+        description: "Optional YYYY-MM-DD. Compare staged suspension keys with live records for one day"
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
@@ -27,8 +31,41 @@ jobs:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
           SESSION: ${{ inputs.probe_session }}
         run: python -m scripts.fulla_readiness "$SESSION"
+  suspension:
+    if: github.ref == 'refs/heads/main' && inputs.suspension_session != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: |
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
+          python -m pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
+      - name: Read only the suspension evidence
+        env:
+          RCLONE_TPSLIMIT: '4'
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'unlink "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          rclone copyto "$LAKE/_staging/backfill_20261229/stock_suspend.parquet" "$RUNNER_TEMP/staged.parquet" --checksum
+      - name: Identify divergent listing symbols for exchange verification
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          SESSION: ${{ inputs.suspension_session }}
+        run: python -m scripts.fulla_suspension_check "$RUNNER_TEMP/staged.parquet" "$SESSION"
   verify:
-    if: github.ref == 'refs/heads/main' && inputs.probe_session == ''
+    if: github.ref == 'refs/heads/main' && inputs.probe_session == '' && inputs.suspension_session == ''
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

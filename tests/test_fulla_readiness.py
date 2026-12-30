@@ -35,3 +35,14 @@ def test_probe_continues_after_late_feed_and_redacts_errors(monkeypatch, capsys)
     assert calls["margin_detail"] == "2026-12-29"
     assert len(report) == len(check.APIS) == 15
     assert "sensitive" not in capsys.readouterr().out
+
+
+def test_suspension_probe_compares_only_requested_day():
+    from scripts.fulla_suspension_check import keys
+
+    events = pd.DataFrame(
+        {"trade_date": [20261229, 20261230], "ts_code": "000001.SZ", "suspend_type": ["S", "R"]}
+    )
+    assert keys(events, DAY) == {("000001.SZ", "R")}
+    with pytest.raises(ValueError):
+        keys(events.assign(ts_code="not a listing"), DAY)
