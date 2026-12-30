@@ -310,6 +310,8 @@ jobs:
             exit 1
           fi
           set -euo pipefail
+          # Stop the compatibility process group before the runner's hard limit.
+          export COMPAT_DEADLINE=$(( $(date +%s) + (${{ inputs.transfer_heavy && 109 || 72 }} - 5) * 60 ))
           args=(--fast-list --checkers 12 --tpslimit 6 --retries 5 --low-level-retries 12)
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
           sid=$(cat "$LOCAL_LAKE_DIR/snapshots/CURRENT")
@@ -326,7 +328,12 @@ jobs:
             --exclude "CURRENT" --immutable --checksum "${args[@]}"
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/$sid.json" | cmp - "$LOCAL_LAKE_DIR/snapshots/$sid.json"
           echo 'Verified immutable partitions and snapshot'
-          python -u -m scripts.fulla_release backfill
+          seconds_left=$(( COMPAT_DEADLINE - $(date +%s) ))
+          if (( seconds_left < 60 )); then
+            echo "::error::No time for a verified compatibility transfer"
+            exit 1
+          fi
+          timeout --kill-after=30s "${seconds_left}s" python -u -m scripts.fulla_release backfill
           rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$RUNNER_TEMP/base-pointer"
           rclone cat "$GDRIVE_LAKE_PATH/manifest.json" | cmp - "$RUNNER_TEMP/base-manifest.json"
           rclone copyto "$LOCAL_LAKE_DIR/manifest.json" "$GDRIVE_LAKE_PATH/manifest.json" --checksum --retries 5

@@ -486,3 +486,19 @@ def test_restore_does_not_upload_verified_originals_again(prepared, monkeypatch)
     release.restore(lake, archive, temp)
     assert copied == [LEGACY]
     assert tree(lake / "market_data") == ORIGINAL
+
+
+def test_expired_transfer_budget_never_changes_compatibility_data(prepared, monkeypatch):
+    root, lake, archive, temp, report = prepared
+    monkeypatch.setenv("COMPAT_DEADLINE", "1")
+    with pytest.raises(TimeoutError, match="Insufficient compatibility"):
+        release.stage(root, lake, archive, temp, report=report)
+    assert tree(lake / "market_data") == ORIGINAL
+    assert not (temp / "release-ready").exists()
+    assert (lake / release.POINTER).read_bytes() == (temp / "base-pointer").read_bytes()
+    workflow = Path(__file__).parents[1] / ".github/workflows/fulla-backfill.yml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["backfill"]["steps"]
+    command = next(s["run"] for s in steps if s.get("id") == "publish")
+    assert command.index("export COMPAT_DEADLINE=") < command.index('rclone copy "$LOCAL_LAKE_DIR/canonical"')
+    guarded = 'timeout --kill-after=30s "${seconds_left}s" python -u -m scripts.fulla_release backfill'
+    assert guarded in command

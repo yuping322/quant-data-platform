@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -407,6 +408,13 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
     remote("check", backup, archive, "--download")
     check_base(lake, pointer, before)
     seal_receipts(lake, pointer, backup, previous, candidate)
+    # Immutable uploads and backup verification can consume most of a step.
+    # Avoid starting a large overwrite near the runner's hard cutoff.
+    if report is not None and (deadline := os.environ.get("COMPAT_DEADLINE")):
+        replacements = len(replaced & new.keys())
+        minutes = 5 + min(45, (replacements + 9) // 10) + min(10, len(old.keys() - new.keys()) // 40)
+        if int(deadline) - time.time() < minutes * 60:
+            raise TimeoutError(f"Insufficient compatibility transfer budget for {replacements} replacements")
     # A transient failure after this point may require recovery of the compatibility tree.
     (temp / "release-ready").touch()
     if report is not None:
