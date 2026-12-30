@@ -103,3 +103,34 @@ def test_inspect_uses_same_shanghai_cutoff_as_release(monkeypatch, hour, expecte
     monkeypatch.setattr(health, "verify_sessions", verify)
     with pytest.raises(RuntimeError, match="cutoff verified"):
         health.inspect_published("lake", {})
+
+
+@pytest.mark.parametrize(
+    ("morning", "hour", "published", "expected"),
+    [
+        (True, 11, False, date(2026, 12, 30)),
+        (True, 19, False, date(2026, 12, 30)),
+        (True, 19, True, date(2026, 12, 31)),
+        (False, 19, False, date(2026, 12, 31)),
+    ],
+)
+def test_overnight_audit_does_not_preempt_evening_update(morning, hour, published, expected):
+    from datetime import datetime
+
+    from scripts.fulla_health import inspection_cutoff
+
+    # Even a partial publication with another feed must require today's stock_daily.
+    files = {"daily/index_daily/2026_12_30.parquet": "digest"} if published else {}
+    doc = {"metadata": {"fulla_files": files}}
+    now = datetime(2026, 12, 30, hour, 15)
+    assert inspection_cutoff(now, doc, morning=morning) == expected
+
+
+def test_delayed_audit_cannot_certify_a_receipt_ahead_of_verified_data(monkeypatch):
+    from scripts import fulla_health, fulla_release
+
+    monkeypatch.setattr(fulla_health, "verify_sessions", lambda *a, **kw: {"stock_daily": "2026-12-29"})
+    monkeypatch.setattr(fulla_health, "verify_canonical", lambda *a: None)
+    monkeypatch.setattr(fulla_release, "read_receipt", lambda *a: '{"routine": {"through": "2026-12-30"}}')
+    with pytest.raises(ValueError, match="verified stock_daily"):
+        fulla_health.inspect_published("lake", {"metadata": {"rows": {}, "fulla_files": {}}}, morning=True)

@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: "43 3 * * 0,2-6"  # after the overnight retry, including Sunday after weekly
   workflow_dispatch:
+    inputs:
+      morning_audit:
+        description: Repeat the 11:43 overnight audit (default checks the latest close)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -21,6 +26,7 @@ jobs:
         run: pip install -q -c scripts/fulla-constraints.txt -e .
       - name: Count portable versions and verify published session files
         env:
+          MORNING_AUDIT: ${{ github.event_name == 'schedule' || inputs.morning_audit || false }}
           RCLONE_TPSLIMIT: '6'
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
@@ -74,5 +80,5 @@ jobs:
           if os.environ['GITHUB_EVENT_NAME'] == "workflow_dispatch":
               from scripts.fulla_retention import assess
               print("Retention review", assess(Path(os.environ["RUNNER_TEMP"])/"manifests",sid,sizes))
-          inspect_published(os.environ["LAKE"],doc)
+          inspect_published(os.environ["LAKE"], doc, morning=os.environ["MORNING_AUDIT"] == "true")
           PY

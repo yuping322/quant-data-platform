@@ -183,14 +183,28 @@ def check_receipt(doc, manifest):
         raise ValueError("Missing weekly or monthly refresh")
 
 
-def inspect_published(lake, doc):
+def inspection_cutoff(now, doc, *, morning):
+    """The 11:43 audit checks the overnight cycle, even if GitHub starts it after close."""
+    today = now.date()
+    if now.hour < 16:
+        return today
+    # If the new session is already being published, require the complete set.
+    # A missing session from the previous cycle must never be skipped.
+    if morning and not any(
+        f"daily/{name}/{today:%Y_%m_%d}.parquet" in doc["metadata"]["fulla_files"] for name in APIS
+    ):
+        print(f"Morning audit delayed. Checking sessions before {today}, not certifying today's update.")
+        return today
+    return today + timedelta(days=1)
+
+
+def inspect_published(lake, doc, *, morning=False):
     from scripts.fulla_release import read_receipt
 
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
-    # verify_sessions accepts an exclusive upper bound, as in fulla_release.healthy.
-    today = now.date() + timedelta(days=int(now.hour >= 16))
+    cutoff = inspection_cutoff(now, doc, morning=morning)
     counts = {}
-    result = verify_sessions(lake, doc, today, counts=counts)
+    result = verify_sessions(lake, doc, cutoff, counts=counts)
     print("Checked closed sessions", result)
     verify_canonical(lake, doc, result, counts)
     print("Canonical day counts matched", counts)
@@ -199,6 +213,8 @@ def inspect_published(lake, doc):
     print("Tables in published snapshot", len(tables))
     print("Absent from published snapshot", len(missing), ", ".join(missing))
     report = json.loads(read_receipt(lake, doc))
+    if report.get("routine", {}).get("through") != result["stock_daily"]:
+        raise ValueError("Refresh receipt does not match the verified stock_daily session")
     # Reuse the existing two manifests. This advisory inventory never fetches more data.
     from scripts.fulla_demand import audit, plan, summary
 
