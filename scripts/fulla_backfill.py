@@ -75,6 +75,7 @@ STATEMENTS = {
 EXTERNAL_TABLES = ("etf_nav_premium", "etf_share_flow", "fund_nav", "bond_yield", "currency_exchange_rate")
 ALL_TABLES = (
     *DEFAULT_TABLES,
+    "dragon_tiger_detail",
     *MAINTENANCE,
     *SUPPLEMENT_HISTORY,
     *DERIVED_STATEMENTS,
@@ -1163,6 +1164,10 @@ def run_backfill(
                     source, client, start_year=start_year, end_year=end_year, observed=observed, name=name
                 )
             )
+    if "dragon_tiger_detail" in tables:
+        from scripts.fulla_seats import backfill_seats
+
+        results.append(backfill_seats(source, client, start, stop))
     if "shareholder_changes" in tables:
         results.append(
             backfill_shareholder_changes(
