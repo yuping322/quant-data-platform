@@ -1421,6 +1421,82 @@ def _render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def run_series(root, client, selection, observed, *, minimum_tables=40):
+    """Run bounded explicit windows on one disposable download. Publish only the final pointer."""
+    from scripts.fulla_release import sid
+
+    scopes = []
+    seen = set()
+    for group in selection.split(";"):
+        tables, dates = group.strip().split("@")
+        if tables.strip().lower() == "all":
+            raise ValueError("List explicit tables in a series")
+        selected = _parse_tables(tables)
+        if seen.intersection(selected):
+            raise ValueError("Select each operation only once")
+        seen.update(selected)
+        start, end = map(date.fromisoformat, dates.split("/"))
+        if not date(2015, 1, 1) <= start <= end <= observed:
+            raise ValueError("Invalid series dates")
+        if set(selected).intersection(MAINTENANCE) and len(selected) != 1:
+            raise ValueError("Separate maintenance from ingestion")
+        if set(selected).intersection(OPTION_REBUILDS) and set(selected).difference(OPTION_REBUILDS):
+            raise ValueError("Separate option recomputation from quote ingestion")
+        if "daily_basic" in selected:
+            raise ValueError("Select daily_basic separately with explicit coverage requirements")
+        scopes.append((selected, start, end))
+    if not 2 <= len(scopes) <= 8:
+        raise ValueError("Select two to eight explicit windows")
+    pointer = root / "snapshots/CURRENT"
+    base = previous = sid(pointer.read_bytes())
+    stages = []
+    for names, start, end in scopes:
+        result = run_backfill(
+            root,
+            client,
+            tables=names,
+            start_year=start.year,
+            end_year=end.year,
+            observed=observed,
+            start_date=start,
+            end_date=end,
+            minimum_tables=minimum_tables,
+        )
+        if result["base_snapshot"] != previous or result["new_snapshot"] != sid(pointer.read_bytes()):
+            raise ValueError("Broken candidate chain")
+        stages.append(result)
+        previous = result["new_snapshot"]
+        print(_render_markdown(result), flush=True)
+        if result["publishable"] is not True:
+            break
+    report = dict(stages[-1])
+    report.update(
+        base_snapshot=base,
+        start_year=min(a.year for _, a, _ in scopes),
+        end_year=max(b.year for _, _, b in scopes),
+        start_date=str(min(a for _, a, _ in scopes)),
+        end_date=str(max(b for _, _, b in scopes)),
+        publishable=len(stages) == len(scopes) and all(s["publishable"] is True for s in stages),
+        reference_sessions=None,
+        requested_ranges=selection.split(";"),
+        stages=[
+            {
+                "tables": names,
+                "start": str(a),
+                "end": str(b),
+                "snapshot": stage["new_snapshot"],
+                "publishable": stage["publishable"],
+                "reference_sessions": stage["reference_sessions"],
+            }
+            for (names, a, b), stage in zip(scopes, stages, strict=False)
+        ],
+        results=[row for stage in stages for row in stage["results"]],
+    )
+    for field in ("replaced_tables", "replaced_files", "appended_table_paths", "replaced_table_paths"):
+        report[field] = sorted({value for stage in stages for value in stage[field]})
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Backfill historical FullA v2 tables")
     parser.add_argument("root", type=Path)
@@ -1439,22 +1515,35 @@ def main(argv: list[str] | None = None) -> int:
 
     observed = datetime.now(SH_TZ).date()
     end_year = int(args.end_year) if str(args.end_year).strip() else observed.year
-    tables = _parse_tables(args.tables)
     cache = os.getenv("FULLA_CHECKPOINT_DIR")
     client = TushareBackfillClient(checkpoint_dir=Path(cache) if cache else None, observed=observed)
-    report = run_backfill(
-        args.root,
-        client,
-        tables=tables,
-        start_year=args.start_year,
-        end_year=end_year,
-        observed=observed,
-        max_audit_symbols=args.max_audit_symbols,
-        require_sh_sz=args.require_sh_sz,
-        option_ranges=args.option_ranges,
-        start_date=args.start_date,
-        end_date=args.end_date,
-    )
+    if "@" in args.tables:
+        if (
+            args.require_sh_sz
+            or args.option_ranges
+            or args.max_audit_symbols
+            or args.start_date
+            or args.end_date
+            or args.start_year != 2015
+            or args.end_year
+            or cache
+        ):
+            parser.error("A series must supply windows only through tables")
+        report = run_series(args.root, client, args.tables, observed)
+    else:
+        report = run_backfill(
+            args.root,
+            client,
+            tables=_parse_tables(args.tables),
+            start_year=args.start_year,
+            end_year=end_year,
+            observed=observed,
+            max_audit_symbols=args.max_audit_symbols,
+            require_sh_sz=args.require_sh_sz,
+            option_ranges=args.option_ranges,
+            start_date=args.start_date,
+            end_date=args.end_date,
+        )
     args.report.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(
         args.report,

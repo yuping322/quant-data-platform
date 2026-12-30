@@ -26,3 +26,15 @@ python -m scripts.fulla_trial /tmp/fulla monthly --datasets theme_stock
 ## 判读结果
 
 `weekly` 和 `monthly` 沿用[补采窗口](fulla-coverage.md)。定向模式会在临时目录重复构建并核对快照，缺表、接口失败、部分缺失、延期和超龄等异常按所选范围判断。查看 `trial.json` 的 `requested`、`archived_inputs`、`source_snapshot`、`supplement` 和 `health`。历史去重后新增零行可能正常，冲突、空响应和备用源仍需查看 `review` 和 `fallback`。定向通过仅说明本次所选样本通过检查，不能证明全市场历史覆盖，也不会发布到 Drive。
+
+### 跨日期批量回补
+
+同一轮要修复多个范围时，在 [FullA Historical Backfill](../.github/workflows/fulla-backfill.yml) 的 `tables` 输入框中传入 2 至 8 组明确的操作和闭区间。各组用分号隔开，同组多张表用逗号隔开。以下示例先补缺失合约行情和统计，再重算另一段已有统计。
+
+```text
+option_stats@2025-03-31/2025-05-28;option_stats_rebuild@2026-11-27/2026-12-29
+```
+
+首次运行保留默认的 `dry_run=true`，其他参数保留默认值。正式发布仍要重新核验当前生产基线。每组使用上一组已验证的本地快照，检查行数、幂等性和无本地目录索引的读回结果。首组失败或不可发布时中止，整批不会切换线上指针。仅当整批可发布、备份和远端核对通过，才将生产指针切到最后一组的快照。资金流仍按年验收，跳过年份单列。报告中的 `stages` 记录实际处理的窗口，`results` 保留逐表详情。
+
+每个操作只写一次，日期范围从 2015 年起且不得晚于上海观察日。财报按范围所在的整年取数，`compat_compact` 仍处理整个历史布局。`daily_basic` 涉及市场覆盖范围选择，单独执行。跨组任务不复用外部断点。多组共用原任务的时间预算，超长的逐日或逐证券请求可拆分运行。

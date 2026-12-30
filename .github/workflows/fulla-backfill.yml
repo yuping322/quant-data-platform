@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tables:
-        description: "Comma-separated tables. 'all' keeps the original seven. Specify daily_basic explicitly for long daily history."
+        description: "Tables, original seven (all), or 2–8 groups separated by ; using tables@YYYY-MM-DD/YYYY-MM-DD"
         required: true
         default: "all"
         type: string
@@ -184,7 +184,8 @@ jobs:
           cp manifest.json "$RUNNER_TEMP/base-manifest.json"
 
           python "$GITHUB_WORKSPACE/scripts/fulla_snapshot.py" verify "$LOCAL_LAKE_DIR"
-          if [[ ",${TABLES// /}," == *,stock_suspend,* ]]; then
+          suspend_pattern='(^|[,;])stock_suspend([,@]|$)'
+          if [[ "${TABLES// /}" =~ $suspend_pattern ]]; then
             staged=_staging/backfill_20261229/stock_suspend.parquet
             rclone lsf "$GDRIVE_LAKE_PATH" -R --files-only --include "/$staged" > "$RUNNER_TEMP/optional-staging"
             if grep -Fxq "$staged" "$RUNNER_TEMP/optional-staging"; then
