@@ -110,3 +110,17 @@ def test_http_provider_uses_same_token_resolution_and_redacts_errors(monkeypatch
     with pytest.raises(RuntimeError) as exc:
         client.query("fund_share")
     assert "dummy-secret" not in str(exc.value)
+
+
+def test_fxcm_offshore_cannot_fill_onshore_rate(monkeypatch):
+    from qdata.contracts import DEFAULT_CONTRACTS
+    from qdata.providers import TushareETFProvider
+
+    provider = TushareETFProvider(token="test")
+    monkeypatch.setattr(
+        provider, "_pages", lambda *a, **kw: pd.DataFrame({"trade_date": ["20261229"], "bid_close": [7.12]})
+    )
+    data = provider.fetch(ProviderRequest("currency_exchange_rate", start=DAY, end=DAY)).data
+    assert "usd_cnh" in DEFAULT_CONTRACTS.get("currency_exchange_rate").field_names
+    assert data.usd_cnh.item() == 7.12
+    assert "usd_cny" not in data

@@ -25,8 +25,10 @@ from typing import Any
 
 import pandas as pd
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_iso_date_series, shanghai_today
 
+from ._disclosures import resolve_revisions
 from ._free_utils import resolve_instruments
 from ._paging import collect_pages
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
@@ -837,6 +839,11 @@ class TushareProvider(Provider):
             endpoint, norm_fn = fin_dispatch[dataset]
             single = trade_date and (not start or start == end)
             params: dict[str, Any] = {"ann_date": trade_date} if single else days
+            # Native ingest stores report-date partitions. FullA instead collects
+            # announcement days and groups them by report date after fetching.
+            period = _fmt_ts_date(request.parameters.get("report_period"))
+            if period:
+                params = {"period": period}
             if instruments:
                 params["ts_code"] = ",".join(instruments)
             if dataset == "fina_indicator":
@@ -846,21 +853,39 @@ class TushareProvider(Provider):
             if page or request.parameters.get("include_revision_flag"):
                 raw = self._call(endpoint, **params, **page)
             else:
-                raw = self._pages(endpoint, **params)
+                # Match FullA's financial page size. Identical observations can
+                # span a smaller offset boundary and look like a repeated page.
+                raw = collect_pages(
+                    lambda limit, offset: self._call(endpoint, **params, limit=limit, offset=offset),
+                    limit=5000 if single and not period else 1000,
+                )
             if instruments and not raw.empty and (
                 "ts_code" not in raw or not raw.ts_code.isin(instruments).all()
             ):
                 raise ValueError("Financial request ignored security scope")
-            if single and (page or instruments) and not raw.empty and (
+            if period and not raw.empty and (
+                "end_date" not in raw or not raw.end_date.astype(str).eq(period).all()
+            ):
+                raise ValueError("Financial request ignored report period")
+            if not period and single and (page or instruments) and not raw.empty and (
                 "ann_date" not in raw or not raw.ann_date.astype(str).eq(trade_date).all()
             ):
                 raise ValueError("Financial page ignored announcement date")
             if raw.empty:
                 return raw
             result = norm_fn(raw)
-            if request.parameters.get("include_revision_flag") and "update_flag" in raw:
+            if "update_flag" in raw:
                 result["_revision_flag"] = raw["update_flag"]
-            return result
+            if request.parameters.get("include_revision_flag"):
+                return result
+            keys = list(DEFAULT_CONTRACTS.get(dataset).storage_key)
+            clean, held, resolved = resolve_revisions(result, keys)
+            if not held.empty:
+                # Preserve every unresolved row for raw capture and duplicate-key rejection.
+                clean = pd.concat([clean, held.drop(columns="_revision_flag", errors="ignore")],
+                                  ignore_index=True)
+            clean.attrs.update(input_rows=len(raw), resolved_revisions=resolved, unresolved_rows=len(held))
+            return clean
 
         raise ValueError(f"Unsupported dataset for TushareProvider: {dataset}")
 

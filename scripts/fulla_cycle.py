@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from qdata.catalog import Catalog
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers import ProviderRequest, TushareProvider
+from qdata.providers._disclosures import resolve_revisions
 from qdata.quality.rules import check_frame_value_sanity, check_primary_key_duplicates
 from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
@@ -158,32 +159,6 @@ def disclosure_day(provider, name, day, folder, checkpoint):
     else:
         raise ValueError("Financial page budget")
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-
-
-def resolve_revisions(frame, keys):
-    """Only a single explicitly marked revision may supersede competing values."""
-    flag = "_revision_flag"
-    payload = [c for c in frame if c != flag]
-    frame = frame.drop_duplicates().reset_index(drop=True)
-    duplicates = frame.duplicated(keys, keep=False)
-    keep = [frame.loc[~duplicates, payload]]
-    pending = []
-    resolved = 0
-    for _, group in frame.loc[duplicates].groupby(keys, dropna=False):
-        values = group[payload].drop_duplicates()
-        if len(values) == 1:
-            keep.append(values)
-            continue
-        if flag in group:
-            flags = pd.to_numeric(group[flag], errors="coerce")
-            marked = group.loc[flags.eq(1), payload].drop_duplicates()
-            if flags.isin([0, 1]).all() and len(marked) == 1:
-                keep.append(marked)
-                resolved += 1
-                continue
-        pending.append(group)
-    held = pd.concat(pending, ignore_index=True) if pending else frame.iloc[:0]
-    return pd.concat(keep, ignore_index=True), held, resolved
 
 
 def weekly(

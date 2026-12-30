@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections.abc import Callable, Sequence
 from datetime import date
 from typing import Any
@@ -515,9 +516,16 @@ class EastMoneyMarketProvider(Provider):
         headers = {"User-Agent": self.user_agent}
         if referer:
             headers["Referer"] = referer
-        resp = requests.get(url, params=params, headers=headers, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.status_code, resp.content
+        for attempt in range(3):
+            try:
+                resp = requests.get(url, params=params, headers=headers, timeout=self.timeout)
+                resp.raise_for_status()
+                return resp.status_code, resp.content
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == 2:
+                    raise
+                time.sleep(2**attempt)
+        raise RuntimeError("EastMoney retry budget exhausted")
 
     def capabilities(self) -> tuple[ProviderBinding, ...]:
         return (EM_ETF_HIST_BINDING, EM_INDEX_DAILY_BINDING, EM_FUND_NAV_BINDING)

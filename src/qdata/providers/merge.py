@@ -183,7 +183,8 @@ def merge_sources(
             if other not in merged.columns:
                 continue
             disagree = _differs(merged[col], merged[other], tolerance)
-            if disagree.any():
+            # Different source labels are provenance, not competing observations.
+            if col != "_source" and disagree.any():
                 rows = merged.loc[disagree, [*primary_key, col, other]].head(MAX_RECORDED_CONFLICTS)
                 for record in rows.to_dict("records"):
                     conflicts.append(

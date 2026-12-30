@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
+
 import pandas as pd
+import requests
 
 from ._free_utils import normalize_cn_symbol, normalize_iso_date, resolve_instruments
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
@@ -45,13 +48,20 @@ class AkShareMarketProvider:
             frames = []
             for symbol in symbols:
                 code, full, _ = normalize_cn_symbol(symbol)
-                raw = ak.stock_zh_a_hist(
-                    symbol=code,
-                    period="daily",
-                    adjust="",
-                    start_date=start.replace("-", ""),
-                    end_date=end.replace("-", ""),
-                )
+                for attempt in range(3):
+                    try:
+                        raw = ak.stock_zh_a_hist(
+                            symbol=code,
+                            period="daily",
+                            adjust="",
+                            start_date=start.replace("-", ""),
+                            end_date=end.replace("-", ""),
+                        )
+                        break
+                    except (requests.ConnectionError, requests.Timeout):
+                        if attempt == 2:
+                            raise
+                        time.sleep(2**attempt)
                 if raw.empty:
                     continue
                 if "股票代码" in raw and not raw["股票代码"].astype(str).str.zfill(6).eq(code).all():
@@ -76,6 +86,8 @@ class AkShareMarketProvider:
                     if source in raw:
                         frame[target] = pd.to_numeric(raw[source], errors="raise")
                 frame["volume"] = pd.to_numeric(raw["成交量"], errors="raise") * 100
+                if "换手率" in raw:
+                    frame["turnover_rate"] = pd.to_numeric(raw["换手率"], errors="raise") / 100
                 frames.append(frame[frame.date.between(start, end)])
             return ProviderResponse(data=pd.concat(frames, ignore_index=True) if frames else pd.DataFrame())
         except ImportError:

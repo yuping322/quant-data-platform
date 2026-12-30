@@ -27,7 +27,7 @@ import requests  # type: ignore[import-untyped]
 
 from qdata.time_utils import SHANGHAI_TZ
 
-from ._free_utils import DEFAULT_USER_AGENT, resolve_instruments
+from ._free_utils import resolve_instruments
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 FRED_DEXCHUS_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXCHUS"
@@ -322,7 +322,6 @@ class MacroFreeProvider(Provider):
         resp = requests.get(
             url,
             params=params,
-            headers={"User-Agent": DEFAULT_USER_AGENT},
             timeout=self._timeout,
         )
         resp.raise_for_status()
@@ -379,6 +378,8 @@ class MacroFreeProvider(Provider):
         if len(instruments) > 1:
             return ProviderResponse(error="One index per symbol_name is required")
         index_code = instruments[0] if instruments else str(request.parameters.get("index_code", "000300.SH"))
+        if index_code != "000300.SH" and "symbol_name" not in request.parameters:
+            return ProviderResponse(error="Specify symbol_name for a non-CSI300 valuation")
         try:
             raw = ak.stock_index_pe_lg(symbol=symbol_name)
             if raw is None or raw.empty:

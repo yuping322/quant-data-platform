@@ -173,23 +173,64 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         register_tushare_etf_provider,
         register_tushare_provider,
     )
+    from qdata.providers._free_utils import is_valid_secucode, normalize_cn_symbol
 
     registry = ProviderRegistry()
-    if args.source in ("tushare", "all"):
-        register_tushare_etf_provider(registry)
-        register_tushare_provider(registry)
-    if args.source in ("free", "all"):
-        register_free_providers(registry)
-    service = IngestionService(args.root, providers=registry)
-    service.register_contracts()
-    service.register_bindings(default_bindings())
-    plan = service.plan(
-        args.datasets,
-        start=args.start,
-        end=args.end,
-        mode=args.mode,
-        partition_granularity=args.granularity,
-    )
+    if args.source == "snapshot":
+        from pathlib import Path
+
+        from qdata.ingestion.replay import SnapshotProvider
+
+        if not args.from_root or any((args.start, args.end, args.symbols, args.granularity)):
+            raise ValueError("Snapshot ingestion needs --from-root and copies complete partitions only")
+        source = Path(args.from_root).expanduser().resolve()
+        if source == args.root.resolve():
+            raise ValueError("Use a different destination for snapshot ingestion")
+        snapshot = SnapshotProvider(source, args.datasets)
+        service = IngestionService(args.root, providers=registry)
+        service.register_contracts()
+        plan = snapshot.plan(service)
+    else:
+        if args.from_root:
+            raise ValueError("--from-root requires --source snapshot")
+        if args.source in ("tushare", "all"):
+            register_tushare_etf_provider(registry)
+            register_tushare_provider(registry)
+        if args.source in ("free", "all"):
+            register_free_providers(registry)
+        bindings = [b for b in default_bindings() if b.source_id in registry.available()]
+        unsupported = set(args.datasets) - {b.dataset for b in bindings if b.role != "verification"}
+        if unsupported:
+            raise ValueError(
+                f"No publishing provider in {args.source} for {sorted(unsupported)}. "
+                "Use FullA refresh or --source snapshot --from-root PATH for existing data."
+            )
+        needed = {"fund_nav", "etf_nav_premium", "etf_share_flow"}
+        if args.source == "free":
+            needed.update({"stock_daily", "stock_valuation", "etf_hist", "index_daily",
+                           "financial_income", "financial_balance", "financial_cashflow"})
+        if not args.symbols and needed.intersection(args.datasets):
+            raise ValueError("Specify --symbols for " + ", ".join(sorted(needed.intersection(args.datasets))))
+        symbols = tuple(dict.fromkeys(normalize_cn_symbol(sym)[1] for sym in (args.symbols or ())))
+        if symbols:
+            if len(args.datasets) != 1 or args.datasets[0] in {
+                "stock_info", "trading_calendar", "currency_exchange_rate", "bond_yield", "north_money",
+                "option_stats", "etf_option_iv_surface",
+            }:
+                raise ValueError("--symbols requires a single instrument-scoped dataset")
+            if not all(is_valid_secucode(sym) for sym in symbols):
+                raise ValueError("Invalid --symbols")
+        service = IngestionService(args.root, providers=registry)
+        service.register_contracts()
+        service.register_bindings(bindings)
+        plan = service.plan(
+            args.datasets,
+            start=args.start,
+            end=args.end,
+            mode=args.mode,
+            partition_granularity=args.granularity,
+            instruments=symbols,
+        )
     receipt = service.run(plan, publish=not args.no_publish, dry_run=args.dry_run)
     _print(receipt.summary(), args.json or not args.dry_run)
     if receipt.status is IngestionStatus.SUCCEEDED or receipt.status is IngestionStatus.PLANNED:
@@ -417,7 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start")
     p.add_argument("--end")
     p.add_argument("--mode", choices=("incremental", "full"), default="incremental")
-    p.add_argument("--source", choices=("tushare", "free", "all"), default="tushare")
+    p.add_argument("--source", choices=("tushare", "free", "all", "snapshot"), default="tushare")
+    p.add_argument("--from-root", help="read complete partitions from this qdata root's CURRENT")
+    p.add_argument("--symbols", nargs="+", help="instrument scope for one table, e.g. 510300.SH")
     p.add_argument("--granularity", choices=("day", "month", "year"), default=None)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-publish", action="store_true", help="commit without moving the current pointer")

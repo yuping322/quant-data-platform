@@ -55,6 +55,14 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         return {"status": "unsupported"}
     response = provider.fetch(request)
     if response.error:
+        for reason in (
+            "Repeated or overlapping provider page",
+            "Provider ignored page size",
+            "Financial request ignored security scope",
+            "Financial page ignored announcement date",
+        ):
+            if reason in response.error:
+                return {"status": "fetch_failed", "reason": reason}
         return {"status": "fetch_failed"}
     frame = response.data
     if frame is None or frame.empty:
@@ -72,6 +80,11 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         "status": "ok" if gate.passed and partition.passed else "invalid",
         "rows": len(frame),
         "duplicates": gate.metrics["duplicate_keys"],
+        **{
+            k: int(frame.attrs[k])
+            for k in ("input_rows", "resolved_revisions", "unresolved_rows")
+            if k in frame.attrs
+        },
         "missing_keys": gate.metrics["missing_pk_columns"],
         "null_keys": gate.metrics["null_pk_columns"],
         "partition_valid": partition.passed,

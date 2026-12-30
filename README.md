@@ -92,6 +92,19 @@ qdata --root ./data status stock_daily
 qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索引
 ```
 
+原生采集可用 `--source tushare`、`free` 或 `all` 选择数据源。需要 AkShare 的来源可安装
+`pip install -e '.[akshare]'`。按标的采集请指定一张表和带交易所后缀的代码。财报按报告期末分区，
+FullA 增量任务仍按公告日扫描。外汇表中 `usd_cny` 为在岸汇率，`usd_cnh` 为 FXCM 离岸报价。
+
+FullA 的衍生表和历史表可通过 `--source snapshot` 从另一份本地快照回放。它读取源目录的
+`CURRENT`，校验每个分区的校验和，再经过原生入库质量检查。它会读取所选表的所有分区，
+不接受日期或标的过滤。回放和按标的采集请使用新的目标目录，或加 `--no-publish` 保持当前快照不变。
+
+```bash
+qdata --root ./etf-sample ingest etf_hist --source free --symbols 510300.SH --start 2026-12-29 --end 2026-12-29
+qdata --root ./replay ingest goodwill stock_weekly --source snapshot --from-root ./fulla
+```
+
 ### 跨项目准备与按表验收
 
 [数据验收报告与后续任务](docs/reports/README.md) 按日期保留生产快照、回补前后差异、逐项目和逐策略的检查结果。

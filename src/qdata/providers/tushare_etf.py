@@ -727,6 +727,7 @@ class TushareETFProvider(Provider):
         return out.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
 
     def _fetch_fx(self, start_s: str, end_s: str) -> pd.DataFrame:
+        # FXCM publishes offshore RMB here. It must not fill a gap in onshore USD/CNY.
         raw = self._pages(
             "fx_daily",
             params={"ts_code": "USDCNH.FXCM", "start_date": start_s, "end_date": end_s},
@@ -736,10 +737,10 @@ class TushareETFProvider(Provider):
         out = pd.DataFrame(
             {
                 "date": parse_date_series(raw["trade_date"]).dt.date,
-                "usd_cny": pd.to_numeric(raw.get("bid_close", raw.get("close")), errors="coerce"),
+                "usd_cnh": pd.to_numeric(raw.get("bid_close", raw.get("close")), errors="coerce"),
                 "_source": TUSHARE_FX_BINDING.source_id,
             }
-        ).dropna(subset=["date", "usd_cny"])
+        ).dropna(subset=["date", "usd_cnh"])
         return out.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
 
     def _fetch_index_valuation(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:

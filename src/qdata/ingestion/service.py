@@ -161,11 +161,13 @@ class IngestionService:
         mode: str = "incremental",
         run_id: str | None = None,
         partition_granularity: Granularity | None = None,
+        instruments: Sequence[str] = (),
     ) -> IngestionPlan:
         """Expand datasets and a date range into ingestion tasks."""
         rid = run_id or f"run_{utc_now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
         current = self.catalog.current_snapshot()
         tasks: list[IngestionTask] = []
+        scope = {"instruments": list(instruments)} if instruments else {}
         for name in datasets:
             contract = self.contracts.get_or_none(name)
             if contract is None:
@@ -200,6 +202,7 @@ class IngestionService:
                                 "mode": mode,
                                 "granularity": eff_granularity,
                                 "dates": target_days,
+                                **scope,
                             },
                         )
                     )
@@ -213,7 +216,7 @@ class IngestionService:
                             dataset=name,
                             partition_value=value,
                             source_ids=tuple(bindings),
-                            checkpoint={"mode": mode, "granularity": "day"},
+                            checkpoint={"mode": mode, "granularity": "day", **scope},
                         )
                     )
         return IngestionPlan(
@@ -224,6 +227,7 @@ class IngestionService:
                 "start": str(start),
                 "end": str(end),
                 "granularity": partition_granularity or "contract",
+                **scope,
             },
         )
 
@@ -256,7 +260,7 @@ class IngestionService:
             )
         lo, hi = pd.Timestamp(start), pd.Timestamp(end)
         calendar = self._trading_days()
-        if calendar and contract.name != CALENDAR_DATASET:
+        if calendar and contract.partition_spec == "date" and contract.name != CALENDAR_DATASET:
             cal_lo, cal_hi = pd.Timestamp(calendar[0]), pd.Timestamp(calendar[-1])
             days = [d for d in calendar if lo <= pd.Timestamp(d) <= hi]
             if days:
@@ -300,11 +304,16 @@ class IngestionService:
                     for t in plan.tasks
                 ],
             )
+        scoped = bool(plan.metadata.get("instruments") or plan.metadata.get("source_snapshot"))
+        if scoped and publish and self.catalog.current_snapshot():
+            raise ValueError("Use a fresh root or --no-publish for scoped imports")
         self.catalog.record_run(plan.run_id, IngestionStatus.RUNNING.value, plan.metadata)
         # Merged buckets must still be based on the active snapshot when
         # committed. Independent partitions can inherit the latest under lock.
         coarse = any(t.checkpoint.get("granularity") in ("month", "year") for t in plan.tasks)
         base = self.catalog.current_snapshot() if coarse else "latest"
+        if scoped and publish:
+            base = None  # compare-and-swap against the empty destination checked above
         outcomes: list[TaskOutcome] = []
         published: list[dict[str, Any]] = []
         for task in plan.tasks:
@@ -643,11 +652,20 @@ class IngestionService:
                     metadata={"reason": "no provider registered"},
                 )
                 continue
+            instruments = tuple(task.checkpoint.get("instruments", ()))
+            params: dict[str, Any] = {"partition_value": task.partition_value}
+            if "source_snapshot" in task.checkpoint:
+                params["source_snapshot"] = task.checkpoint["source_snapshot"]
+            if instruments:
+                params["instruments"] = list(instruments)
+            if contract.partition_spec == "report_date" and binding.provider_family == "tushare":
+                params["report_period"] = task.partition_value
             request = ProviderRequest(
                 dataset=task.dataset,
+                instruments=instruments,
                 start=task.partition_value,  # type: ignore[arg-type]
                 end=task.partition_value,  # type: ignore[arg-type]
-                parameters={"partition_value": task.partition_value},
+                parameters=params,
                 request_id=f"{task.task_id}:{binding.source_id}",
             )
             try:

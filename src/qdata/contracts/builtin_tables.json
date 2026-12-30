@@ -571,6 +571,7 @@
     "schema": {
       "date": "date",
       "usd_cny": "float64",
+      "usd_cnh": "float64",
       "eur_cny": "float64",
       "gbp_cny": "float64",
       "jpy_cny": "float64",
