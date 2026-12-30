@@ -84,7 +84,8 @@
     "primary_key": [
       "symbol",
       "pub_date",
-      "broker"
+      "broker",
+      "title"
     ],
     "priority": "P1",
     "storage_layer": "event",
@@ -1291,6 +1292,7 @@
     "schema": {
       "fund_code": "string",
       "date": "date",
+      "ann_date": "date",
       "symbol": "string",
       "weight": "float64",
       "shares": "float64",
@@ -2483,14 +2485,15 @@
     "primary_key": [
       "symbol",
       "announce_date",
-      "status"
+      "status",
+      "end_date"
     ],
     "priority": "P1",
     "storage_layer": "event",
     "frequency": "daily",
     "provider_method": "get_repurchase_data",
     "universe": "stocks",
-    "nullable_pk_cols": []
+    "nullable_pk_cols": ["end_date"]
   },
   {
     "name": "restricted_release",

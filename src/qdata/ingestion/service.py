@@ -828,6 +828,11 @@ def normalize_response(data: Any, binding: ProviderBinding, contract: Any) -> pd
     if not known:
         return frame.iloc[0:0]
     out = frame[known].copy()
+    # A source may omit an optional event date altogether. Merge with
+    # an explicit null key so duplicate undated events still hit the gate.
+    for col in contract.metadata.get("nullable_pk_cols", ()):
+        if col in contract.storage_key and col not in out:
+            out[col] = pd.NA
     for column, conversion in binding.converters.items():
         # Converters are declarative unit conversions on canonical names.
         if conversion not in _UNIT_SCALES or column not in contract.field_names:

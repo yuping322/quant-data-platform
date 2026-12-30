@@ -210,3 +210,47 @@ def test_history_surveys_quarantine_unknown_org_without_names(tmp_path):
     assert result["status"] == "ok" and result["added_rows"] == result["missing_org_rows"] == 1
     held = pd.read_parquet(tmp_path / result["review_files"][0])
     assert held.symbol.item() == "B" and "private" not in str(held)
+
+
+def test_portfolio_revisions_use_real_announcement_dates(tmp_path):
+    from qdata.api import DataQuery, open_client
+    from scripts.fulla_snapshot import build
+
+    source = tmp_path / "market_data"
+    name = "fund_portfolio"
+    positions = pd.DataFrame(
+        {
+            "fund_code": "F",
+            "symbol": "A",
+            "date": "2026-06-30",
+            "ann_date": ["2026-07-18", "2026-08-20"],
+            "shares": [23.0, 51.0],
+        }
+    )
+    assert lake.append(source, name, positions, "test")["added"] == 2
+    assert lake.append(source, name, positions.iloc[::-1], "test")["added"] == 0
+    with pytest.raises(ValueError, match="predates"):
+        lake.append(source, name, positions.assign(ann_date="2026-05-30"), "test")
+    reader = open_client(tmp_path, snapshot=build(tmp_path, source, minimum=1))
+    assert reader.query(DataQuery(name, knowledge_time="2026-07-01")).data.empty
+    assert reader.query(DataQuery(name, knowledge_time="2026-07-20")).data.shares.item() == 23
+    assert reader.query(DataQuery(name, knowledge_time="2026-08-21")).data.shares.item() == 51
+
+
+def test_separate_same_day_reports_and_buyback_periods(tmp_path):
+    reports = pd.DataFrame({"symbol": "A", "broker": "B", "pub_date": END, "title": ["one", "two"]})
+    buybacks = pd.DataFrame(
+        {
+            "symbol": "A",
+            "announce_date": END,
+            "status": "done",
+            "end_date": [END, END - timedelta(days=3), None],
+        }
+    )
+    for name, records in [("analyst_report", reports), ("repurchase", buybacks)]:
+        assert lake.append(tmp_path, name, records, "test")["added"] == len(records)
+        assert lake.append(tmp_path, name, records.iloc[::-1], "test") == {
+            "state": "ok",
+            "held": 0,
+            "added": 0,
+        }

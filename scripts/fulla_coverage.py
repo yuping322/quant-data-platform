@@ -52,7 +52,7 @@ _RANK_ORDER = {
     "equity_pledge": _PLEDGE_ORDER,
     "stock_pledge_detail": _PLEDGE_ORDER,
 }
-_EVENT_KEYS = {*_RANK_ORDER, "repurchase", "stock_announcement", "stock_suspend"}
+_EVENT_KEYS = {*_RANK_ORDER, "repurchase", "stock_announcement", "stock_suspend", "analyst_report"}
 
 
 def event_identity(name, frame):
@@ -104,7 +104,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         days = parse_date_series(data[date_key]).dt.date
     for path in paths:
         schema = pq.read_schema(path)
-        if name in {*SHAREHOLDER_DISCLOSURES, "goodwill", "institution_holdings"} and any(
+        if name in {*SHAREHOLDER_DISCLOSURES, "goodwill", "institution_holdings", "fund_portfolio"} and any(
             k not in schema.names for k in identity if k in ("pub_date", "ann_date")
         ):
             # An undated legacy row cannot suppress a newly dated filing.
@@ -136,7 +136,10 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             old = event_identity(name, old)
             # Some old shards omitted part of the natural key. A coarse hit
             # is not evidence of equality or a new observation. Hold it.
-            legacy = old.reindex(columns=identity).isna().any(axis=1)
+            # Missing end_date in an old schema cannot identify a dated
+            # buyback. A recorded null in the new schema is a valid key.
+            required = [k for k in identity if not (name == "repurchase" and k == "end_date" and k in old)]
+            legacy = old.reindex(columns=required).isna().any(axis=1)
             if legacy.any():
                 common = [
                     k for k in identity if k != "rank" and k in old and old.loc[legacy, k].notna().all()
@@ -151,6 +154,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         if name == "etf_share_flow" and "available_at" not in identity:
             dates = old.reindex(columns=["ann_date", "available_at"])
             old = old.loc[dates.notna().any(axis=1)]
+        if old.empty:
+            continue
         if name == "analyst_forecast" and "forecast_year" not in old:
             continue
         if "available_at" in identity and "available_at" not in old:
@@ -269,6 +274,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             )
         )
     data = event_identity(name, frame[[c for c in frame if c in schema]]).copy()
+    if name == "repurchase" and "end_date" not in data:
+        data["end_date"] = pd.NaT
     if name == "convert_bond_list":
         for col in ("bond_code", "stock_code"):
             if col in data:
@@ -292,6 +299,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     ):
         raise ValueError("invalid opening match")
     date_issues = {}
+    if name == "fund_portfolio" and parse_date_series(data.ann_date).lt(parse_date_series(data.date)).any():
+        raise ValueError("fund position disclosure predates report")
     if name in SHAREHOLDER_DISCLOSURES:
         missing = data[["pub_date", "report_date"]].isna().any(axis=1)
         early = parse_date_series(data.pub_date).lt(parse_date_series(data.report_date))
@@ -310,6 +319,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     ]
     # These keys themselves encode a membership, a named theme or a visit.
     key_only = {
+        "analyst_report",
         "stock_announcement",
         "stock_suspend",
         "repurchase",

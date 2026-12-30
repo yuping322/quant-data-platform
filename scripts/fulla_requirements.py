@@ -316,7 +316,10 @@ def projections(projects=None, datasets=None, *, required_only=False):
                 if datasets is not None and name not in datasets:
                     continue
                 contract = DEFAULT_CONTRACTS.get(name)
-                fields = sorted(set(contract.storage_key) | set(projection.split()))
+                # Optional event dates can be absent from historical shards.
+                # Consumers asking for them explicitly still require evidence.
+                identity = set(contract.storage_key) - set(contract.metadata.get("nullable_pk_cols", ()))
+                fields = sorted(identity | set(projection.split()))
                 contract.validate_columns(fields)
                 uses[name] = {"kind": kind, "fields": fields}
                 table = tables.setdefault(name, {"fields": [], "required": [], "optional": []})
