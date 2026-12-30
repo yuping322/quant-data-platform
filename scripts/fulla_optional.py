@@ -321,7 +321,10 @@ def normalize_pledge(raw):
         ("pledge_amount", "pledge_shares", 10000),
         ("pledged_amount", "total_shares_pledged", 10000),
         ("p_total_ratio", "pledge_ratio", 0.01),
-        ("h_total_ratio", "total_pledge_ratio", 0.01),
+        # Tushare pledge_detail (doc 111) reports the holder's stake
+        # here. It does not publish the issuer's aggregate pledge ratio.
+        ("h_total_ratio", "holding_ratio", 0.01),
+        ("holding_amount", "holding_shares", 10000),
     ):
         if src in frame:
             frame[dest] = pd.to_numeric(frame[src], errors="raise") * scale

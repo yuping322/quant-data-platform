@@ -45,7 +45,9 @@ def keys_for(frame, keys):
     return pd.MultiIndex.from_frame(out)
 
 
-_PLEDGE_ORDER = ("pledgee", "start_date", "is_release", "release_date", "pledge_shares")
+_PLEDGE_ORDER = (
+    "pledgee", "start_date", "end_date", "is_release", "release_date", "pledge_shares", "is_buyback"
+)
 _RANK_ORDER = {
     "dragon_tiger_detail": ("buy_amount", "sell_amount", "net_amount"),
     "shareholder_changes": ("after_shares", "change_shares", "avg_price"),

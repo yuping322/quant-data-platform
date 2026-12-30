@@ -270,7 +270,9 @@ def test_backfill_shareholder_changes_and_pledge_single_pass(tmp_path: Path) -> 
     ep = cov.read(source, "equity_pledge").iloc[0]
     sd = cov.read(source, "stock_pledge_detail").iloc[0]
     assert ep["pledge_ratio"] == pytest.approx(0.25)
-    assert ep["total_pledge_ratio"] == pytest.approx(0.40)
+    assert all(kwargs["limit"] == 1000 for _, kwargs in pledge_calls)
+    assert ep["holding_ratio"] == pytest.approx(0.40)
+    assert pd.isna(ep.get("total_pledge_ratio"))
     assert ep["is_release"] == "N"
     assert sd["total_shares_pledged"] == pytest.approx(1_000_000.0)
     assert sd["end_date"] == date(2027, 12, 20)
@@ -647,3 +649,33 @@ def test_legacy_unsigned_event_only_matching_unique_quantity_gets_new_rank(tmp_p
         assert result["conflicting_rows_held"] == result["existing_key_conflicts"] == 0
         data = cov.read(source, "shareholder_changes").sort_values("rank")
         assert data.change_shares.tolist() == [-200, -100]
+
+
+def test_only_legacy_detail_holding_ratio_is_moved_out_of_issuer_pledge_field(tmp_path):
+    folder = tmp_path / "event"
+    folder.mkdir()
+    name = "equity_pledge"
+    pd.DataFrame(
+        {
+            "symbol": ["X", "Y"],
+            "announce_date": [date(2025, 1, 1)] * 2,
+            "pledgor": "holder",
+            "pledge_shares": 10000.0,
+            "total_pledge_ratio": 0.4,
+            "_source": ["pledge_detail", "other"],
+        }
+    ).to_parquet(folder / f"{name}.parquet")
+    rows = pd.DataFrame(
+        {"ts_code": ["X"], "ann_date": "20250101", "holder_name": "holder", "pledge_amount": 1,
+         "h_total_ratio": 40, "holding_amount": 3}
+    )
+    for _ in range(2):
+        bf.backfill_pledge(
+            tmp_path, FakeBackfillClient({"pledge_detail": rows}), targets=(name,),
+            start_year=2025, end_year=2025, observed=date(2025, 1, 2),
+        )
+    out = cov.read(tmp_path, name).set_index("symbol")
+    assert pd.isna(out.loc["X", "total_pledge_ratio"])
+    assert out.loc["X", "holding_ratio"] == out.loc["X", "legacy_unverified_total_pledge_ratio"] == 0.4
+    assert out.loc["X", "holding_shares"] == 30000
+    assert out.loc["Y", "total_pledge_ratio"] == 0.4

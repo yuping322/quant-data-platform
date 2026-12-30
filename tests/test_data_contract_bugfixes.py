@@ -100,7 +100,8 @@ def test_pledge_preserves_ratios_and_release_fields(tmp_path: Path, name: str) -
     assert row["end_date"] == date(2027, 12, 20)
     assert pd.isna(row.get("release_date"))
     if name == "equity_pledge":
-        assert row["total_pledge_ratio"] == pytest.approx(0.40)
+        assert row["holding_ratio"] == pytest.approx(0.40)
+        assert pd.isna(row.get("total_pledge_ratio"))
     else:
         assert row["total_shares_pledged"] == pytest.approx(1_000_000.0)
 

@@ -241,6 +241,15 @@ FIELD_METADATA: dict[str, dict[str, dict[str, Any]]] = {
     "etf_list": {
         "delist_date": {"description": "Exchange delisting date if provided, distinct from maturity"},
     },
+    **{
+        table: {
+            "holding_ratio": {"unit": "ratio", "description": "Holder fraction of outstanding shares"},
+            "pledge_ratio": {"unit": "ratio", "description": "Pledged fraction of outstanding shares"},
+            "holding_shares": {"unit": "shares", "description": "Shares held by this shareholder"},
+            "total_shares_pledged": {"unit": "shares", "description": "Total shares pledged by this holder"},
+        }
+        for table in ("equity_pledge", "stock_pledge_detail")
+    },
     "audit_opinion": {
         "announce_date": {"aliases": ("ann_date",), "description": "Audit disclosure date"},
     },

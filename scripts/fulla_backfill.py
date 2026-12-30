@@ -821,7 +821,7 @@ def backfill_pledge(
     end_day = min(date(end_year, 12, 31), observed)
     parts: list[pd.DataFrame] = []
     for s_str, e_str in date_chunks(date(start_year, 1, 1), end_day, 60):
-        raw = client.pages("pledge_detail", start_date=s_str, end_date=e_str, limit=2000)
+        raw = client.pages("pledge_detail", start_date=s_str, end_date=e_str, limit=1000)
         if not raw.empty:
             parts.append(raw)
     if parts:
@@ -844,6 +844,18 @@ def backfill_pledge(
             if not norm.empty
             else pd.DataFrame(columns=list(schema))
         )
+        # The v1 detail adapter incorrectly placed h_total_ratio (the
+        # holder's stake) in a company-wide pledge field. Preserve its
+        # bytes for audit, never let it win a new same-key comparison.
+        if name == "equity_pledge" and "total_pledge_ratio" in old:
+            tags = old.reindex(columns=["holding_ratio", "_source"])
+            legacy = (
+                old.total_pledge_ratio.notna() & tags.holding_ratio.isna() & tags._source.eq("pledge_detail")
+            )
+            if legacy.any():
+                backup = "legacy_unverified_total_pledge_ratio"
+                old.loc[legacy, backup] = old.loc[legacy, "total_pledge_ratio"]
+                old.loc[legacy, "total_pledge_ratio"] = np.nan
         fresh = event_identity(name, fresh)
         combined, merge_stats = _merge_events(
             name,
@@ -854,8 +866,9 @@ def backfill_pledge(
         if len(combined) < rows_before:
             raise ValueError(f"{name} shrank: {len(combined)} < {rows_before}")
         replaced, table_path = _write_by_year(source, name, combined, "announce_date", schema)
+        identity = list(DEFAULT_CONTRACTS.get(name).storage_key)
         check_cols = (
-            ("pledge_ratio", "total_pledge_ratio", "is_release", "release_date")
+            ("pledge_ratio", "holding_ratio", "total_pledge_ratio", "is_release", "release_date")
             if name == "equity_pledge"
             else ("pledge_ratio", "total_shares_pledged", "is_release", "release_date")
         )
@@ -868,6 +881,10 @@ def backfill_pledge(
                 "rows_after": len(combined),
                 "added_rows": len(combined) - rows_before,
                 "non_null_pct": _non_null_pct(combined, check_cols),
+                "source_rows": len(fresh),
+                "observed_announcements": int(fresh.announce_date.nunique()),
+                "source_missing_keys": int(fresh[identity].isna().any(axis=1).sum()),
+                "source_duplicate_keys": int(fresh.duplicated(identity, keep=False).sum()),
                 "replaced_files": replaced,
                 **merge_stats,
             }
