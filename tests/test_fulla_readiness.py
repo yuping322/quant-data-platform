@@ -46,3 +46,20 @@ def test_suspension_probe_compares_only_requested_day():
     assert keys(events, DAY) == {("000001.SZ", "R")}
     with pytest.raises(ValueError):
         keys(events.assign(ts_code="not a listing"), DAY)
+
+
+def test_disputed_window_checks_both_sides_and_excludes_other_symbols():
+    from scripts.fulla_suspension_check import disputed_window
+
+    archive = pd.DataFrame({"date": [DAY], "symbol": ["000001.SZ"], "suspend_type": ["R"]})
+
+    class Feed:
+        def pages(self, api, *, trade_date, limit):
+            return pd.DataFrame(
+                {"trade_date": trade_date, "ts_code": ["000001.SZ", "000002.SZ"], "suspend_type": ["S", "R"]}
+            )
+
+    events = list(disputed_window(Feed(), archive, "000001.SZ", DAY))
+    assert len(events) == 8
+    assert events[0][1:] == ([], ["S"])
+    assert events[-1] == (DAY, ["R"], ["S"])
