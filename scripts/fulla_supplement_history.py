@@ -50,6 +50,7 @@ def backfill_supplements(source, client, start, stop, observed, tables):
     chunks = {name: [] for name in sorted(names)}
     origins = {}
     missing_org_rows = 0
+    review_files = []
     first = start
     while first <= stop:
         last = min(first + timedelta(days=30), stop)
@@ -63,8 +64,9 @@ def backfill_supplements(source, client, start, stop, observed, tables):
                     data = data[["index_code", "symbol", "date"]]
             else:
                 data, origins[name] = refresh.inputs(name)
-            if name == "institutional_research":
-                missing_org_rows += data.attrs.get("missing_org_rows", 0)
+            if name == "institutional_research" and (count := data.attrs.get("missing_org_rows", 0)):
+                missing_org_rows += count
+                review_files.append(data.attrs["missing_org_file"])
             if data.empty:
                 continue
             key = "survey_date" if name == "institutional_research" else "date"
@@ -84,7 +86,11 @@ def backfill_supplements(source, client, start, stop, observed, tables):
             raise ValueError("No dated observations for one or more requested benchmarks")
         result = _append(source, name, frame, origins.get(name, ""))
         if name == "institutional_research" and missing_org_rows:
-            result.update(missing_org_rows=missing_org_rows, status="unverified")
+            # Only identified visits belong to this table. Never manufacture
+            # an organization from a visitor's name or claim unknowns were filled.
+            result.update(
+                missing_org_rows=missing_org_rows, review_files=review_files, scope="identified_organizations"
+            )
         if not frame.empty:
             field = "survey_date" if name == "institutional_research" else "date"
             days = parse_date_series(frame[field], errors="raise")

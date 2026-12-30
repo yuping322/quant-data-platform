@@ -184,3 +184,29 @@ def test_survey_page_cap_and_non_trading_dates(tmp_path):
     assert origin == "stk_surv.rece_org" and len(frame) == 802
     assert frame.survey_date.nunique() == 2 and frame.institution.str.startswith("org").all()
     assert calls[-1] == ("20261031", 400)
+
+
+def test_history_surveys_quarantine_unknown_org_without_names(tmp_path):
+    from types import SimpleNamespace
+
+    from scripts.fulla_supplement_history import backfill_supplements
+
+    source = tmp_path / "market_data"
+    source.mkdir()
+
+    def provider(api, **params):
+        return pd.DataFrame(
+            {
+                "ts_code": ["A", "B"],
+                "surv_date": params["trade_date"],
+                "rece_org": ["Company", None],
+                "fund_visitors": "private",
+            }
+        )
+
+    result = backfill_supplements(
+        source, SimpleNamespace(call=provider), END, END, NEXT, ["institutional_research"]
+    )[0]
+    assert result["status"] == "ok" and result["added_rows"] == result["missing_org_rows"] == 1
+    held = pd.read_parquet(tmp_path / result["review_files"][0])
+    assert held.symbol.item() == "B" and "private" not in str(held)

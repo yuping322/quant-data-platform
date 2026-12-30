@@ -98,6 +98,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     incoming = keys_for(data, identity)
     taken = np.zeros(len(data), dtype=bool)
     changes = {}
+    reposts = set()
     date_key = next((c for c in ("pub_date", "date", "fetch_date") if c in identity), None)
     if date_key:
         days = parse_date_series(data[date_key]).dt.date
@@ -184,6 +185,24 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         left.index = incoming[hit]
         left["_position"] = np.flatnonzero(hit)
         pairs = left.join(old[cols].add_suffix("_old"), how="inner")
+        repeated = None
+        if name == "news_raw" and {"content", "source_id", "pub_ts", "url"} <= set(cols):
+            # The raw key denotes a body. Reposts with a new URL and timestamp
+            # have separate article IDs in news_flash, not a new content hash.
+            repeated = (
+                pairs.content.eq(pairs.content_old)
+                & pairs.source_id.eq("sina")
+                & pairs.source_id_old.eq("sina")
+                & pairs.url.notna()
+                & pairs.url_old.notna()
+                & pairs.url.ne(pairs.url_old)
+                & pairs.pub_ts.notna()
+                & pairs.pub_ts_old.notna()
+                & pairs.pub_ts.ne(pairs.pub_ts_old)
+            ).fillna(False)
+            hashes = pairs.content.fillna("").map(lambda v: hashlib.sha256(v.encode()).hexdigest())
+            repeated &= hashes.eq(pairs.index.get_level_values("content_hash"))
+            reposts.update(pairs.loc[repeated, "_position"])
         for col in cols:
             x, y = pairs[col], pairs[col + "_old"]
             if pd.api.types.is_numeric_dtype(x):
@@ -197,9 +216,13 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                 same = parse_date_series(x).eq(parse_date_series(y))
             else:
                 same = x.astype("string").str.strip().eq(y.astype("string").str.strip()).fillna(False)
+            if repeated is not None and col in ("date", "url", "pub_ts"):
+                same = same | repeated
             differing = pairs.loc[x.notna() & y.notna() & ~same, "_position"]
             if len(differing):
                 changes.setdefault(col, set()).update(differing)
+    if reposts:
+        audit["repeat_publications"] = len(reposts)
     if changes:
         if name in _RANK_ORDER:
             # Adding a newly reported event can shift earlier ranks. Never
@@ -339,7 +362,9 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         write_atomic_parquet(data, target, schema=schema)
     report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
     if audit:
-        report.update(state="conflict", **audit)
+        report.update(audit)
+        if audit.keys() - {"repeat_publications"}:
+            report["state"] = "conflict"
     if date_issues:
         report["held_disclosure_dates"] = date_issues
     return report

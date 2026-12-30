@@ -628,7 +628,14 @@ class Refresh:
             frame = normalized(data, {"surv_date": "survey_date", "rece_org": "institution"})
             valid = frame.institution.astype("string").str.strip().fillna("").ne("")
             result = frame.loc[valid].copy()
-            result.attrs["missing_org_rows"] = int((~valid).sum())
+            if (~valid).any():
+                from scripts.fulla_coverage import _quarantine
+
+                held = frame.loc[~valid, ["symbol", "survey_date"]].assign(reason="missing_rece_org")
+                result.attrs["missing_org_file"] = _quarantine(
+                    self.source, name, "missing_organization", held
+                )
+                result.attrs["missing_org_rows"] = len(held)
             return result, "stk_surv.rece_org"
         ranges = {
             "shareholder_changes": (

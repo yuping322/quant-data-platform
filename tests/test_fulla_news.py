@@ -171,3 +171,28 @@ def test_budget_prevents_more_network_requests(feed, monkeypatch):
     with pytest.raises(TimeoutError):
         news.fetch_news(TODAY)
     assert feed[1] == [1]
+
+
+def test_repeat_publication_preserves_the_first_body_and_detects_genuine_changes(tmp_path):
+    body = "same article"
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    original = pd.DataFrame(
+        {
+            "content_hash": [digest],
+            "source_id": "sina",
+            "content": body,
+            "date": "2025-12-30",
+            "pub_ts": pd.Timestamp("2025-12-30 09:00"),
+            "first_seen_at": pd.Timestamp("2025-12-30 09:03"),
+            "url": "https://example.org/a",
+        }
+    )
+    append(tmp_path, "news_raw", original, "sina")
+    posted = original.assign(
+        date="2025-12-31", pub_ts=pd.Timestamp("2025-12-31 09:00"), url="https://example.org/b"
+    )
+    result = append(tmp_path, "news_raw", posted, "sina")
+    assert result["repeat_publications"] == 1 and result["added"] == 0 and result["state"] == "ok"
+    assert read(tmp_path, "news_raw").url.item() == original.url.item()
+    conflict = append(tmp_path, "news_raw", posted.assign(content="other"), "sina")
+    assert conflict["state"] == "conflict" and conflict["changed_fields"]["content"] == 1
