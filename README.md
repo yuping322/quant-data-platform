@@ -94,6 +94,8 @@ qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索�
 
 ### 跨项目准备与按表验收
 
+[数据验收报告与后续任务](docs/reports/README.md) 按日期保留生产快照、回补前后差异、逐项目和逐策略的检查结果。
+
 [跨项目需求清单和补齐顺序](docs/consumer-demand.md) 汇总 14 个项目、70 张表的字段和历史范围。
 用 `python -m scripts.fulla_demand --datasets daily_basic,money_flow` 查影响范围，
 加 `--root "$QDATA_ROOT" --inventory` 核对已发布快照。新增补充源可[按表试采](docs/fulla-trial.md)，
@@ -102,15 +104,15 @@ qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索�
 ### GitHub FullA 例行
 
 生产入口 [routine-data-update.yml](.github/workflows/routine-data-update.yml) 从固定标签
-`routine-lake-v2-r4` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。
+`routine-lake-v2-r5` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。
 更新生产版本前，先在主分支运行只读回放和补充源试采，再新增标签、同步修改工作流的标签和 SHA。
 [采集范围与恢复规则](docs/fulla-coverage.md) 列出备用来源、样本限制、校验和补跑条件。
 
-- 工作日北京时间 19:17 更新 15 张主行情和 28 张补充表，次日 04:37 复核主任务。
+- 工作日北京时间 19:17 更新 15 张主行情、4 张财务表和 51 张补充表，次日 04:37 复核主任务。
   周六 10:17 检查全部 115 张登记表，19:37 为备用时段。每月首个周六扩大回查范围。
   GitHub 可能推迟调度。主任务缺席或失败时，备用任务再执行一次。
 - 日、周、月分别回查 5、10、22 个交易日。两融按前一个交易日检查，互联互通缺报保留原日期。
-  财报按公告日回查 16 或 38 天。冲突行不覆盖历史，财报待复核样本单独保存。
+  财报按公告日分别回查 3、16、38 天。冲突行不覆盖历史，财报待复核样本单独保存。
 - 发布前核对快照、历史文件和行数，发布后读回 `snapshots/CURRENT`。
   若个别补充表失败、超时、部分缺失或超过时效阈值，本轮已校验的行情仍可发布，
   任务最后明确报错，以便备用时段补跑。报告中 `health.review` 包括空响应和冲突等需要关注的异常。
