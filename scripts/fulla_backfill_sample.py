@@ -41,6 +41,8 @@ def plan(tables, start, stop, files):
     groups = {}
     for name in tables:
         names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
+        if name in ("option_iv_rebuild", "etf_option_iv_surface"):
+            names = OPTIONS | {"etf_option_iv_surface"}
         if name in bf.DERIVED_STATEMENTS:
             names = {name, bf.DERIVED_STATEMENTS[name]}
         if name in OPTIONS:
@@ -50,7 +52,8 @@ def plan(tables, start, stop, files):
             "daily_basic",
             "money_flow",
             "option_stats",
-            "option_stats_rebuild",
+            *bf.OPTION_REBUILDS,
+            "etf_option_iv_surface",
             "stock_suspend",
             *bf.PRIMARY,
         ):

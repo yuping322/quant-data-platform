@@ -4,8 +4,6 @@ import hashlib
 
 import pandas as pd
 
-from qdata.providers import ProviderRequest
-from qdata.providers.tushare_etf import TushareETFProvider
 from scripts.fulla_coverage import read
 from scripts.fulla_intraday import complete_minutes, minute_coverage, minute_sessions, universe
 from scripts.fulla_news import SINA_NAME
@@ -17,7 +15,6 @@ OPTIONAL = (
     "theme_meta",
     "concept_member",
     "theme_stock",
-    "etf_option_iv_surface",
     "stock_hot_rank",
     "news_raw",
     "news_sources",
@@ -31,19 +28,6 @@ OPTIONAL = (
     "equity_pledge",
     "stock_pledge_detail",
 )
-
-
-def option_surface(refresh):
-    class Client:
-        def query(self, api_name, params):
-            return refresh.call(api_name, **params).copy()
-
-    response = TushareETFProvider(client=Client()).fetch(
-        ProviderRequest(dataset="etf_option_iv_surface", start=refresh.start, end=refresh.end)
-    )
-    if response.error:
-        raise ValueError("options unavailable")
-    return response.data, "tushare.opt_daily"
 
 
 def reported(refresh, audit):
@@ -152,8 +136,6 @@ def optional(refresh, name):
         if frame.empty or frame.attrs["coverage"]["missing_by_day"]:
             raise ValueError("incomplete minute coverage")
         return frame, api
-    if name == "etf_option_iv_surface":
-        return option_surface(refresh)
     if name in ("concept_member", "theme_meta", "theme_stock"):
         concepts = read(refresh.source, "concept_list")
         if concepts.empty:

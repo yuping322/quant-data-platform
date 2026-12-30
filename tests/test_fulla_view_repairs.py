@@ -188,3 +188,60 @@ def test_market_day_recovery_requires_exact_venue_and_unique_quotes(bad):
     data, count = _recover_options(SimpleNamespace(pages=pages), master, bars, coverage["absent_bars_by_day"])
     assert count == 2 and calls == ["20250401"] and data.volume.tolist() == [1, 3, 3]
     assert aggregate_options(master, data).total_volume.item() == 7
+
+
+def test_iv_rebuild_uses_verified_market_data_and_keeps_star_50_separate(tmp_path):
+    from scripts.fulla_supplement import Refresh
+
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [DAY], "symbol": ["A"]}).to_parquet(tmp_path / "daily/stock_daily.parquet")
+    pd.DataFrame({"date": [DAY], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    ids = ["STAR1", "STAR2", "C", "P"]
+    for observed in (PERIOD, DAY):
+        append(
+            tmp_path,
+            "option_list",
+            pd.DataFrame(
+                {
+                    "ts_code": ids,
+                    "name": ["科创50ETF"] * 2 + ["50ETF"] * 2,
+                    "underlying": ["OP588080"] * 2 + ["OP510050"] * 2,
+                    "exchange": "SSE",
+                    "call_put": ["C", "P"] * 2,
+                    "exercise_price": 3.0,
+                    "list_date": PERIOD,
+                    "maturity_date": date(2025, 5, 28),
+                    "fetch_date": observed,
+                }
+            ),
+            "test",
+        )
+    append(
+        tmp_path,
+        "option_daily",
+        pd.DataFrame(
+            {
+                "ts_code": ids,
+                "date": DAY,
+                "close": [0.12, 0.13, 0.22, 0.21],
+                "volume": [1, 2, 3, 4],
+                "amount": 3,
+                "open_interest": 4,
+            }
+        ),
+        "test",
+    )
+    feed = Refresh(tmp_path, DAY, DAY, 0, lambda *args, **kwargs: pytest.fail("unexpected network fetch"))
+    surface, _ = feed.inputs("etf_option_iv_surface")
+    assert set(surface.underlying_code) == {"510050.SH", "588080.SH"}
+    assert surface.n_contracts.sum() == 4 and surface.total_vol.sum() == 10
+    assert surface.atm_iv.gt(0).all()
+    assert rebuild_view(tmp_path, "option_iv_rebuild", DAY, DAY, DAY)["added_rows"] == 2
+    assert feed.inputs("etf_option_iv_surface")[0].empty
+    assert rebuild_view(tmp_path, "option_iv_rebuild", DAY, DAY, DAY)["recomputed_keys"] == 2
+    append(tmp_path, "option_list", read(tmp_path, "option_list").iloc[:1].assign(ts_code="missing"), "test")
+    with pytest.raises(ValueError, match="Incomplete options"):
+        rebuild_view(tmp_path, "option_iv_rebuild", DAY, DAY, DAY)

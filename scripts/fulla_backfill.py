@@ -48,6 +48,7 @@ from scripts.fulla_gaps import PRIMARY, backfill_primary, calendar, check_refere
 from scripts.fulla_maintenance import MAINTENANCE, run_maintenance
 from scripts.fulla_panels import backfill_money_flow, backfill_options, backfill_shareholder
 from scripts.fulla_supplement_history import SUPPLEMENT_HISTORY, backfill_supplements
+from scripts.fulla_views import OPTION_REBUILDS
 from scripts.fulla_views import STATEMENTS as DERIVED_STATEMENTS
 from scripts.routine_update import refresh_manifest
 
@@ -75,7 +76,7 @@ ALL_TABLES = (
     *MAINTENANCE,
     *SUPPLEMENT_HISTORY,
     *DERIVED_STATEMENTS,
-    "option_stats_rebuild",
+    *OPTION_REBUILDS,
     *PRIMARY,
     "daily_basic",
     "financial_income",
@@ -1117,7 +1118,7 @@ def run_backfill(
 
     if set(tables).intersection(MAINTENANCE) and len(tables) != 1:
         raise ValueError("Maintenance requires a separate verified snapshot")
-    if "option_stats_rebuild" in tables and len(tables) != 1:
+    if set(tables).intersection(OPTION_REBUILDS) and set(tables).difference(OPTION_REBUILDS):
         raise ValueError("Recompute options independently of quote ingestion")
     if option_ranges and tables != ["option_stats"]:
         raise ValueError("Only option_stats supports explicit option ranges")
@@ -1195,7 +1196,7 @@ def run_backfill(
         results.extend(run_maintenance(source, tables[0], start, stop, client=client))
         if not results:
             raise ValueError("Nothing to maintain")
-    for name in (*DERIVED_STATEMENTS, "option_stats_rebuild"):
+    for name in (*DERIVED_STATEMENTS, *OPTION_REBUILDS):
         if name in tables:
             from scripts.fulla_views import rebuild_view
 

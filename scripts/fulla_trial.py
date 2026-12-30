@@ -64,7 +64,7 @@ def sample_files(files, datasets, disclosures=None):
             or not re.match(r"\d{4}", Path(path).stem)
             or int(Path(path).stem[:4]) >= year - 1
         }
-        if "stock_daily" not in plan:
+        if "stock_daily" not in plan and "etf_option_iv_surface" not in plan:
             for path in stock:
                 if path != latest and Path(path).stem[:7] <= Path(latest).stem[:7]:
                     selected.pop(path, None)

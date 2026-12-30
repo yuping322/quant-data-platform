@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -116,8 +117,6 @@ _OPTION_UNDERLYING_MAP: tuple[tuple[str, str], ...] = (
     ("50ETF", "510050.SH"),
     ("300ETF", "510300.SH"),
     ("500ETF", "510500.SH"),
-    ("科创50", "588000.SH"),
-    ("科创板50", "588000.SH"),
     ("创业板ETF", "159915.SZ"),
     ("深证100", "159901.SZ"),
 )
@@ -174,10 +173,20 @@ def solve_bs_iv(
     return 0.5 * (a + b)
 
 
-def match_option_underlying(opt_name: str, exchange: str = "") -> str | None:
+def match_option_underlying(opt_name: str, exchange: str = "", opt_code: Any = None) -> str | None:
     """Map Chinese ETF option contract name/exchange to canonical ETF code."""
     text = str(opt_name or "")
     exch = str(exchange or "").upper()
+    suffix = {"SSE": "SH", "SZSE": "SZ", "SH": "SH", "SZ": "SZ"}.get(exch)
+    match = re.fullmatch(r"(?:OP)?([15]\d{5})(?:\.(SH|SZ))?", str(opt_code).strip())
+    if match and suffix:
+        expected = "SH" if match[1].startswith("5") else "SZ"
+        if suffix != expected or (match[2] and match[2] != suffix):
+            return None
+        return f"{match[1]}.{suffix}"
+    # Multiple STAR 50 ETFs share this abbreviation, and it also contains 50ETF.
+    if "科创" in text:
+        return None
     if "300ETF" in text and exch in ("SZSE", "SZ"):
         return "159919.SZ"
     if "500ETF" in text and exch in ("SZSE", "SZ"):
@@ -479,16 +488,6 @@ class TushareETFProvider(Provider):
         if not basics_frames:
             return pd.DataFrame()
         basics = pd.concat(basics_frames, ignore_index=True)
-        names = basics["name"] if "name" in basics.columns else [""] * len(basics)
-        exchanges = basics["exchange"] if "exchange" in basics.columns else [""] * len(basics)
-        basics["underlying_code"] = [
-            match_option_underlying(n, e)
-            for n, e in zip(names, exchanges, strict=False)
-        ]
-        basics = basics.dropna(subset=["underlying_code"])
-        if basics.empty:
-            return pd.DataFrame()
-
         # Query opt_daily per trading date (via trade_cal) to avoid Tushare 2000-row cap
         cal = self._pages(
             "trade_cal",
@@ -518,22 +517,42 @@ class TushareETFProvider(Provider):
         if not daily_frames:
             return pd.DataFrame()
         daily = pd.concat(daily_frames, ignore_index=True)
-        merged = daily.merge(
-            basics[["ts_code", "underlying_code", "call_put", "exercise_price", "maturity_date"]],
-            on="ts_code",
-            how="inner",
+        return self.option_surface_from_bars(
+            basics, daily, risk_free_rate=risk_free_rate, max_trade_dates=max_trade_dates
         )
-        if merged.empty:
-            return pd.DataFrame()
 
+    @staticmethod
+    def option_surface_from_bars(
+        basics: pd.DataFrame, daily: pd.DataFrame, *, risk_free_rate: float = 0.02, max_trade_dates: int = 0
+    ) -> pd.DataFrame:
+        """Use a single contract definition per quote, even across repeated master snapshots."""
+        basics = basics.loc[basics.ts_code.isin(daily.ts_code)].copy()
+        terms = basics.reindex(columns=["name", "exchange", "opt_code"]).astype("string").fillna("")
+        basics["underlying_code"] = [
+            match_option_underlying(n, e, c) for n, e, c in terms.itertuples(index=False, name=None)
+        ]
+        fields = ["ts_code", "underlying_code", "call_put", "exercise_price", "maturity_date"]
+        master = basics[fields].drop_duplicates()
+        if daily.duplicated(["ts_code", "trade_date"]).any() or master.ts_code.duplicated().any():
+            raise ValueError("Ambiguous option settlement or contract terms")
+        merged = daily.merge(master, on="ts_code", how="left", validate="m:1")
+        if not merged.call_put.isin(["C", "P"]).all() or merged.underlying_code.isna().any():
+            raise ValueError("Unresolved option contract")
         merged["trade_dt"] = parse_date_series(merged["trade_date"])
         merged["mat_dt"] = parse_date_series(merged["maturity_date"])
         merged["ttm"] = (merged["mat_dt"] - merged["trade_dt"]).dt.days / 365.0
         merged["strike"] = pd.to_numeric(merged["exercise_price"], errors="coerce")
         merged["close"] = pd.to_numeric(merged["close"], errors="coerce")
-        merged["oi"] = pd.to_numeric(merged.get("oi", 0.0), errors="coerce").fillna(0.0)
-        merged["vol"] = pd.to_numeric(merged.get("vol", 0.0), errors="coerce").fillna(0.0)
+        for column in ("oi", "vol"):
+            merged[column] = pd.to_numeric(merged[column], errors="raise")
+        required = ["strike", "close", "oi", "vol", "ttm"]
+        if not np.isfinite(merged[required].to_numpy(float, na_value=np.nan)).all() or (
+            merged[["oi", "vol"]] < 0
+        ).any().any():
+            raise ValueError("Incomplete or negative option inputs")
         merged = merged[(merged["ttm"] > 5.0 / 365.0) & (merged["close"] > 0) & (merged["strike"] > 0)]
+        # Choose the nearest maturity and then the contract code for equal ATM distances.
+        merged = merged.sort_values(["trade_dt", "underlying_code", "ttm", "ts_code"])
 
         # Limit dates if requested
         unique_dates = sorted(merged["trade_dt"].dropna().unique())

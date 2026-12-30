@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
-from qdata.providers.tushare_etf import match_option_underlying
+from qdata.providers.tushare_etf import TushareETFProvider, match_option_underlying
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_derived import recent
@@ -19,7 +19,8 @@ STATEMENTS = {
     "finance_indicators": "fina_indicator",
     "goodwill": "financial_balance",
 }
-OTHER = ("share_structure", "block_deal_summary", "option_stats")
+OTHER = ("share_structure", "block_deal_summary", "option_stats", "etf_option_iv_surface")
+OPTION_REBUILDS = {"option_stats_rebuild": "option_stats", "option_iv_rebuild": "etf_option_iv_surface"}
 
 
 # Equivalent source fields only. Asset impairment includes non-goodwill
@@ -92,7 +93,7 @@ def sealed_view(source, name, frame):
     return result
 
 
-def _reconciled_stats(source, start, stop):
+def _reconciled_stats(source, start, stop, *, surface=False):
     from scripts.fulla_gaps import calendar, check_reference
 
     sessions = check_reference(source, start, stop)
@@ -100,7 +101,8 @@ def _reconciled_stats(source, start, stop):
     bars = recent(source, "option_daily", start, stop)
     if bars.empty or set(parse_date_series(bars.date).dt.strftime("%Y-%m-%d")) != expected:
         raise ValueError("Missing option sessions")
-    stats = aggregate_options(read(source, "option_list"), bars)
+    info = read(source, "option_list")
+    stats = aggregate_options(info, bars)
     if stats.attrs["coverage"]["missing_by_day"] or stats.date.nunique() != sessions:
         raise ValueError("Incomplete options cannot replace published PCRs")
     grouped = stats.groupby("date")
@@ -114,7 +116,19 @@ def _reconciled_stats(source, start, stop):
             raise ValueError("Option totals changed")
     if not np.array_equal(actual.size(), grouped.contract_count.sum()):
         raise ValueError("Option contract count changed")
-    return stats
+    if not surface:
+        return stats
+    # Keep the historical surface on the same sealed contracts as PCR.
+    used = info.loc[info.ts_code.isin(bars.ts_code)].rename(columns={"underlying": "opt_code"})
+    inputs = bars.rename(columns={"date": "trade_date", "volume": "vol", "open_interest": "oi"})
+    result = TushareETFProvider.option_surface_from_bars(used, inputs)
+    keys = ["date", "underlying_code"]
+    if result.empty:
+        raise ValueError("No dated option surfaces")
+    result["date"] = parse_date_series(result.date, errors="raise")
+    if not pd.MultiIndex.from_frame(stats[keys]).difference(pd.MultiIndex.from_frame(result[keys])).empty:
+        raise ValueError("Missing option surface for a dated underlying")
+    return result
 
 
 def rebuild_view(source, name, start, stop, observed):
@@ -122,15 +136,17 @@ def rebuild_view(source, name, start, stop, observed):
     from scripts.fulla_backfill import _enrich_quarterly, _table_schema, _write_by_year
     from scripts.fulla_panels import _metadata
 
-    option = name == "option_stats_rebuild"
+    option = name in OPTION_REBUILDS
     if option:
-        name = "option_stats"
+        name = OPTION_REBUILDS[name]
     info = _metadata(source, name)
     schema = _table_schema(name)
     keys = DEFAULT_CONTRACTS.get(name).storage_key
     prior = read(source, name)
     if option:
-        fresh = _reconciled_stats(source, start, stop).assign(_source="option_daily+option_list")
+        fresh = _reconciled_stats(source, start, stop, surface=name == "etf_option_iv_surface").assign(
+            _source="option_daily+option_list"
+        )
         date_col = "date"
         combined = fresh
         if not prior.empty:
@@ -228,22 +244,6 @@ def option_stats(source, start, end):
     return sealed_view(source, "option_stats", aggregate_options(info, bars))
 
 
-def _underlying(name, exchange, code):
-    # A quoted ETF identifier is unambiguous. A contract series code is not an ETF identifier.
-    suffix = {"SSE": "SH", "SZSE": "SZ", "SH": "SH", "SZ": "SZ"}.get(exchange)
-    match = re.fullmatch(r"(?:OP)?([15]\d{5})(?:\.(SH|SZ))?", str(code).strip())
-    if match and suffix:
-        expected = "SH" if match[1].startswith("5") else "SZ"
-        if suffix != expected or (match[2] and match[2] != suffix):
-            return None
-        return f"{match[1]}.{suffix}"
-    # Several distinct products include 50ETF in their abbreviated names.
-    # Avoid treating a STAR 50 product as the generic SSE 50 ETF.
-    if "科创" in name:
-        return None
-    return match_option_underlying(name, exchange)
-
-
 def aggregate_options(info, bars):
     """Reconcile actual bars with static contract terms during their effective interval."""
     info, bars = info.copy(), bars.copy()
@@ -254,7 +254,7 @@ def aggregate_options(info, bars):
         info[col] = parse_date_series(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
     info["expiry"] = info[["delist_date", "maturity_date"]].min(axis=1)
     info["underlying_code"] = [
-        _underlying(n, x, c)
+        match_option_underlying(n, x, c)
         for n, x, c in zip(
             info.name.fillna(""),
             info.exchange.fillna(""),
@@ -325,6 +325,8 @@ def derive_more(source, name, start, end):
         return statement_view(source, name, end)
     if name == "share_structure":
         return structure(recent(source, "stock_valuation", start, end))
+    if name == "etf_option_iv_surface":
+        return sealed_view(source, name, _reconciled_stats(source, start, end, surface=True))
     if name == "option_stats":
         return option_stats(source, start, end)
     if name == "block_deal_summary":
