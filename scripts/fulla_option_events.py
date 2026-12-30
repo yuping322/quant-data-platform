@@ -100,6 +100,7 @@ def verify_exchange_totals(stats, sessions):
         return {}
     fields = ["total_volume", "call_volume", "put_volume", "open_interest"]
     rows = {}
+    mismatches = {}
     if not stats.empty:
         values = stats.loc[stats.underlying_code.str.endswith(".SZ")]
         for day, group in values.groupby(values.date.dt.strftime("%Y-%m-%d")):
@@ -108,7 +109,11 @@ def verify_exchange_totals(stats, sessions):
                 raise ValueError("Invalid exchange totals")
             data = {k[:6]: v.tolist() for k, v in counts.astype("int64").iterrows()}
             rows[day] = hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            if day in expected and rows[day] != SZSE_SESSION_DIGESTS[day] and len(mismatches) < 2:
+                # Session totals only. Never expose raw contract records.
+                mismatches[day] = {key: vals for key, vals in data.items() if key.isdigit() and len(key) == 6}
     return {
+        "szse_examples": mismatches,
         "szse_checked": len(expected),
         "szse_mismatches": [d for d in expected if rows.get(d) != SZSE_SESSION_DIGESTS[d]],
     }

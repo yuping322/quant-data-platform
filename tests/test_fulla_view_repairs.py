@@ -264,6 +264,8 @@ def test_adjusted_strike_cannot_leak_to_an_earlier_option_quote():
     bars = pd.DataFrame({"ts_code": ["C", "P"], "trade_date": DAY, "close": [0.1, 0.12], "oi": 1, "vol": 3})
     revised = pd.concat([terms, terms.assign(fetch_date=LATER, exercise_price=2.7)])
     surface = TushareETFProvider.option_surface_from_bars
+    bars["ts_code"] = bars.ts_code.astype("string[pyarrow]")
+    revised["ts_code"] = revised.ts_code.astype("string[python]")
     pd.testing.assert_frame_equal(surface(terms, bars), surface(revised, bars))
     with pytest.raises(ValueError, match="Unresolved"):
         surface(revised, bars.assign(trade_date=PERIOD))
@@ -317,5 +319,9 @@ def test_szse_session_verification_rejects_omissions_and_turnover_changes():
             "open_interest": 1,
         }
     )
-    assert verify_exchange_totals(frame, [day]) == {"szse_checked": 1, "szse_mismatches": [day]}
+    assert verify_exchange_totals(frame, [day]) == {
+        "szse_checked": 1,
+        "szse_mismatches": [day],
+        "szse_examples": {day: {"159919": [1, 1, 0, 1]}},
+    }
     assert verify_exchange_totals(frame, ["2025-06-03"]) == {}

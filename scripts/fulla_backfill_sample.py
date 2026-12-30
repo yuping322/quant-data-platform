@@ -143,6 +143,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "absent_contracts",
                                 "absent_codes",
                                 "szse_checked",
+                                "szse_examples",
                                 "szse_mismatches",
                                 "unmatched_rows",
                                 "first_observation",

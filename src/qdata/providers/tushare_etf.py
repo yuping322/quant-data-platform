@@ -551,6 +551,10 @@ class TushareETFProvider(Provider):
                 raise ValueError("Conflicting option terms on one observation day")
             quotes = daily.loc[moving].copy()
             quotes["_asof"] = parse_date_series(quotes.trade_date, errors="raise").astype("datetime64[ns]")
+            # DuckDB and Arrow can return distinct string extension dtypes.
+            # merge_asof requires the same exact key dtype on both sides.
+            for side in (quotes, dated):
+                side["ts_code"] = side.ts_code.astype("string[python]")
             aligned = pd.merge_asof(
                 quotes.sort_values("_asof"), dated.sort_values("_asof"), by="ts_code", on="_asof",
                 direction="backward",
