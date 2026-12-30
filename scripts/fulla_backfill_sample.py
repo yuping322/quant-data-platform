@@ -126,6 +126,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "rows_after",
                                 "added_rows",
                                 "missing_periods",
+                                "missing_org_rows",
                                 "missing_publication",
                                 "missing_bj_rows",
                                 "missing_other_rows",

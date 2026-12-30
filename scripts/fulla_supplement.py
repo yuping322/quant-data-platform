@@ -219,6 +219,8 @@ class Refresh:
         )
         if api == "eco_cal":
             size = 100
+        if api == "stk_surv":
+            size = 400
         for i in range(60):
             raw = self.call(api, limit=size, offset=i * size, **kwargs)
             if raw.empty:
@@ -608,11 +610,27 @@ class Refresh:
                 },
             ),
         }
+        if name == "institutional_research":
+            # Survey dates include non-trading days. A single range page can
+            # contain records only for the last day of a month.
+            visits = []
+            for day in pd.date_range(self.start, self.end):
+                raw = self.pages("stk_surv", trade_date=day.strftime("%Y%m%d"))
+                if raw.empty:
+                    continue
+                if not parse_date_series(raw.surv_date, errors="raise").eq(day).all():
+                    raise ValueError("Unexpected institutional survey date")
+                visits.append(raw)
+            data = concat(visits)
+            if data.empty:
+                return data, "stk_surv"
+            # Visitors can be personal names. Use only reported organizations.
+            frame = normalized(data, {"surv_date": "survey_date", "rece_org": "institution"})
+            valid = frame.institution.astype("string").str.strip().fillna("").ne("")
+            result = frame.loc[valid].copy()
+            result.attrs["missing_org_rows"] = int((~valid).sum())
+            return result, "stk_surv.rece_org"
         ranges = {
-            "institutional_research": (
-                "stk_surv",
-                {"surv_date": "survey_date", "fund_visitors": "institution", "rece_mode": "survey_mode"},
-            ),
             "shareholder_changes": (
                 "stk_holdertrade",
                 {
@@ -946,6 +964,9 @@ def update(
                 report.update(
                     observation_only=int(frame.ann_date.isna().sum()), observation_day=str(observed)
                 )
+            if frame.attrs.get("missing_org_rows"):
+                report["missing_org_rows"] = int(frame.attrs["missing_org_rows"])
+                report["state"] = "unverified"
             if frame.attrs.get("future_excluded"):
                 report["future_excluded"] = frame.attrs["future_excluded"]
             if name == "daily_basic" and frame.attrs.get("covered"):

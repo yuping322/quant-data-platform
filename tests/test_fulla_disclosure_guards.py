@@ -160,3 +160,27 @@ def test_observation_cap_and_exchange_and_nullable_prices(tmp_path):
     )
     assert "etf_hist" not in feed.trial_plan(["etf_share_flow"])
     assert {"etf_option_iv_surface", "share_structure", "block_deal_summary"} <= set(feed.planned("daily"))
+
+
+def test_survey_page_cap_and_non_trading_dates(tmp_path):
+    calls = []
+
+    def provider(api, *, trade_date, limit, offset):
+        assert api == "stk_surv" and limit == 400
+        calls.append((trade_date, offset))
+        count = 400 if not offset else 1
+        return pd.DataFrame(
+            {
+                "ts_code": "000001.SZ",
+                "surv_date": trade_date,
+                "fund_visitors": "participant",
+                "rece_org": [f"org{i + offset}" for i in range(count)],
+            }
+        )
+
+    frame, origin = feed.Refresh(tmp_path, date(2026, 10, 31), NEXT, 1, provider).inputs(
+        "institutional_research"
+    )
+    assert origin == "stk_surv.rece_org" and len(frame) == 802
+    assert frame.survey_date.nunique() == 2 and frame.institution.str.startswith("org").all()
+    assert calls[-1] == ("20261031", 400)
