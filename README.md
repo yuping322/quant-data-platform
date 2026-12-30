@@ -119,6 +119,8 @@ qdata --root ./data catalog-rebuild   # 从 snapshots/ 重建本地 DuckDB 索�
 - 手动运行保持 `candidate` 为空。`dry_run=true` 仅在临时目录验收。
   首次迁移使用 `prepare-fulla-v2.yml`，只有不存在活动指针时才可指定候选快照。
   `fulla-status.yml` 核对线上快照，`verify-fulla-feeds.yml` 回放主行情，`fulla-trial.yml` 验收补充源。
+  只查上游是否已出数，可给 `verify-fulla-feeds.yml` 传 `probe_session=YYYY-MM-DD`，无需下载数据湖。
+  指数日线仅探测沪深 300，两融查前一交易日，互联互通缺报单列。正式发布仍需全量验证。
   通用本地入口 `scripts/routine_update.py` 不负责 FullA 的云端更新。
 
 写命令退出码可被调度器区分：`0` 完成，`2` 部分完成，`3` 失败，`4` 用法错误。
