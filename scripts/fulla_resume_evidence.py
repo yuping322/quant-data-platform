@@ -19,6 +19,50 @@ DOCUMENTED = {
 }
 
 
+# The issuer's continuing-halt notices supersede two preliminary R flags.
+# https://paper.cnstock.com/html/2026-01/15/content_2170059.htm
+# https://star.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-01-16/688005_20260116_ZIG4.pdf
+EXTENDED = {
+    ("688005.SH", date(2026, 1, 19), "R"): {date(2026, 1, 15), date(2026, 1, 16)},
+}
+
+
+def _verify_window(source, key, live):
+    symbol, day, _ = key
+    start, opened, closed, _ = DOCUMENTED[key]
+    same = live.loc[live.symbol.eq(symbol) & live.date.between(start, day)]
+    flags = same.loc[same.suspend_type.eq("R") & same.date.lt(day)]
+    halted = set(same.loc[same.suspend_type.eq("S"), "date"])
+    if day in halted or not set(flags.date) <= (EXTENDED[key] & halted):
+        raise ValueError("Conflicting suspension observations during documented halt")
+    paths = [str(path) for path in files_for(source, "stock_daily")]
+    if not paths:
+        raise ValueError("No daily observations for resumption check")
+    with duckdb.connect() as db:
+        rows = db.execute(
+            """
+            SELECT date::DATE, round(open, 2), round(close, 2), volume > 0
+            FROM read_parquet(?, union_by_name=true, hive_partitioning=false)
+            WHERE symbol=? AND date::DATE BETWEEN ? AND ?
+            """,
+            [paths, symbol, start, day],
+        ).fetchall()
+    if rows != [(day, opened, closed, True)]:
+        raise ValueError("Published observations do not corroborate the documented resumption")
+    return flags.index
+
+
+def superseded_flags(source, live):
+    """Separate contradicted provider flags only for dated extensions with no trading."""
+    held = []
+    for key, (start, *_) in DOCUMENTED.items():
+        symbol, day, kind = key
+        scoped = live.loc[live.symbol.eq(symbol) & live.date.between(start, day)]
+        if scoped.suspend_type.eq(kind).any() or scoped.date.eq(day).any():
+            held.extend(_verify_window(source, key, live))
+    return live.loc[held]
+
+
 def corroborate(source, missing, live):
     """Require the archived event, dated external evidence and the exact published unadjusted session."""
     records, evidence = [], []
@@ -26,24 +70,8 @@ def corroborate(source, missing, live):
         if key not in DOCUMENTED:
             continue
         symbol, day, kind = key
-        start, opened, closed, notice = DOCUMENTED[key]
-        same = live.loc[live.symbol.eq(symbol) & live.date.between(start, day)]
-        if same.date.eq(day).any() or same.suspend_type.ne("S").any():
-            raise ValueError("Conflicting suspension observations during documented halt")
-        paths = [str(path) for path in files_for(source, "stock_daily")]
-        if not paths:
-            raise ValueError("No daily observations for resumption check")
-        with duckdb.connect() as db:
-            rows = db.execute(
-                """
-                SELECT date::DATE, round(open, 2), round(close, 2), volume > 0
-                FROM read_parquet(?, union_by_name=true, hive_partitioning=false)
-                WHERE symbol=? AND date::DATE BETWEEN ? AND ?
-                """,
-                [paths, symbol, start, day],
-            ).fetchall()
-        if rows != [(day, opened, closed, True)]:
-            raise ValueError("Published observations do not corroborate the documented resumption")
+        _verify_window(source, key, live)
+        notice = DOCUMENTED[key][3]
         records.append({"symbol": symbol, "date": day, "suspend_type": kind})
         evidence.append({"symbol": symbol, "date": day.isoformat(), "notice": notice, "type": kind})
     return pd.DataFrame(records), evidence

@@ -930,6 +930,7 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
     fresh = fresh.reindex(columns=list(schema))
     stage = source.parent / "_staging/backfill_20261229/stock_suspend.parquet"
     staged_rows = staged_total = recovered = 0
+    staged = fresh.iloc[:0]
     evidence = []
     if stage.is_file():
         staged = normalize(pd.read_parquet(stage))
@@ -1000,7 +1001,20 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
                 conflicts = joined[field].notna() & joined[field].ne(joined[field + "_verified"]).fillna(True)
                 if conflicts.any():
                     raise ValueError(f"stock_suspend: unverified staging {field}")
+    from scripts.fulla_resume_evidence import superseded_flags
+
+    # Reconcile the source inventory first, then separate announcements
+    # superseded by documented extensions. Archive the evidence unchanged.
+    fresh = fresh.reset_index(drop=True)
+    held = superseded_flags(source, fresh)
+    staged_held = 0
+    if not held.empty:
+        staged_held = len(staged[keys].merge(held[keys].drop_duplicates(), on=keys))
+        _quarantine_conflicts(source.parent / "disclosure_review" / name / "extended_halt", held)
+        fresh = fresh.drop(index=held.index)
     old = _legacy_events(read(source, name), schema)
+    if not held.empty and not old.empty and not old[keys].merge(held[keys], on=keys).empty:
+        raise ValueError("stock_suspend: published resumption conflicts with an extended halt")
     combined, stats = _merge_events(name, old, fresh, review_root=source.parent / "disclosure_review")
     if len(combined) < len(old):
         raise ValueError("stock_suspend: existing events lost")
@@ -1011,6 +1025,9 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
         "sessions": len(days),
         "staged_rows_verified": staged_rows,
         "staged_rows_recovered": recovered,
+        "staged_rows_held": staged_held,
+        "staged_rows_accepted": staged_rows - staged_held,
+        "superseded_resumptions": len(held),
         "documented_resumptions": evidence,
         "staged_total": staged_total,
         "table_path": table_path,

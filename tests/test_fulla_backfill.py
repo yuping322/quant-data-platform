@@ -748,3 +748,37 @@ def test_independently_documented_resumption_needs_both_archive_and_actual_trade
     result = bf.backfill_stock_suspend(source, client, day, day)
     assert result["staged_rows_verified"] == len(result["documented_resumptions"]) == 1
     assert result["non_null_pct"]["reason"] == result["non_null_pct"]["resume_date"] == 0
+
+
+def test_corroborated_halt_extensions_preserve_disputed_flags_outside_tradable_events(tmp_path):
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    (source / "daily").mkdir()
+    days = [date(2026, 1, d) for d in (14, 15, 16, 19)]
+    pd.DataFrame({"date": days, "is_trading_day": True}).to_parquet(source / "meta/trading_calendar.parquet")
+    pd.DataFrame(
+        {"symbol": ["688005.SH"], "date": days[-1], "open": 29.88, "close": 33.18, "volume": 100}
+    ).to_parquet(source / "daily/stock_daily.parquet")
+    stage = tmp_path / "_staging/backfill_20261229/stock_suspend.parquet"
+    stage.parent.mkdir(parents=True)
+    events = pd.DataFrame(
+        {"symbol": "688005.SH", "date": [*days, days[1], days[2]], "suspend_type": list("SSSRRR")}
+    )
+    events.iloc[:5].to_parquet(stage)
+    live = events.drop(index=[3])
+
+    def fetch(trade_date, **params):
+        return live.loc[live.date.map(lambda day: day.strftime("%Y%m%d")).eq(trade_date)]
+
+    client = FakeBackfillClient({"suspend_d": fetch})
+    result = bf.backfill_stock_suspend(source, client, days[0], days[-1])
+    assert result["staged_rows_verified"] == 5
+    assert result["staged_rows_accepted"] == result["rows_after"] == 4
+    assert result["staged_rows_held"] == 1 and result["superseded_resumptions"] == 2
+    review = tmp_path / "disclosure_review/stock_suspend/extended_halt"
+    assert set(pd.read_parquet(review).date) == set(days[1:3])
+    live = events
+    assert bf.backfill_stock_suspend(source, client, days[0], days[-1])["added_rows"] == 0
+    live = pd.concat([events, events.iloc[[3]].assign(suspend_type="S")])
+    with pytest.raises(ValueError, match="Conflicting suspension"):
+        bf.backfill_stock_suspend(source, client, days[0], days[-1])
