@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers.tushare import _normalize_money_flow
 from qdata.storage._parquet import write_atomic_parquet
+from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import append, files_for, read
 from scripts.fulla_optional import optional
 from scripts.fulla_snapshot import digest
@@ -116,9 +117,9 @@ def _recover_options(client, master, bars, absent):
         return bars, 0
     info = master.copy()
     for col in ("list_date", "delist_date", "maturity_date"):
-        info[col] = pd.to_datetime(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
+        info[col] = parse_date_series(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
     expiry = info[["delist_date", "maturity_date"]].min(axis=1)
-    dates = pd.to_datetime(bars.date)
+    dates = parse_date_series(bars.date, errors="raise")
     quotes = bars.loc[dates.isin(pd.to_datetime(list(absent))), ["ts_code"]].assign(day=dates)
     targets = {}
     for stamp, count in absent.items():
@@ -134,6 +135,7 @@ def _recover_options(client, master, bars, absent):
     if len(targets) > 64:
         return bars, 0
     additions = []
+    market_days = {}
     # Some date-range responses omit the final contract set. Probe the precise
     # ts_code + trade_date key separately, bounded independently of batch size.
     budget = 100
@@ -162,6 +164,17 @@ def _recover_options(client, master, bars, absent):
                 break
             budget -= 1
             raw = client.pages("opt_daily", ts_code=code, trade_date=stamp, limit=1000)
+            if raw.empty and len(code) == 11:
+                # One final independent query shape: some listings are absent
+                # only with a venue filter. Share the all-market page across codes.
+                if stamp not in market_days:
+                    if budget == 0:
+                        break
+                    budget -= 1
+                    market_days[stamp] = client.pages("opt_daily", trade_date=stamp, limit=1000)
+                market = market_days[stamp]
+                if not market.empty:
+                    raw = market.loc[market.ts_code.eq(code)]
             if raw.empty:
                 continue
             if (

@@ -142,3 +142,49 @@ def test_missing_contract_day_retry_without_venue_filter():
 
     data, count = _recover_options(SimpleNamespace(pages=pages), master, bars, {str(DAY): 1})
     assert count == 1 and data.volume.tolist() == [1, 12]
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_market_day_recovery_requires_exact_venue_and_unique_quotes(bad):
+    from scripts.fulla_views import aggregate_options
+
+    codes = ["10000001.SH", "10000002.SH", "10000003.SH"]
+    master = pd.DataFrame(
+        {
+            "ts_code": codes,
+            "exchange": "SSE",
+            "list_date": 20250331,
+            "maturity_date": 20250528,
+            "name": "300ETF",
+            "call_put": ["C", "C", "P"],
+        }
+    )
+    bars = pd.DataFrame(
+        {"ts_code": codes[:1], "date": 20250401, "volume": 1, "amount": 5, "open_interest": 2}
+    )
+    coverage = aggregate_options(master, bars).attrs["coverage"]
+    assert coverage["absent_codes"] == codes[1:]
+    calls = []
+
+    def pages(api, **kwargs):
+        if "ts_code" in kwargs:
+            return pd.DataFrame()
+        calls.append(kwargs["trade_date"])
+        return pd.DataFrame(
+            {
+                "ts_code": codes,
+                "trade_date": "20250401",
+                "exchange": "SZSE" if bad else "SSE",
+                "vol": 3,
+                "oi": 1,
+                "amount": 12,
+            }
+        )
+
+    if bad:
+        with pytest.raises(ValueError, match="Unexpected option contract day response"):
+            _recover_options(SimpleNamespace(pages=pages), master, bars, coverage["absent_bars_by_day"])
+        return
+    data, count = _recover_options(SimpleNamespace(pages=pages), master, bars, coverage["absent_bars_by_day"])
+    assert count == 2 and calls == ["20250401"] and data.volume.tolist() == [1, 3, 3]
+    assert aggregate_options(master, data).total_volume.item() == 7

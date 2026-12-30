@@ -114,7 +114,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                     "tables": [
                         {
                             k: v
-                            for k, v in item.items()
+                            for k, v in {**item.get("coverage", {}), **item}.items()
                             if k
                             in {
                                 "table",
@@ -136,6 +136,13 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "unavailable_fields",
                                 "staged_rows_verified",
                                 "recovered_rows",
+                                "absent_bars_by_day",
+                                "absent_contracts",
+                                "absent_codes",
+                                "unmatched_rows",
+                                "first_observation",
+                                "last_observation",
+                                "observed_sessions",
                                 "invalid_nav",
                                 "missing_days",
                             }

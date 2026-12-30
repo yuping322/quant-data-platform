@@ -310,6 +310,11 @@ def aggregate_options(info, bars):
         "missing_by_day": missing,
         "absent_bars_by_day": absent,
         "absent_contracts": len(absent_codes),
+        # A missing bar and a bar with no master record need different repairs.
+        # Expose only exchange identifiers, never raw provider responses.
+        "absent_codes": sorted(
+            c for c in absent_codes if isinstance(c, str) and re.fullmatch(r"[0-9]{8}\.(?:SH|SZ)", c)
+        )[:50],
         "raw_rows": len(bars),
     }
     return stats
