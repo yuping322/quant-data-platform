@@ -2,13 +2,14 @@
 
 本次核对 18 项核心库、15 项采集脚本、9 项工作流和 10 项线上数据问题。基线为 [r5 验收](qdata-delivery.md) 的 `snap_20261229193414_7fbb998bef`。下表按原编号记录改动，生产覆盖另列。代码合入、隔离试采、数据发布和自然例行分开验收。
 
-[修复提交](https://github.com/yuping322/quant-data-platform/commit/049030b) 与 [PR #5 合入](https://github.com/yuping322/quant-data-platform/pull/5) 对应同一份已验证代码，主线版本为 [0a31e46](https://github.com/yuping322/quant-data-platform/commit/0a31e46)。随后完成期权逐日对账、调研分页与财报发布恢复改造。[af9f81a 的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52699862664) 五项通过。本地 669 项测试通过，Ruff、核心库及 5 个发布脚本的类型检查、工作流语法检查通过。
+[修复提交](https://github.com/yuping322/quant-data-platform/commit/049030b) 与 [PR #5 合入](https://github.com/yuping322/quant-data-platform/pull/5) 对应同一份已验证代码，主线版本为 [0a31e46](https://github.com/yuping322/quant-data-platform/commit/0a31e46)。随后完成期权逐日对账、调研分页与财报发布恢复改造。[af9f81a 的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52699862664) 五项通过。[r6 固定版本的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52747229191) 通过。本地 672 项测试通过，Ruff、核心库及 5 个发布脚本的类型检查、工作流语法检查通过。
 
 ## 正式发布记录
 
 | 回补任务 | 新快照 | 生产读回 |
 |---|---|---|
 | [2015 年每日指标](https://github.com/yuping322/quant-data-platform/actions/runs/52682605349) | `snap_20261230082618_658797b574` | 115 张表、453 个分区、92,833,402 行。每日指标由 11,460,556 增至 12,030,866 行。244 日沪深新增 570,310 条，.BJ 仍缺 4,874 个证券日 |
+| [四张财报及五张视图](https://github.com/yuping322/quant-data-platform/actions/runs/52714524085) | `snap_20261230113807_9e552fcdb7` | 115 张表、453 个分区、92,973,564 行。九张表净增 140,162 行，同一披露可同时出现在多张表 |
 
 ## 核心库
 
@@ -99,12 +100,41 @@
 
 旧版在逐个移除兼容分片时触及 55 分钟发布上限。自动恢复步骤成功，`CURRENT` 未移动，`snap_20261230060431_e351bde236` 只作未发布候选保留。后续[批量处理](https://github.com/yuping322/quant-data-platform/commit/66c6b9d)将操作限定在已对账的分片清单内，并在恢复后复核目录。[恢复工作流](../../../.github/workflows/fulla-recover.yml)与生产写入互斥，指针变更或存在未知文件版本时停止。
 
+### 财报重新发布
+
+[重跑](https://github.com/yuping322/quant-data-platform/actions/runs/52714524085)从已补入 2015 年每日指标的快照重新计算。2026-12-30 20:13（上海时间）正式发布并读回。本次验收覆盖 1,475 个兼容分片。修订处理数和净增行数是不同指标。五张视图按源表重算，不能与源表相加估算独立公告份数。
+
+| 表 | 发布行数 | 净增 | 按标识解决的修订 | 仍隔离 |
+|---|---:|---:|---:|---:|
+| fina_indicator | 255,022 | 1,272 | 18,057 | 0 |
+| financial_balance | 232,839 | 3,345 | 9,696 | 103 |
+| financial_income | 243,054 | 6,637 | 1,286 | 902 |
+| financial_cashflow | 237,789 | 3,565 | 56,164 | 1,560 |
+| balance_detailed | 232,839 | 3,347 | — | — |
+| cashflow_detailed | 237,789 | 3,593 | — | — |
+| income_detailed | 243,054 | 6,638 | — | — |
+| finance_indicators | 255,022 | 1,675 | — | — |
+| goodwill | 219,024 | 110,090 | — | — |
+
 ## 后续核验
 
 - [旧基线换算与压实试验](https://github.com/yuping322/quant-data-platform/actions/runs/52705908252)校验了 13 张表，候选总行数不变，兼容分片从 1,490 减为 1,163。原快照缺少 2015 年每日指标，需在补齐后重做。原始 715 个分片的替换规模推动了[分卷备份及恢复校验](https://github.com/yuping322/quant-data-platform/commit/f8b8b8a)。本地 rclone 验证了 365 个原位替换、350 个旧分片退出、30 个新增及一个无关文件，从备份恢复后字节一致。
 - [事件与调研试验](https://github.com/yuping322/quant-data-platform/actions/runs/52708720420)在 59 个交易日唯一匹配了 12,723 条旧席位身份，另隔离 2,260 条。股东增减持补充 451,170 行，隔离 56 行。2025-01-02 至 2026-11-26 的 461 个调研日新增 337,064 行，一条机构名缺失。两次试验均在最后一步发现每日指标已发布，旧基线候选无法放行。
 - [审计样本与质押首轮](https://github.com/yuping322/quant-data-platform/actions/runs/52706752665)按 80 只证券试补，审计意见从 80 行增至 895 行，公告日期非空率 100%。[质押明细字段说明](https://tushare.pro/document/2?doc_id=111)规定单页最多 1,000 条。`h_total_ratio` 为股东持股占总股本比例，`p_total_ratio` 为本次质押占比。已[修复分页和字段](https://github.com/yuping322/quant-data-platform/commit/7831080)，股东持股占比写入 `holding_ratio`，不再用作公司整体质押比例。没有独立来源时 `total_pledge_ratio` 留空。历史中可识别的错配值转存供复核。
 - [12 月 30 日盘后回放](https://github.com/yuping322/quant-data-platform/actions/runs/52716465194)在北京时间 17:42 至 17:45 收到当日股票日线 5,577 行，申万行业日线尚无返回。三种模式均被阻止。新增的[主源检查](../../../.github/workflows/verify-fulla-feeds.yml)可传入 `probe_session` 直接探测接口。它只报行数及异常类别，不下载生产数据，不代替正式验收。
+- [每日指标补齐后的独立试算](https://github.com/yuping322/quant-data-platform/actions/runs/52716620754)补出 12,030,866 条普通换手率、11,991,913 个估值可见日期、288,244 组大宗收盘与溢价。估值、大宗、互联互通分别有 198、12,687、482 行单位未能独立确认。两张质押表各由 411 行增至 145,547 行。两者来自同一批数据，不能把各自隔离的 78,640 行相加。
+
+## 例行版本切换
+
+[17:52 探测](https://github.com/yuping322/quant-data-platform/actions/runs/52724905431)取得 439 条行业日线，龙虎榜仍为空。[18:18 探测](https://github.com/yuping322/quant-data-platform/actions/runs/52729095152)取得 85 条龙虎榜，15 项主源检查通过。两融使用上一交易日。未披露的北向数值保留原观测日。
+
+[全模式回放](https://github.com/yuping322/quant-data-platform/actions/runs/52731249863)以 `snap_20261230082618_658797b574` 为基线，日、周、月均无缺表或待重试项，待复核分别为 10、20、22 张表。[r6](https://github.com/yuping322/quant-data-platform/tree/routine-lake-v2-r6) 对应 `8252c994c76709a5e6a173583da01eaccab73ec1`。[4922069](https://github.com/yuping322/quant-data-platform/commit/4922069) 将生产工作流固定到该版本。回放与正式发布使用独立目录，回放不更新指针。
+
+## 停复牌的单条差异
+
+[混合批次](https://github.com/yuping322/quant-data-platform/actions/runs/52705894779)因停复牌少一个历史键而整体停止，已通过计算的期权部分也没有发布。[按类型和证券重查](https://github.com/yuping322/quant-data-platform/actions/runs/52731708828)及[单日核对](https://github.com/yuping322/quant-data-platform/actions/runs/52742679652)定位至 2026-01-19 的 `688005.SH` 复牌记录，存档 15 条、[接口](https://tushare.pro/document/2?doc_id=214)重取 14 条。
+
+[公司公告](https://pdf.dfcfw.com/pdf/H2_AN202601151817153193_1.pdf)说明 1 月 16 日继续停牌一天。[证券时报当日报道](https://www.stcn.com/article/detail/3599484.html)核实 19 日复牌，[成交报道](https://stock.10jqka.com.cn/20260120/c674158013.shtml)用于核对开盘 29.88 元、收盘 33.18 元。[补证规则](../../../scripts/fulla_resume_evidence.py)仅适用于该条存档，要求 14 至 19 日正式未复权行情仅有 19 日一条、价格吻合、成交量为正且无矛盾事件。其他缺口继续阻断发布，不能从下一条日线自行推算复牌日。
 
 ## 长期验收边界
 
