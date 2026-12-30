@@ -48,3 +48,32 @@ def test_consecutive_disclosure_views_drain_results(tmp_path):
     checks.inspect_keys({"tables": tables}, tmp_path, parts)
     for item in tables.values():
         assert item["disclosure"] == {"invalid_report": 0, "invalid_publication": 1, "reversed": 1}
+
+
+def test_option_sessions_check_calendar_and_independent_ratios(tmp_path):
+    parts, tables = {}, {}
+    data = {
+        "stock_daily": {"date": [20201231, 20210104, 20210105, 20210106, 20210107], "symbol": "X"},
+        "option_daily": {"date": [20210104, 20210105, 20210106, 20210106], "ts_code": "C", "volume": 3},
+        "option_stats": {
+            "date": [20210104, 20210105, 20210107],
+            "underlying_code": "ETF",
+            "total_volume": [3, 2, 1],
+            "put_volume": [2, 1, 1],
+            "call_volume": [1, 1, 0],
+            "pcr_volume": [2.0, 0.1, None],
+        },
+    }
+    for name, fields in data.items():
+        (tmp_path / name).mkdir()
+        pd.DataFrame(fields).to_parquet(tmp_path / name / "data.parquet")
+        tables[name] = {"fields": list(fields)}
+        parts[name] = {"all": {"path": name}}
+    checks.inspect_keys({"tables": tables}, tmp_path, parts)
+    report = tables["option_stats"]["option_days"]
+    assert report["expected"] == 4
+    assert report["bar_sessions"] == report["stat_sessions"] == 3
+    assert report["missing_stats"] == report["invalid_bars"] == ["2021-01-06"]
+    assert report["missing_bars"] == ["2021-01-07"]
+    assert report["invalid_ratios"] == report["volume_mismatch"] == ["2021-01-05"]
+    assert report["invalid_ratio_rows"] == 1

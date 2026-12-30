@@ -65,6 +65,61 @@ def _panel(db, paths):
         raise ValueError("Invalid panel keys")
 
 
+def _option_days(db, bars, stats):
+    """Compare both physical options panels against the consumer's equity sessions."""
+    db.read_parquet(bars, union_by_name=True).create_view("bars")
+    db.read_parquet(stats, union_by_name=True).create_view("stats")
+    required = {
+        "bars": {"date", "ts_code", "volume"},
+        "stats": {"date", "underlying_code", "total_volume", "put_volume", "call_volume", "pcr_volume"},
+    }
+    absent = {table: sorted(cols - set(db.table(table).columns)) for table, cols in required.items()}
+    if any(absent.values()):
+        return {"absent": absent, "issues": ["missing_option_columns"]}
+    start = f"{demand.PROFILES['short-alpha-admission'].since}-01-01"
+    rows = db.execute(
+        f"""
+        WITH calendar AS (SELECT DISTINCT d FROM reference_panel WHERE d >= ?::date),
+        raw AS (
+            SELECT {_date("date")} AS d, count(*) AS n, count(distinct ts_code) AS contracts,
+                   sum(volume) AS volume, count(*) FILTER (WHERE isfinite(volume) AND volume >= 0) AS priced
+              FROM bars GROUP BY 1
+        ), published AS (
+            SELECT {_date("date")} AS d, count(*) AS n, count(distinct underlying_code) AS labels,
+                   sum(total_volume) AS volume,
+                   count(*) FILTER (WHERE call_volume IS NULL OR put_volume IS NULL OR total_volume IS NULL
+                      OR NOT isfinite(call_volume) OR NOT isfinite(put_volume)
+                      OR call_volume < 0 OR put_volume < 0 OR call_volume+put_volume <> total_volume
+                      OR (call_volume=0 AND pcr_volume IS NOT NULL)
+                      OR (call_volume>0 AND (pcr_volume IS NULL OR NOT isfinite(pcr_volume)
+                          OR abs(pcr_volume-put_volume/nullif(call_volume,0))>1e-6))) AS invalid
+              FROM stats GROUP BY 1
+        )
+        SELECT d, raw.n, published.n, raw.n<>contracts OR raw.n<>priced,
+               published.n<>labels, raw.volume<>published.volume, invalid
+          FROM calendar LEFT JOIN raw USING(d) LEFT JOIN published USING(d) ORDER BY d
+    """,
+        [start],
+    ).fetchall()
+    checks = {
+        "missing_bars": [str(r[0]) for r in rows if r[1] is None],
+        "missing_stats": [str(r[0]) for r in rows if r[2] is None],
+        "invalid_bars": [str(r[0]) for r in rows if r[3]],
+        "invalid_stat_keys": [str(r[0]) for r in rows if r[4]],
+        "volume_mismatch": [str(r[0]) for r in rows if r[5]],
+        "invalid_ratios": [str(r[0]) for r in rows if r[6]],
+    }
+    return {
+        "since": start,
+        "expected": len(rows),
+        "bar_sessions": len(rows) - len(checks["missing_bars"]),
+        "stat_sessions": len(rows) - len(checks["missing_stats"]),
+        "invalid_ratio_rows": sum(r[6] or 0 for r in rows),
+        "issues": [k for k, v in checks.items() if v] if rows else ["no_reference_sessions"],
+        **checks,
+    }
+
+
 def inspect_keys(report, root, parts):
     def paths(name):
         return [str(root / item["path"] / "data.parquet") for item in parts[name].values()]
@@ -93,6 +148,10 @@ def inspect_keys(report, root, parts):
                 "extra": sum(r[4] for r in rows),
                 "repeated": sum(r[5] for r in rows),
             }
+        if all(parts.get(n) for n in ("stock_daily", "option_daily", "option_stats")):
+            tables["option_stats"]["option_days"] = _option_days(
+                db, paths("option_daily"), paths("option_stats")
+            )
         for name, table in tables.items():
             pair = {"report_date", "pub_date"}
             if not pair.issubset(table["fields"]) or not parts.get(name):
@@ -121,6 +180,8 @@ def baseline(root):
             table = report["tables"][name]
             if any(table.get("disclosure", {}).values()):
                 use["issues"].append("review_disclosure_dates")
+            if table.get("option_days", {}).get("issues"):
+                use["issues"].append("review_option_sessions")
             if table.get("panel", {}).get("exceptions"):
                 use["issues"].append("review_panel_history")
         consumer["review"] = {

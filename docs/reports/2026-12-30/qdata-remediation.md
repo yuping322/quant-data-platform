@@ -10,6 +10,7 @@
 |---|---|---|
 | [2015 年每日指标](https://github.com/yuping322/quant-data-platform/actions/runs/52682605349) | `snap_20261230082618_658797b574` | 115 张表、453 个分区、92,833,402 行。每日指标由 11,460,556 增至 12,030,866 行。244 日沪深新增 570,310 条，.BJ 仍缺 4,874 个证券日 |
 | [四张财报及五张视图](https://github.com/yuping322/quant-data-platform/actions/runs/52714524085) | `snap_20261230113807_9e552fcdb7` | 115 张表、453 个分区、92,973,564 行。九张表净增 140,162 行，同一披露可同时出现在多张表 |
+| [期权及事件等八组](https://github.com/yuping322/quant-data-platform/actions/runs/52732378612) | `snap_20261230134432_ca788de346` | 115 张表、486 个分区、94,137,393 行，较上一批净增 1,163,829 行。正式数据只统计实际写入的行 |
 
 ## 核心库
 
@@ -94,6 +95,21 @@
 
 [深交所日统计](https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=ysprdzb&TABKEY=tab1&txtQueryDate=2025-03-31)覆盖 39 日、4 个标的，共 156 组。持仓合计口径有差异。`open_interest` 保留合约级来源之和，`exchange_open_interest` 与 `exchange_oi_source` 单列交易所数值和来源。两者不得混用。私有核对文件 SHA-256 为 `667069fa93df12e81d574e42653e501735ec05f73a652b018f3580218787e39a`，下载不可用时必须先核对摘要及日期范围。校验逻辑见[合约事件与对账](../../../scripts/fulla_option_events.py)。
 
+### 八组发布结果
+
+[正式批次](https://github.com/yuping322/quant-data-platform/actions/runs/52732378612)使用 [d3d64c1](https://github.com/yuping322/quant-data-platform/commit/d3d64c1) 重新读取财报补录后的基线。2026-12-30 22:24 前完成指针切换和复核。共 1,506 个兼容分片。
+
+| 表与取数区间 | 发布后 | 核验结果 |
+|---|---:|---|
+| option_daily，2025-03-31 至 05-28 | 1,260,570 | 新增 43,370 行。39 日期权逐日检查，无未识别合约、缺失行情或成交量额不符 |
+| option_stats，上述区间及 2026-11-27 至 12-29 | 10,183 | 缺口新增 351 个标的日，后一区间重算 186 键、增加 21 键 |
+| etf_option_iv_surface，2026-12-29 | 185 | 新增 9 个标的，更早的历史行权价证据仍不足 |
+| equity_pledge 与 stock_pledge_detail，2015 年起 | 各 145,547 | 同源两张表各新增 145,136 行。各隔离 78,640 行，同一批冲突不能重复计数 |
+| dragon_tiger_detail，2026 年 10 月起 | 46,235 | 新增 32,426 行。确认 12,723 条旧席位身份，隔离 2,260 行 |
+| shareholder_changes，2015 年起 | 452,328 | 新增 451,206 行，隔离 56 行 |
+| institutional_research，2025 年至 2026-11-26 | 337,429 | 新增 337,064 行，覆盖 461 个观测日。1 条缺机构名 |
+| 黄金、汇率、国债，2015 年至 2026-11-26 | 2,913、3,070、3,193 | 三表分别增加 2,891、3,048、3,171 行，保留各市场自身的观测日期 |
+
 ## 财报首轮发布恢复
 
 [首轮财报任务](https://github.com/yuping322/quant-data-platform/actions/runs/52681974954)完成 2015—2026 年的计算、快照复建和离线读回。四张源表分别试增 1,272 条财务指标、3,345 条资产负债、6,637 条利润、3,565 条现金流记录。五张衍生表一同重建。财务指标的 `roe_waa`、`dt_eps`、`profit_dedt`、`ocf_to_profit` 非空比例分别为 94.77%、93.40%、96.52%、82.01%。2,565 行同日歧义记录单独隔离。
@@ -135,6 +151,10 @@
 [混合批次](https://github.com/yuping322/quant-data-platform/actions/runs/52705894779)因停复牌少一个历史键而整体停止，已通过计算的期权部分也没有发布。[按类型和证券重查](https://github.com/yuping322/quant-data-platform/actions/runs/52731708828)及[单日核对](https://github.com/yuping322/quant-data-platform/actions/runs/52742679652)定位至 2026-01-19 的 `688005.SH` 复牌记录，存档 15 条、[接口](https://tushare.pro/document/2?doc_id=214)重取 14 条。
 
 [公司公告](https://pdf.dfcfw.com/pdf/H2_AN202601151817153193_1.pdf)说明 1 月 16 日继续停牌一天。[证券时报当日报道](https://www.stcn.com/article/detail/3599484.html)核实 19 日复牌，[成交报道](https://stock.10jqka.com.cn/20260120/c674158013.shtml)用于核对开盘 29.88 元、收盘 33.18 元。[补证规则](../../../scripts/fulla_resume_evidence.py)仅适用于该条存档，要求 14 至 19 日正式未复权行情仅有 19 日一条、价格吻合、成交量为正且无矛盾事件。其他缺口继续阻断发布，不能从下一条日线自行推算复牌日。
+
+[整段复查](https://github.com/yuping322/quant-data-platform/actions/runs/52757340063)发现 15、16 日重取均有停牌和复牌两种标记，存档中仅 15 日有两种。[15 日公告](https://paper.cnstock.com/html/2026-01/15/content_2170059.htm)和[16 日公告](https://star.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-01-16/688005_20260116_ZIG4.pdf)确认继续停牌。[97f8ad8](https://github.com/yuping322/quant-data-platform/commit/97f8ad8)将这两条与公告及实际交易矛盾的复牌记录隔离。业务键对账总数与可用行数分开报告。
+
+[全量预演](https://github.com/yuping322/quant-data-platform/actions/runs/52758252237)对账 337,439 个存档键，接收 337,438 个，隔离一条。计入重取的其他记录后，停复牌试算为 337,457 行。逐股审计意见为 56,254 行，公告日和意见类型均完整。计算期间八组回补切换了快照，因此旧基线候选被拒绝，未发布。
 
 ## 长期验收边界
 
