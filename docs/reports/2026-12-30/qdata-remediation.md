@@ -4,6 +4,8 @@
 
 [修复提交](https://github.com/yuping322/quant-data-platform/commit/049030b) 与 [PR #5 合入](https://github.com/yuping322/quant-data-platform/pull/5) 对应同一份已验证代码，主线版本为 [0a31e46](https://github.com/yuping322/quant-data-platform/commit/0a31e46)。随后完成期权逐日对账、调研分页与财报发布恢复改造。[af9f81a 的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52699862664) 五项通过。[r6 固定版本的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52747229191) 通过。本地 672 项测试通过，Ruff、核心库及 5 个发布脚本的类型检查、工作流语法检查通过。
 
+后续结果请查看[12 月 31 日生产验收](../2026-12-31/qdata-operations.md)。
+
 ## 正式发布记录
 
 | 回补任务 | 新快照 | 生产读回 |
