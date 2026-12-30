@@ -360,3 +360,11 @@ def test_position_aggregate_keeps_contract_sum_and_checks_each_volume(monkeypatc
     assert stats.open_interest.eq(32).all() and stats.exchange_open_interest.eq(30).all()
     assert stats.exchange_oi_source.eq("tushare.opt_mkt_d").all()
     assert events.verify_exchange_totals(stats.assign(put_volume=3), [day])["szse_mismatches"] == [day]
+
+
+def test_market_position_archive_rejects_altered_daily_proof(monkeypatch):
+    from scripts import fulla_option_events as events
+
+    monkeypatch.setattr(events.subprocess, "check_output", lambda *args, **kwargs: b"{}")
+    with pytest.raises(ValueError, match="integrity"):
+        events.archived_positions("test:lake", ["2025-03-31"])

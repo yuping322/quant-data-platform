@@ -569,6 +569,9 @@ class TushareETFProvider(Provider):
         merged["close"] = pd.to_numeric(merged["close"], errors="coerce")
         for column in ("oi", "vol"):
             merged[column] = pd.to_numeric(merged[column], errors="raise")
+        # Untraded options need not have an observed close. Do not synthesize
+        # a price from settlement, or discard a traded quote with no close.
+        merged = merged.loc[~(merged.close.isna() & merged.vol.eq(0))].copy()
         required = ["strike", "close", "oi", "vol", "ttm"]
         if not np.isfinite(merged[required].to_numpy(float, na_value=np.nan)).all() or (
             merged[["oi", "vol"]] < 0
