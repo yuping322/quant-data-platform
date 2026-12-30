@@ -405,3 +405,47 @@ def test_manual_recovery_is_serialized_and_never_promotes_a_snapshot():
     shell = workflow["jobs"]["recover"]["steps"][-1]["run"]
     assert "scripts.fulla_release restore" in shell and "copyto" not in shell
     assert "expected != actual" in shell and "release.check_base" in shell
+
+
+def test_bundled_retirement_and_restore(prepared, monkeypatch):
+    root, lake, archive, temp, report = prepared
+    monkeypatch.setattr(release, "BUNDLE_THRESHOLD", 2)
+    monkeypatch.setattr(release, "BUNDLE_BYTES", 1)
+    shutil.copytree(lake / "market_data", temp / "initial-market-data")
+    release.stage(root, lake, archive, temp, report=report)
+    assert tree(lake / "market_data") == TARGET
+    assert len(list(archive.glob("shards-*.zip"))) == 2
+    assert not (archive / "market_data").exists()
+    release.restore(lake, archive, temp)
+    assert tree(lake / "market_data") == ORIGINAL
+
+
+@pytest.mark.parametrize("problem", ["remote", "local", "missing", "unknown", "corrupt", "duplicate"])
+def test_bundle_faults_never_write_unverified_bytes(prepared, monkeypatch, problem):
+    root, lake, archive, temp, report = prepared
+    monkeypatch.setattr(release, "BUNDLE_THRESHOLD", 2)
+    saved = temp / "initial-market-data"
+    shutil.copytree(lake / "market_data", saved)
+    if problem in {"remote", "local"}:
+        base = saved if problem == "local" else lake / "market_data"
+        (base / LEGACY).write_bytes(b"unexpected")
+        before = tree(lake / "market_data")
+        with pytest.raises(ValueError):
+            release.stage(root, lake, archive, temp, report=report)
+        assert tree(lake / "market_data") == before
+        return
+    release.stage(root, lake, archive, temp, report=report)
+    with release.ZipFile(archive / "shards-00001.zip", "w") as bundle:
+        for key, value in ORIGINAL.items():
+            if problem == "missing" and key == LEGACY:
+                continue
+            bundle.writestr(key, b"wrong" if problem == "corrupt" else value)
+        if problem == "unknown":
+            bundle.writestr("../surprise", b"external")
+    if problem == "duplicate":
+        with release.ZipFile(archive / "shards-00002.zip", "w") as bundle:
+            bundle.writestr(LEGACY, ORIGINAL[LEGACY])
+    with pytest.raises(ValueError):
+        release.restore(lake, archive, temp)
+    assert tree(lake / "market_data") == TARGET
+    assert not (temp / "surprise").exists()

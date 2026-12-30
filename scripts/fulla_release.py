@@ -13,10 +13,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZIP_STORED, ZipFile
 from zoneinfo import ZoneInfo
 
 SID = re.compile(r"snap_[0-9]{14}_[0-9a-f]{10}")
@@ -280,6 +282,64 @@ def check_files(folder, expected):
             raise ValueError(f"Shard digest mismatch for {path}")
 
 
+BUNDLE_THRESHOLD = 64
+BUNDLE_BYTES = 128 * 1024 * 1024
+
+
+def pack_backup(source, backup, expected):
+    """Store only old files named by the journal. Split at shard boundaries."""
+    root = source.resolve()
+    for name in expected:
+        path = source / name
+        if not SHARD.fullmatch(name) or path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError("Invalid backup shard")
+    check_files(source, expected)
+    names = iter(sorted(expected))
+    count = 0
+    while name := next(names, None):
+        count += 1
+        size = 0
+        with ZipFile(backup / f"shards-{count:05}.zip", "x", compression=ZIP_STORED) as bundle:
+            while name:
+                path = source / name
+                bundle.write(path, name)
+                size += path.stat().st_size
+                if size >= BUNDLE_BYTES:
+                    break
+                name = next(names, None)
+    print(f"Packed {len(expected)} verified original shards into {count} bundles", flush=True)
+
+
+def verify_bundles(backup, expected, *, extract=False):
+    """Accept exactly one uncompressed member per original, never a ZIP-supplied path outside the journal."""
+    bundles = sorted(backup.glob("shards-*.zip"))
+    if not bundles:
+        return
+    remaining = dict(expected)
+    folder = backup / "market_data"
+    if folder.exists():
+        raise ValueError("Mixed backup formats")
+    for path in bundles:
+        with ZipFile(path) as archive:
+            for member in archive.infolist():
+                name = member.filename
+                if name not in remaining or not SHARD.fullmatch(name) or member.compress_type != ZIP_STORED:
+                    raise ValueError("Unexpected backup member")
+                checksum = hashlib.sha256()
+                with archive.open(member) as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        checksum.update(chunk)
+                if checksum.hexdigest() != remaining.pop(name):
+                    raise ValueError("Backup shard digest mismatch")
+                if extract:
+                    dest = folder / name
+                    dest.parent.mkdir(exist_ok=True, parents=True)
+                    with archive.open(member) as src, dest.open("xb") as out:
+                        shutil.copyfileobj(src, out)
+    if remaining:
+        raise ValueError("Incomplete backup bundle")
+
+
 def check_base(lake, pointer, receipt):
     if remote("cat", f"{lake}/{POINTER}") != pointer:
         raise ValueError("Production baseline changed")
@@ -330,9 +390,18 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
     (backup / "previous.json").write_bytes(before)
     (backup / "candidate.json").write_bytes((root / RECEIPT).read_bytes())
     (backup / "pointer").write_bytes(pointer)
-    if replaced:
+    originals = temp / "initial-market-data"
+    expected = {k: old[k] for k in replaced}
+    if len(replaced) >= BUNDLE_THRESHOLD and originals.is_dir():
+        # These hard links reference the original verified download. The
+        # source SHA guard catches accidental writes through a link, and
+        # the remote check catches changes after the download.
+        pack_backup(originals, backup, expected)
+        verify_bundles(backup, expected)
+        remote("check", originals, data, "--fast-list", "--one-way", "--checkers", "8")
+    elif replaced:
         copy_files(data, backup / "market_data", replaced)
-        check_files(backup / "market_data", {k: old[k] for k in replaced})
+        check_files(backup / "market_data", expected)
     remote("copy", backup, archive, "--immutable", "--checksum")
     remote("check", backup, archive, "--download")
     check_base(lake, pointer, before)
@@ -381,6 +450,7 @@ def restore(lake, archive, temp):
         raise ValueError("Recovery pointer mismatch")
     data = f"{lake}/market_data"
     replaced = {k: v for k, v in old.items() if new.get(k) != v}
+    verify_bundles(backup, replaced, extract=True)
     check_files(backup / "market_data", replaced)
     present = set(remote("lsf", data, "-R", "--files-only", "--fast-list").decode().splitlines())
     # Never overwrite or delete bytes belonging to a third party.

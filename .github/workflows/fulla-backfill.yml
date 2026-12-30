@@ -247,6 +247,9 @@ jobs:
           )
           if [ -n "${END_YEAR}" ]; then args+=(--end-year "$END_YEAR"); fi
           if [[ "$REQUIRE_SH_SZ" == true ]]; then args+=(--require-sh-sz); fi
+          if [[ "${{ inputs.dry_run }}" == false ]]; then
+            cp -al "$LOCAL_LAKE_DIR/market_data" "$RUNNER_TEMP/initial-market-data"
+          fi
           python -u -m scripts.fulla_backfill "${args[@]}"
 
       - name: Preserve only completed private checkpoint pages, including after interrupted work
