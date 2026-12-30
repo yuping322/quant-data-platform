@@ -929,17 +929,62 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
     # Never invent a reason or infer a resume date from the next quote.
     fresh = fresh.reindex(columns=list(schema))
     stage = source.parent / "_staging/backfill_20261229/stock_suspend.parquet"
-    staged_rows = staged_total = 0
+    staged_rows = staged_total = recovered = 0
     if stage.is_file():
         staged = normalize(pd.read_parquet(stage))
         staged_total = len(staged)
         staged = staged.loc[staged.date.between(start, stop)]
         staged_rows = len(staged)
-        if (
-            staged.duplicated(keys).any()
-            or not pd.MultiIndex.from_frame(staged[keys]).isin(pd.MultiIndex.from_frame(fresh[keys])).all()
-        ):
-            raise ValueError("stock_suspend: staging keys not verified by source")
+        if staged.duplicated(keys).any():
+            raise ValueError("stock_suspend: duplicate staging keys")
+
+        def unmatched():
+            known = pd.MultiIndex.from_frame(fresh[keys])
+            return staged.loc[~pd.MultiIndex.from_frame(staged[keys]).isin(known), keys]
+
+        # Empty pages can be genuine. Retry only discrepancies, with a
+        # different server-side selection than the original whole-market call.
+        missing = unmatched()
+        for by_symbol in (False, True):
+            if missing.empty:
+                break
+            if len(missing) > 5000 or missing.date.nunique() > 100:
+                break
+            print(f"Checking {len(missing)} suspension keys over {missing.date.nunique()} days", flush=True)
+            confirmed = []
+            for (day, kind), group in missing.groupby(["date", "suspend_type"]):
+                if day.isoformat() not in days:
+                    raise ValueError("stock_suspend: staging keys outside trading calendar")
+                codes = sorted(group.symbol.unique())
+                selections = [codes[i : i + 40] for i in range(0, len(codes), 40)] if by_symbol else [None]
+                for selected in selections:
+                    params = {"ts_code": ",".join(selected)} if selected else {}
+                    raw = client.pages(
+                        "suspend_d", trade_date=day.strftime("%Y%m%d"), suspend_type=kind,
+                        limit=500, **params,
+                    )
+                    if raw.empty:
+                        continue
+                    part = normalize(raw)
+                    if not part.date.eq(day).all():
+                        raise ValueError("stock_suspend: unexpected retry date")
+                    # A provider may ignore filters. Only use exact matching
+                    # source observations, never values from the staging file.
+                    part = part.loc[part.suspend_type.eq(kind) & part.symbol.isin(selected or codes)]
+                    if not part.empty:
+                        confirmed.append(part)
+            if confirmed:
+                fresh = pd.concat([fresh, *confirmed], ignore_index=True).drop_duplicates()
+            remaining = unmatched()
+            recovered += len(missing) - len(remaining)
+            missing = remaining
+        if not missing.empty:
+            where = _quarantine_conflicts(source.parent / "disclosure_review" / name, missing)
+            raise ValueError(
+                f"stock_suspend: staging keys not verified by source: {len(missing)} "
+                f"over {missing.date.nunique()} sessions ({missing.date.min()} to {missing.date.max()}); "
+                f"private review {where}"
+            )
         # Do not import additional claims that cannot be confirmed independently.
         joined = staged.merge(fresh, on=keys, how="left", suffixes=("", "_verified"))
         for field in ("reason", "resume_date"):
@@ -957,6 +1002,7 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
         "status": "conflict" if any(stats.values()) else ("empty" if fresh.empty else "ok"),
         "sessions": len(days),
         "staged_rows_verified": staged_rows,
+        "staged_rows_recovered": recovered,
         "staged_total": staged_total,
         "table_path": table_path,
         "rows_before": len(old),

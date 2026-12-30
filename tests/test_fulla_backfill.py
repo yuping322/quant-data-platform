@@ -679,3 +679,28 @@ def test_only_legacy_detail_holding_ratio_is_moved_out_of_issuer_pledge_field(tm
     assert out.loc["X", "holding_ratio"] == out.loc["X", "legacy_unverified_total_pledge_ratio"] == 0.4
     assert out.loc["X", "holding_shares"] == 30000
     assert out.loc["Y", "total_pledge_ratio"] == 0.4
+
+
+def test_suspension_retry_uses_only_exact_provider_matches(tmp_path):
+    day = date(2015, 1, 5)
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    pd.DataFrame({"date": [day], "is_trading_day": [True]}).to_parquet(
+        source / "meta/trading_calendar.parquet"
+    )
+    staged = tmp_path / "_staging/backfill_20261229/stock_suspend.parquet"
+    staged.parent.mkdir(parents=True)
+    raw = pd.DataFrame({"ts_code": "000001.SZ", "trade_date": "20150105", "suspend_type": ["S", "R"]})
+    raw.to_parquet(staged)
+
+    def fetch(**params):
+        if "ts_code" not in params:
+            return raw.iloc[:1]
+        assert params["suspend_type"] == "R" and params["ts_code"] == "000001.SZ"
+        return pd.concat([raw, raw.assign(ts_code="000002.SZ")], ignore_index=True)
+
+    client = FakeBackfillClient({"suspend_d": fetch})
+    report = bf.backfill_stock_suspend(source, client, day, day)
+    assert report["staged_rows_recovered"] == 1
+    assert report["staged_rows_verified"] == report["rows_after"] == 2
+    assert set(cov.read(source, "stock_suspend").symbol) == {"000001.SZ"}
