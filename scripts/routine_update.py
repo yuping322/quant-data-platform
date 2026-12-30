@@ -161,6 +161,7 @@ def run_ingestion(
         ProviderRegistry,
         default_bindings,
         register_free_providers,
+        register_tushare_etf_provider,
         register_tushare_provider,
     )
 
@@ -185,6 +186,7 @@ def run_ingestion(
 
     registry = ProviderRegistry()
     if source in ("tushare", "all"):
+        register_tushare_etf_provider(registry)
         register_tushare_provider(registry, pro_api=pro_api)
     if source in ("free", "all"):
         register_free_providers(registry)

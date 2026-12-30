@@ -36,7 +36,7 @@ def test_financial_freshness_uses_latest_visible_disclosure(tmp_path, offset):
 @pytest.mark.parametrize(("change", "state"), [("name", "ok"), ("list_date", "blocked")])
 def test_audit_only_tolerates_cosmetic_stock_conflicts(tmp_path, change, state):
     prior = pd.DataFrame({
-        "symbol": ["600000.SH"], "fetch_date": NOW, "list_date": date(2000, 1, 1), "name": "old",
+        "symbol": ["600000"], "fetch_date": NOW, "list_date": date(2000, 1, 1), "name": "old",
     })
     cov.append(tmp_path, "stock_info", prior, "test")
 
@@ -46,10 +46,12 @@ def test_audit_only_tolerates_cosmetic_stock_conflicts(tmp_path, change, state):
                 return pd.DataFrame()
             return pd.DataFrame({
                 "ts_code": [f"{600000+i}.SH" for i in range(4000)],
+                "symbol": [str(600000+i) for i in range(4000)],
                 "name": "new" if change == "name" else "old",
                 "list_date": "20010101" if change == "list_date" else "20000101",
             })
         assert api == "fina_audit"
+        assert params["ts_code"].endswith(".SH")
         return pd.DataFrame({
             "ts_code": [params["ts_code"]], "ann_date": ["20260420"], "end_date": ["20251231"],
             "audit_result": ["standard"],

@@ -31,6 +31,7 @@ from .registry import (
     legacy_bindings,
     register_etf_macro_providers,
     register_free_providers,
+    register_tushare_etf_provider,
     register_tushare_provider,
 )
 from .sina import (
@@ -114,5 +115,6 @@ __all__ = [
     "merge_sources",
     "register_etf_macro_providers",
     "register_free_providers",
+    "register_tushare_etf_provider",
     "register_tushare_provider",
 ]

@@ -1,6 +1,6 @@
 """Pure-HTTP Tushare Pro provider for ETF orthogonal, macro, and daily datasets.
 
-Zero ``tushare`` SDK dependency: talks directly to ``https://api.tushare.pro`` via
+Zero ``tushare`` SDK dependency: talks directly to ``https://api.waditu.com/dataapi`` via
 JSON POST so the read path and light environments remain SDK-free.
 
 Serves:
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import time
 from collections.abc import Callable
@@ -33,8 +32,9 @@ from qdata.time_utils import parse_date_series, shanghai_today
 from ._free_utils import DEFAULT_USER_AGENT, normalize_cn_symbol, resolve_instruments
 from ._paging import collect_pages
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
+from .tushare import DEFAULT_HTTP_URL, _resolve_token
 
-TUSHARE_API_URL = "https://api.tushare.pro"
+TUSHARE_API_URL = DEFAULT_HTTP_URL
 
 TUSHARE_ETF_SHARE_FLOW_BINDING = ProviderBinding(
     source_id="tushare.fund_share.etf_share_flow",
@@ -210,7 +210,7 @@ class TushareHTTPClient:
         max_retries: int = 3,
         http_post: Callable[[str, dict[str, Any]], tuple[int, bytes]] | None = None,
     ) -> None:
-        self.token = (token or os.environ.get("TUSHARE_TOKEN", "")).strip()
+        self.token = _resolve_token(token)
         self.api_url = api_url
         self.timeout = timeout
         self.pause = pause
@@ -234,7 +234,10 @@ class TushareHTTPClient:
         body = self._post_with_retry(payload)
         code = body.get("code", 0)
         if code != 0:
-            raise RuntimeError(f"Tushare API error ({api_name}): code={code} msg={body.get('msg')}")
+            message = str(body.get("msg"))
+            if self.token:
+                message = message.replace(self.token, "***")
+            raise RuntimeError(f"Tushare API error ({api_name}): code={code} msg={message}")
         data = body.get("data") or {}
         cols = data.get("fields") or []
         items = data.get("items") or []

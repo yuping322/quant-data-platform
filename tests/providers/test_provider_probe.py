@@ -1,0 +1,112 @@
+from datetime import date
+from types import SimpleNamespace
+
+import pandas as pd
+import requests
+
+from qdata.providers import (
+    ProviderRegistry,
+    ProviderRequest,
+    ProviderResponse,
+    TushareHTTPClient,
+    default_bindings,
+    register_free_providers,
+    register_tushare_etf_provider,
+    register_tushare_provider,
+)
+from scripts.provider_probe import check, sample
+
+DAY = date(2026, 12, 29)
+
+
+def test_every_declared_source_has_matching_native_endpoint():
+    registry = ProviderRegistry()
+    bindings = (
+        register_free_providers(registry)
+        + register_tushare_provider(registry)
+        + register_tushare_etf_provider(registry)
+    )
+    endpoints = {(b.dataset, b.source_id): b.endpoint for b in bindings}
+    for spec in default_bindings():
+        assert spec.source_id in registry
+        assert endpoints[spec.dataset, spec.source_id] == spec.endpoint
+
+
+def test_registered_fx_sources_are_independent(monkeypatch):
+    import sys
+
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(currency_boc_safe=pd.DataFrame))
+    calls = []
+
+    def fetch(url, params, **kwargs):
+        calls.append(params)
+        if len(calls) == 1:
+            raise requests.Timeout
+        return SimpleNamespace(
+            status_code=200,
+            content=b"observation_date,DEXCHUS\n2026-12-29,7.1",
+            raise_for_status=lambda: None,
+        )
+
+    monkeypatch.setattr(requests, "get", fetch)
+    req = ProviderRequest("currency_exchange_rate", start=DAY, end=DAY)
+    assert registry.get("akshare.safe.currency_exchange_rate").fetch(req).error
+    assert not calls
+    result = registry.get("fred.csv.currency_exchange_rate").fetch(req)
+    assert result.data["_source"].item() == "fred.csv.currency_exchange_rate"
+    assert calls == [{"cosd": DAY.isoformat(), "coed": DAY.isoformat()}] * 2
+
+
+def test_akshare_market_normalizes_units_and_verifies_only_open_dates(monkeypatch):
+    import sys
+
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+
+    def prices(**kwargs):
+        assert kwargs["adjust"] == "" and kwargs["symbol"] == "600519"
+        return pd.DataFrame({"日期": [DAY], "收盘": [99.0], "成交量": [9], "成交额": [89100]})
+
+    monkeypatch.setitem(
+        sys.modules,
+        "akshare",
+        SimpleNamespace(
+            stock_zh_a_hist=prices,
+            tool_trade_date_hist_sina=lambda: pd.DataFrame({"trade_date": ["2026-12-28", DAY.isoformat()]}),
+        ),
+    )
+    provider = registry.get("akshare.eastmoney.stock_zh_a_hist")
+    frame = provider.fetch(ProviderRequest("stock_daily", ("600519.SH",), DAY, DAY)).data
+    assert frame.volume.item() == 900 and frame.amount.item() == 89100
+    assert frame.symbol.item() == "600519.SH" and frame.adjust.item() == "none"
+    calendar = registry.get("akshare.sse.tool_trade_date_hist_sina")
+    days = calendar.fetch(ProviderRequest("trading_calendar", start=DAY, end=DAY)).data
+    assert days.date.tolist() == [DAY.isoformat()] and days.is_trading_day.all()
+
+
+def test_probe_never_prints_errors_and_checks_pit_key(monkeypatch):
+    registry = ProviderRegistry()
+    binding = next(b for b in register_tushare_provider(registry) if b.dataset == "stock_valuation")
+    provider = registry.get(binding.source_id)
+    req = sample(binding, DAY, DAY)
+    monkeypatch.setattr(provider, "fetch", lambda r: ProviderResponse(error="private"))
+    assert check(registry, binding, req) == {"status": "fetch_failed"}
+    frame = pd.DataFrame({"symbol": ["600519.SH"], "date": [DAY]})
+    monkeypatch.setattr(provider, "fetch", lambda r: ProviderResponse(data=frame))
+    assert check(registry, binding, req)["missing_keys"] == ["pub_date"]
+    frame["pub_date"] = DAY
+    assert check(registry, binding, req)["status"] == "ok"
+
+
+def test_http_provider_uses_same_token_resolution_and_redacts_errors(monkeypatch):
+    import pytest
+
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    monkeypatch.setenv("QDATA_TUSHARE_TOKEN", "dummy-secret")
+    client = TushareHTTPClient(http_post=lambda url, data: (200, b'{"code":1,"msg":"dummy-secret"}'))
+    assert client.token == "dummy-secret"
+    with pytest.raises(RuntimeError) as exc:
+        client.query("fund_share")
+    assert "dummy-secret" not in str(exc.value)

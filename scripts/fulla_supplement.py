@@ -398,7 +398,8 @@ class Refresh:
                 r"\d{6}\.(?:SH|SZ|BJ)", na=False
             ).all():
                 raise ValueError("invalid active listings")
-            self.active_listings = data.rename(columns={"ts_code": "symbol"})
+            # stock_basic can also carry a bare six-digit "symbol".
+            self.active_listings = data[["ts_code"]].rename(columns={"ts_code": "symbol"})
             data = concat(
                 [data, self.pages("stock_basic", list_status="D"), self.pages("stock_basic", list_status="P")]
             )

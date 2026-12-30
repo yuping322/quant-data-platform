@@ -1,0 +1,84 @@
+"""Optional AkShare market data. Import the SDK only during a fetch."""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from ._free_utils import normalize_cn_symbol, normalize_iso_date, resolve_instruments
+from .spi import ProviderBinding, ProviderRequest, ProviderResponse
+
+
+class AkShareMarketProvider:
+    def capabilities(self) -> tuple[ProviderBinding, ...]:
+        from .registry import default_bindings
+
+        return tuple(
+            b
+            for b in default_bindings()
+            if b.source_id
+            in (
+                "akshare.eastmoney.stock_zh_a_hist",
+                "akshare.sse.tool_trade_date_hist_sina",
+            )
+        )
+
+    def fetch(self, request: ProviderRequest) -> ProviderResponse:
+        start = normalize_iso_date(request.start)
+        end = normalize_iso_date(request.end)
+        if not start or not end or start > end:
+            return ProviderResponse(error="A valid date range is required")
+        try:
+            import akshare as ak
+
+            if request.dataset == "trading_calendar":
+                # This verification source lists open dates only.
+                days = pd.to_datetime(ak.tool_trade_date_hist_sina()["trade_date"]).dt.strftime("%Y-%m-%d")
+                frame = pd.DataFrame(
+                    {"date": days[days.between(start, end)], "is_trading_day": True, "fetch_date": end}
+                )
+                return ProviderResponse(data=frame)
+            if request.dataset != "stock_daily":
+                return ProviderResponse(error="Unsupported AkShare market dataset")
+            symbols = resolve_instruments(request.instruments, request.parameters, ())
+            if not symbols:
+                return ProviderResponse(error="stock_zh_a_hist requires instruments")
+            frames = []
+            for symbol in symbols:
+                code, full, _ = normalize_cn_symbol(symbol)
+                raw = ak.stock_zh_a_hist(
+                    symbol=code,
+                    period="daily",
+                    adjust="",
+                    start_date=start.replace("-", ""),
+                    end_date=end.replace("-", ""),
+                )
+                if raw.empty:
+                    continue
+                if "股票代码" in raw and not raw["股票代码"].astype(str).str.zfill(6).eq(code).all():
+                    raise ValueError("stock_zh_a_hist returned an unexpected security")
+                frame = pd.DataFrame(
+                    {
+                        "date": pd.to_datetime(raw["日期"]).dt.strftime("%Y-%m-%d"),
+                        "symbol": full,
+                        "adjust": "none",
+                    }
+                )
+                for source, target in (
+                    ("开盘", "open"),
+                    ("最高", "high"),
+                    ("最低", "low"),
+                    ("收盘", "close"),
+                    ("成交额", "amount"),
+                    ("涨跌额", "change"),
+                    ("涨跌幅", "change_pct"),
+                    ("振幅", "amplitude"),
+                ):
+                    if source in raw:
+                        frame[target] = pd.to_numeric(raw[source], errors="raise")
+                frame["volume"] = pd.to_numeric(raw["成交量"], errors="raise") * 100
+                frames.append(frame[frame.date.between(start, end)])
+            return ProviderResponse(data=pd.concat(frames, ignore_index=True) if frames else pd.DataFrame())
+        except ImportError:
+            return ProviderResponse(error="Install quant-data-platform[akshare] for AkShare market data")
+        except Exception as exc:
+            return ProviderResponse(error=f"AkShare market data failed: {exc}")

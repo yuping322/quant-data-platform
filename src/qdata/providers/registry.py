@@ -58,7 +58,7 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
         "source_id": "tushare.income",
         "provider_family": "tushare",
         "upstream": "tushare",
-        "endpoint": "income",
+        "endpoint": "income_vip",
         "role": "authoritative",
         "priority": 10,
     },
@@ -67,7 +67,7 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
         "source_id": "tushare.balancesheet",
         "provider_family": "tushare",
         "upstream": "tushare",
-        "endpoint": "balancesheet",
+        "endpoint": "balancesheet_vip",
         "role": "authoritative",
         "priority": 10,
     },
@@ -76,7 +76,7 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
         "source_id": "tushare.cashflow",
         "provider_family": "tushare",
         "upstream": "tushare",
-        "endpoint": "cashflow",
+        "endpoint": "cashflow_vip",
         "role": "authoritative",
         "priority": 10,
     },
@@ -406,6 +406,15 @@ _CORE_BINDINGS: tuple[dict[str, Any], ...] = (
         "role": "authoritative",
         "priority": 10,
     },
+    {
+        "dataset": "option_stats",
+        "source_id": "akshare.option.option_stats",
+        "provider_family": "akshare",
+        "upstream": "sse",
+        "endpoint": "option_daily_stats_sse",
+        "role": "supplement",
+        "priority": 20,
+    },
 )
 
 
@@ -488,9 +497,10 @@ def register_tushare_provider(
 
 
 def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding, ...]:
-    """Register zero-SDK free providers (EastMoney F10/Market, Tencent Quote, Sina, Macro/FRED)."""
+    """Register public sources without importing any optional SDK."""
+    from .akshare_market import AkShareMarketProvider
     from .eastmoney import EastMoneyF10Provider, EastMoneyMarketProvider
-    from .macro import MacroFreeProvider
+    from .macro import AKSHARE_FX_BINDING, FRED_FX_BINDING, MacroFreeProvider
     from .sina import SinaF10Provider
     from .tencent import TencentQuoteProvider
 
@@ -500,12 +510,21 @@ def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding
         TencentQuoteProvider(),
         SinaF10Provider(),
         MacroFreeProvider(),
+        AkShareMarketProvider(),
     )
     registered: list[ProviderBinding] = []
     for prov in providers:
         for b in prov.capabilities():
-            registry.register(b.source_id, prov)
+            if b.source_id == FRED_FX_BINDING.source_id:
+                registry.register(b.source_id, MacroFreeProvider(fx_source="fred"))
+            elif b.source_id == AKSHARE_FX_BINDING.source_id:
+                registry.register(b.source_id, MacroFreeProvider(fx_source="safe"))
+            else:
+                registry.register(b.source_id, prov)
             registered.append(b)
+    from .akshare_option_stats import register_akshare_option_stats_provider
+
+    registered.extend(register_akshare_option_stats_provider(registry))
     return tuple(registered)
 
 
@@ -513,11 +532,17 @@ def register_etf_macro_providers(
     registry: ProviderRegistry, *, tushare_token: str | None = None
 ) -> tuple[ProviderBinding, ...]:
     """Register all free ETF/Macro providers plus optional pure-HTTP Tushare ETF provider."""
-    registered = list(register_free_providers(registry))
-    from .akshare_option_stats import register_akshare_option_stats_provider
+    return register_free_providers(registry) + register_tushare_etf_provider(
+        registry, tushare_token=tushare_token
+    )
+
+
+def register_tushare_etf_provider(
+    registry: ProviderRegistry, *, tushare_token: str | None = None
+) -> tuple[ProviderBinding, ...]:
     from .tushare_etf import TushareETFProvider
 
-    registered.extend(register_akshare_option_stats_provider(registry))
+    registered = []
     ts_prov = TushareETFProvider(token=tushare_token)
     for b in ts_prov.capabilities():
         registry.register(b.source_id, ts_prov)
@@ -531,5 +556,6 @@ __all__ = [
     "legacy_bindings",
     "register_etf_macro_providers",
     "register_free_providers",
+    "register_tushare_etf_provider",
     "register_tushare_provider",
 ]

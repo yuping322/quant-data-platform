@@ -301,8 +301,10 @@ class MacroFreeProvider(Provider):
         self,
         *,
         timeout: float = 20.0,
+        fx_source: str = "auto",
         http_get: Callable[[str, dict[str, Any] | None], tuple[int, bytes]] | None = None,
     ) -> None:
+        self._fx_source = fx_source
         self._timeout = timeout
         self._http_get = http_get
 
@@ -412,7 +414,7 @@ class MacroFreeProvider(Provider):
             return ProviderResponse(error=f"akshare stock_index_pe_lg failed: {exc}")
 
     def _fetch_fx(self, request: ProviderRequest, start: date | None, end: date | None) -> ProviderResponse:
-        fx_source = str(request.parameters.get("fx_source", "auto")).lower()
+        fx_source = str(request.parameters.get("fx_source", self._fx_source)).lower()
         errors: list[str] = []
 
         if fx_source in ("auto", "akshare", "safe"):
@@ -432,12 +434,18 @@ class MacroFreeProvider(Provider):
                 errors.append("akshare currency_boc_safe returned empty frame")
             except Exception as exc:
                 errors.append(f"akshare currency_boc_safe failed: {exc}")
-                if fx_source in ("akshare", "safe"):
-                    return ProviderResponse(error="; ".join(errors))
+            if fx_source in ("akshare", "safe"):
+                return ProviderResponse(error="; ".join(errors))
 
         # FRED DEXCHUS zero-dependency CSV failover (or explicit fx_source="fred")
         try:
-            status, content = self._get(FRED_DEXCHUS_URL, None)
+            bounds = {k: d.isoformat() for k, d in (("cosd", start), ("coed", end)) if d}
+            try:
+                status, content = self._get(FRED_DEXCHUS_URL, bounds or None)
+            except (requests.Timeout, requests.ConnectionError):
+                status, content = self._get(FRED_DEXCHUS_URL, bounds or None)
+            if status != 200:
+                raise ValueError(f"HTTP {status}")
             text = content.decode("utf-8", errors="ignore")
             df = parse_fred_dexchus_csv(text, start=start, end=end)
             return ProviderResponse(

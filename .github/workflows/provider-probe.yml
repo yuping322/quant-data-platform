@@ -1,0 +1,34 @@
+name: Check native Tushare providers (read only)
+on:
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "Completed trading day (YYYY-MM-DD)"
+        required: true
+        type: string
+      announcement:
+        description: "Financial disclosure day (YYYY-MM-DD)"
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
+      - name: Check native responses and storage keys
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          SESSION: ${{ inputs.session }}
+          ANNOUNCEMENT: ${{ inputs.announcement }}
+        run: python -m scripts.provider_probe tushare "$SESSION" "$ANNOUNCEMENT"

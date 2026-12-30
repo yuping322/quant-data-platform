@@ -170,11 +170,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         ProviderRegistry,
         default_bindings,
         register_free_providers,
+        register_tushare_etf_provider,
         register_tushare_provider,
     )
 
     registry = ProviderRegistry()
     if args.source in ("tushare", "all"):
+        register_tushare_etf_provider(registry)
         register_tushare_provider(registry)
     if args.source in ("free", "all"):
         register_free_providers(registry)
