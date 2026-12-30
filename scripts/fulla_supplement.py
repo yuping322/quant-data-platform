@@ -189,6 +189,7 @@ def concat(parts):
 class Refresh:
     def __init__(self, source, end, observed, days, call):
         self.source = source
+        self.active_listings = None
         self.news = None
         self.news_failed = False
         self.news_days = 3
@@ -393,6 +394,11 @@ class Refresh:
             data = self.pages("stock_basic", list_status="L")
             if len(data) < 4000:
                 raise ValueError("partial listing")
+            if data.ts_code.duplicated().any() or not data.ts_code.astype("string").str.fullmatch(
+                r"\d{6}\.(?:SH|SZ|BJ)", na=False
+            ).all():
+                raise ValueError("invalid active listings")
+            self.active_listings = data.rename(columns={"ts_code": "symbol"})
             data = concat(
                 [data, self.pages("stock_basic", list_status="D"), self.pages("stock_basic", list_status="P")]
             )
@@ -839,7 +845,7 @@ def refresh_plan(
     return {n: windows[n] for n in order if n in windows}
 
 
-def through_session(name, frame, end):
+def through_session(name, frame, end, *, observed=None):
     """Cap the business observation, without rewriting disclosure/fetch
     dates or treating future maturity dates and schedules as observations.
     """
@@ -861,7 +867,9 @@ def through_session(name, frame, end):
         return frame
     # A pledged asset may have a scheduled release after announcement.
     days = parse_date_series(frame[field], errors="raise")
-    future = days.gt(pd.Timestamp(end))
+    # These feeds record when the snapshot was fetched, not the last market session.
+    cutoff = observed if observed and name in {"analyst_forecast", "broker_recommend"} else end
+    future = days.gt(pd.Timestamp(cutoff))
     if not future.any():
         return frame
     retained = frame.loc[~future].copy()
@@ -925,7 +933,7 @@ def update(
             return max_day(source, parent, "date") == end
         if (disclosures or {}).get(parent, {}).get("warning"):
             return False
-        latest = max_day(source, parent, "pub_date")
+        latest = max_day(source, parent, "pub_date", through=end)
         return latest is not None and end - timedelta(days=120) <= latest <= end
 
     for name, days in windows.items():
@@ -936,6 +944,18 @@ def update(
         fetch = window(days)
         try:
             missing = [parent for parent in TRIAL_PARENTS.get(name, ()) if not available(parent)]
+            if name == "audit_opinion" and missing == ["stock_info"]:
+                # Sampling uses the independently checked active-code list only.
+                # Keep name/industry revisions in review; never use disputed listing identities.
+                info = result["stock_info"]
+                if (
+                    info["state"] == "conflict"
+                    and not info.get("held")
+                    and info.get("changed_fields")
+                    and set(info["changed_fields"]) <= {"name", "industry"}
+                    and fetch.active_listings is not None
+                ):
+                    missing = []
             if missing:
                 result[name] = {"state": "blocked", "blocked_by": missing}
                 print(f"::warning::{name} blocked by {missing}")
@@ -961,7 +981,7 @@ def update(
                 frame, origin = fetch.daily_basic(), "daily_basic"
             else:
                 frame, origin = fetch.inputs(name)
-            frame = through_session(name, frame, end)
+            frame = through_session(name, frame, end, observed=observed)
             report = append(source, name, frame, origin)
             if frame.attrs.get("sealed_rows"):
                 report["sealed_rows"] = int(frame.attrs["sealed_rows"])

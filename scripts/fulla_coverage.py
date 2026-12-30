@@ -328,6 +328,10 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         "concept_member",
         "institutional_research",
     }
+    if name == "broker_recommend":
+        # The collection day is not a change to a monthly recommendation.
+        metrics = [c for c in metrics if c != "date"]
+        key_only.add(name)
     if not metrics and name not in key_only | {
         "index_components",
         "theme_stock",
@@ -430,14 +434,17 @@ LEGACY = (
 )
 
 
-def max_day(source, name, column):
+def max_day(source, name, column, *, through=None):
     dates = []
     for path in files_for(source, name):
         pf = pq.ParquetFile(path)
         if column not in pf.schema_arrow.names:
             continue
         values = pf.read(columns=[column]).column(0).to_pandas()
-        last = pd.to_datetime(values.astype("string"), format="mixed", errors="coerce").max()
+        parsed = pd.to_datetime(values.astype("string"), format="mixed", errors="coerce")
+        if through is not None:
+            parsed = parsed.loc[parsed < pd.Timestamp(through) + pd.Timedelta(days=1)]
+        last = parsed.max()
         if pd.notna(last):
             dates.append(last.date())
     return max(dates, default=None)
@@ -531,7 +538,9 @@ def coverage(source: Path, feed, weekly, extra, rows):
             age = 3
         if name in ("call_auction", "stock_minute", "index_minute"):
             age = 0
-        latest = max_day(source, name, column)
+        # A historical rebuild may already include disclosures beyond the market cutoff.
+        cutoff = through if column == "pub_date" and name in WEEKLY_EXTRA_DATASETS else None
+        latest = max_day(source, name, column, through=cutoff)
         item["as_of_field"] = column
         item["latest"] = str(latest) if latest else None
         item["freshness"] = (

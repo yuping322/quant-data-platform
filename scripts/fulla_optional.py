@@ -35,7 +35,9 @@ def reported(refresh, audit):
     name, key, api = (
         ("stock_info", "symbol", "fina_audit") if audit else ("fund_list", "fund_code", "fund_portfolio")
     )
-    data = read(refresh.source, name)
+    data = getattr(refresh, "active_listings", None) if audit else None
+    if data is None:
+        data = read(refresh.source, name)
     if data.empty:
         return pd.DataFrame()
     if audit:
