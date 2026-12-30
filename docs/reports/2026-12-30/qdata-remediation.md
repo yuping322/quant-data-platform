@@ -2,7 +2,7 @@
 
 本次核对 18 项核心库、15 项采集脚本、9 项工作流和 10 项线上数据问题。基线为 [r5 验收](qdata-delivery.md) 的 `snap_20261229193414_7fbb998bef`。下表按原编号记录改动，生产覆盖另列。代码合入、隔离试采、数据发布和自然例行分开验收。
 
-[修复提交](https://github.com/yuping322/quant-data-platform/commit/049030b) 与 [PR #5 合入](https://github.com/yuping322/quant-data-platform/pull/5) 对应同一份已验证代码，主线版本为 [0a31e46](https://github.com/yuping322/quant-data-platform/commit/0a31e46)。本地 631 项测试通过，Ruff、核心库及 5 个发布脚本的类型检查、工作流语法检查通过。
+[修复提交](https://github.com/yuping322/quant-data-platform/commit/049030b) 与 [PR #5 合入](https://github.com/yuping322/quant-data-platform/pull/5) 对应同一份已验证代码，主线版本为 [0a31e46](https://github.com/yuping322/quant-data-platform/commit/0a31e46)。随后完成期权逐日对账、调研分页与财报发布恢复改造。[af9f81a 的 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52699862664) 五项通过。本地 655 项测试通过，Ruff、核心库及 5 个发布脚本的类型检查、工作流语法检查通过。
 
 ## 核心库
 
@@ -49,11 +49,11 @@
 
 ## 数据湖验收清单
 
-[回补工作流](../../../.github/workflows/fulla-backfill.yml) 支持 38 个表名及 3 个专项操作。默认 `all` 仍只选原七表。下表给出每组关闭条件。没有正式快照读回记录的行保持开放。
+[回补工作流](../../../.github/workflows/fulla-backfill.yml) 支持 38 个表名及 4 个专项操作。默认 `all` 仍只选原七表。资金流、停复牌、逐股审计最多预取三批，所有线程和重试共用同一限速器，按原顺序验收。下表给出每组关闭条件。没有正式快照读回记录的行保持开放。
 
 | 编号 | 执行范围 | 关闭条件 |
 |---|---|---|
-| D-01 | 2025-03-31 至 05-28 选择 `option_stats`。旧统计修订单独选择 `option_stats_rebuild` | 39 个缺口日必须获得真实报价。已存在的 22 日统计差异需验证归属、守恒和读回，不能填零 |
+| D-01 | 2025-03-31 至 05-28 选择 `option_stats`。旧统计修订单独选择 `option_stats_rebuild`，波动率使用 `option_iv_rebuild` | 逐日核实在市合约与真实报价。已存在的 22 日统计差异需验证归属、守恒和读回，不能填零 |
 | D-02 | 2015 年起 `stock_suspend` | 逐键核对 337,439 行暂存，完整验证且发布后才移动暂存至该批备份。缺原因、复牌日期时保留空值 |
 | D-03 | 在每日指标补齐后单独运行 `history_metrics` | 估值按日终对应日提供日期级可见性。显式上海时间 16:00 前不显示当日估值。此口径不证明精确披露时间。PCF、PEG 缺值需可靠来源 |
 | D-04 | `daily_basic` 2015 年沪深严格核验，`money_flow` 按年核验 | 统计交易日、沪深逐证券覆盖、北交所缺行与缺指标。资金流读取每个成功年份的净量，不把跳过年份算入 |
@@ -70,9 +70,29 @@
 |---|---|---|
 | [Drive 盘点](https://github.com/yuping322/quant-data-platform/actions/runs/52680309770) | 9 份清单，115 张表，630 个版本 | 当前快照使用 452 个，历史另引用 178 个。历史引用缺失 0，未引用 0。没有可释放的正式版本，保留全部 |
 | [首轮 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52680083527) | 核心库三种 Python、含 SDK 任务及静态检查 | Python 3.10 搭配 Pandas 2.3.3 的混合日期解析失败。已在本地同版 Pandas 复现，统一 Python 日期的表示后再次验证 |
-| [2015 每日指标](https://github.com/yuping322/quant-data-platform/actions/runs/52677202478) | 原基线的沪深严格试补 | 只读，单独记录市场例外 |
-| [日周月模拟](https://github.com/yuping322/quant-data-platform/actions/runs/52680135640) | 同一基线，三个独立工作目录 | 候选版本 0a31e46 |
-| [缺口与财报](https://github.com/yuping322/quant-data-platform/actions/runs/52680158575) | 2025-03-31 至 04-03，财报查询覆盖当年 | 7 组隔离试采 |
-| [衍生视图及补充表](https://github.com/yuping322/quant-data-platform/actions/runs/52680298757) | 2026-11-27 至 12-27 | 期权统计重建、波动率、调研、指数权重与成分、黄金 |
+| [修复后 CI](https://github.com/yuping322/quant-data-platform/actions/runs/52681207888) | 跨版本混合日期 | 修复后通过 |
+| [2015 每日指标](https://github.com/yuping322/quant-data-platform/actions/runs/52677202478) | 244 个交易日、575,184 个证券日 | 隔离新增 570,310 行，沪深全部匹配，4,874 个 .BJ 证券日仍缺 |
+| [日周月模拟](https://github.com/yuping322/quant-data-platform/actions/runs/52680135640) | 同一基线，三个独立工作目录 | 0a31e46 三种模式均无缺表和待重试表，分别有 11、25、27 张待复核表。后续已单独处理相同内容的新闻重发 |
+| [缺口与财报](https://github.com/yuping322/quant-data-platform/actions/runs/52680158575) | 2025-03-31 至 04-03，财报覆盖当年 | 7 组中 6 组通过。财报隔离 59 行，停复牌新增 60 行，份额新增 6,544 行。无公告的份额仅可在实际采集次日 08:00 后使用 |
+| [停复牌全量](https://github.com/yuping322/quant-data-platform/actions/runs/52681796829) | 2,914 个交易日 | 独立抓取验证暂存 337,439 行的所有业务键。原 165 行，试合并后 337,458 行，新增 337,293 行。没有同键冲突 |
+| [期权缺口](https://github.com/yuping322/quant-data-platform/actions/runs/52689263081) | 39 日缺口 | 试增行情 43,370 行、统计 351 行。全部深市核对组通过，持仓口径差异单列 |
+| [期权重算](https://github.com/yuping322/quant-data-platform/actions/runs/52685245207) | 2026-11-27 至 12-29 | 已重算 186 个原统计键，另增 21 个键。区分科创 50 与上证 50 标的 |
+| [波动率](https://github.com/yuping322/quant-data-platform/actions/runs/52689279437) | 2026-12-29 | 当日可验证 9 个标的。更早日期缺当时行权价时拒绝反推，见[历史检验](https://github.com/yuping322/quant-data-platform/actions/runs/52686429408) |
+| [资金流和调研](https://github.com/yuping322/quant-data-platform/actions/runs/52691789001) | 2026 年 10 月，隔离结果 | 资金流补净量 94,783 行。调研按自然日分页，从 1 日扩展至 23 日，试增 35,147 行。缺机构名导致整批未获通过，后续单独隔离此类记录 |
+| [跨市场](https://github.com/yuping322/quant-data-platform/actions/runs/52690505749) | 2026 年 10 月，分项结果 | 黄金、国债、汇率分别试增 17、23、22 行。另一次[指数核对](https://github.com/yuping322/quant-data-platform/actions/runs/52687317207)在 12-23 至 12-29 未取得新权重或成分记录 |
 
-稳定性仍按交易日日历跟踪，保留自然周更、自然月更及连续五个交易日记录。海外 SPY、VIX 及历史调样的正式公告时点仍需具备合法来源与时间证据。
+## 期权缺口的依据
+
+[逐合约复查](https://github.com/yuping322/quant-data-platform/actions/runs/52682664886)定位到两只深市合约 `90005271.SZ`、`90005272.SZ`。按[深交所 2025-03-31 摘牌记录](https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=option_hybg&TABKEY=tab2&txtKsrq=2025-03-31&txtZzrq=2025-03-31)，对应两只调整合约在该交易日开盘前摘牌。39 天乘两只得出的 78 个缺口来自合约有效期。保持原始主表，按交易所证据缩短应有行情区间，不生成零成交记录。
+
+[深交所日统计](https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=ysprdzb&TABKEY=tab1&txtQueryDate=2025-03-31)覆盖 39 日、4 个标的，共 156 组。持仓合计口径有差异。`open_interest` 保留合约级来源之和，`exchange_open_interest` 与 `exchange_oi_source` 单列交易所数值和来源。两者不得混用。私有核对文件 SHA-256 为 `667069fa93df12e81d574e42653e501735ec05f73a652b018f3580218787e39a`，下载不可用时必须先核对摘要及日期范围。校验逻辑见[合约事件与对账](../../../scripts/fulla_option_events.py)。
+
+## 财报首轮发布恢复
+
+[首轮财报任务](https://github.com/yuping322/quant-data-platform/actions/runs/52681974954)完成 2015—2026 年的计算、快照复建和离线读回。四张源表分别试增 1,272 条财务指标、3,345 条资产负债、6,637 条利润、3,565 条现金流记录。五张衍生表一同重建。财务指标的 `roe_waa`、`dt_eps`、`profit_dedt`、`ocf_to_profit` 非空比例分别为 94.77%、93.40%、96.52%、82.01%。2,565 行同日歧义记录单独隔离。
+
+旧版在逐个移除兼容分片时触及 55 分钟发布上限。自动恢复步骤成功，`CURRENT` 未移动，`snap_20261230060431_e351bde236` 只作未发布候选保留。后续[批量处理](https://github.com/yuping322/quant-data-platform/commit/66c6b9d)将操作限定在已对账的分片清单内，并在恢复后复核目录。[恢复工作流](../../../.github/workflows/fulla-recover.yml)与生产写入互斥，指针变更或存在未知文件版本时停止。
+
+## 长期验收边界
+
+稳定性仍按交易日日历跟踪，保留自然周更、自然月更及连续五个交易日记录。海外 SPY、VIX 及历史调样的正式公告时点仍需具备合法来源与时间证据。旧快照、争议行和未被新批次完整承接的备份保留。仅将汇总及验证依据写入 GitHub。

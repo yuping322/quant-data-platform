@@ -21,6 +21,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,6 +48,7 @@ from scripts.fulla_daily_basic import backfill_daily_basic
 from scripts.fulla_gaps import PRIMARY, backfill_primary, calendar, check_reference
 from scripts.fulla_maintenance import MAINTENANCE, run_maintenance
 from scripts.fulla_panels import backfill_money_flow, backfill_options, backfill_shareholder
+from scripts.fulla_prefetch import ordered_pages
 from scripts.fulla_supplement_history import SUPPLEMENT_HISTORY, backfill_supplements
 from scripts.fulla_views import OPTION_REBUILDS
 from scripts.fulla_views import STATEMENTS as DERIVED_STATEMENTS
@@ -145,6 +147,8 @@ class TushareBackfillClient:
         self._min_interval_sec = min_interval_sec
         self._max_retries = max_retries
         self._last_call = 0.0
+        self._throttle = Lock()
+        self.parallel_pages = True
         self.observed = observed or datetime.now(SH_TZ).date()
         self.checkpoint_dir = checkpoint_dir
         self.hits = self.requests = 0
@@ -188,7 +192,8 @@ class TushareBackfillClient:
             ):
                 raise ValueError(f"{api}: corrupt checkpoint")
             frame = pd.read_parquet(path)
-            self.hits += 1
+            with self._throttle:
+                self.hits += 1
             return frame
         frame = self._request(api, **kwargs)
         if not frame.empty:
@@ -199,15 +204,18 @@ class TushareBackfillClient:
         return frame
 
     def _request(self, api: str, **kwargs: Any) -> pd.DataFrame:
-        pro = self._get_pro()
         for attempt in range(self._max_retries):
-            elapsed = time.monotonic() - self._last_call
-            if elapsed < self._min_interval_sec:
-                time.sleep(self._min_interval_sec - elapsed)
-            self._last_call = time.monotonic()
+            # One shared request clock for all pages, sessions and retries.
+            # Release it before waiting for the network.
+            with self._throttle:
+                pro = self._get_pro()
+                elapsed = time.monotonic() - self._last_call
+                if elapsed < self._min_interval_sec:
+                    time.sleep(self._min_interval_sec - elapsed)
+                self._last_call = time.monotonic()
+                self.requests += 1
             try:
                 fn = getattr(pro, api)
-                self.requests += 1
                 df = fn(**kwargs)
                 if not isinstance(df, pd.DataFrame) or len(df) > kwargs.get("limit", len(df)):
                     raise ValueError("Invalid page")
@@ -891,8 +899,8 @@ def backfill_stock_suspend(source: Path, client: Any, start: date, stop: date) -
         return frame.drop_duplicates()
 
     parts = []
-    for day in days:
-        raw = client.pages("suspend_d", trade_date=day.replace("-", ""), limit=1000)
+    requests = ({"trade_date": day.replace("-", "")} for day in days)
+    for day, raw in zip(days, ordered_pages(client, "suspend_d", requests, limit=1000), strict=True):
         if raw.empty:
             continue
         frame = normalize(raw)
@@ -1002,9 +1010,14 @@ def backfill_audit_opinion(
             codes = codes[:max_audit_symbols]
         start_s = f"{start_year}0101"
         end_s = observed.strftime("%Y%m%d")
-        for code in codes:
-            chunk = client.pages("fina_audit", ts_code=code, start_date=start_s, end_date=end_s, limit=500)
+        pages = ordered_pages(
+            client, "fina_audit", ({"ts_code": code} for code in codes),
+            start_date=start_s, end_date=end_s, limit=500,
+        )
+        for code, chunk in zip(codes, pages, strict=True):
             if not chunk.empty:
+                if not chunk.ts_code.eq(code).fillna(False).all():
+                    raise ValueError("fina_audit: unexpected symbol")
                 parts.append(chunk)
 
     if parts:

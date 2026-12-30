@@ -19,6 +19,7 @@ from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import append, files_for, read
 from scripts.fulla_option_events import DELISTINGS, active_terms, reconcile_positions
 from scripts.fulla_optional import optional
+from scripts.fulla_prefetch import ordered_pages
 from scripts.fulla_snapshot import digest
 from scripts.fulla_views import aggregate_options
 
@@ -320,9 +321,10 @@ def _money_flow_year(source, client, days):
         duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db,
     ):
         parts = []
-        for idx, day in enumerate(days):
+        requests = ({"trade_date": day.strftime("%Y%m%d")} for day in days)
+        pages = ordered_pages(client, "moneyflow", requests, limit=5000)
+        for idx, (day, raw) in enumerate(zip(days, pages, strict=True)):
             stamp = day.strftime("%Y%m%d")
-            raw = client.pages("moneyflow", trade_date=stamp, limit=5000)
             if raw.empty:
                 missing.append(day.isoformat())
             else:
