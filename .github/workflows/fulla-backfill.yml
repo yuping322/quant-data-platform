@@ -196,7 +196,7 @@ jobs:
       - name: Load matching private pages for an explicit batch
         id: cache
         if: inputs.checkpoint != ''
-        timeout-minutes: 18
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           prefix=$(python -m scripts.fulla_release checkpoint)
@@ -235,7 +235,7 @@ jobs:
           done < "$RUNNER_TEMP/scopes"
 
       - name: Run historical backfill and rebuild snapshot
-        timeout-minutes: 115
+        timeout-minutes: 107
         run: |
           set -euo pipefail
           args=(
@@ -251,7 +251,7 @@ jobs:
 
       - name: Preserve only completed private checkpoint pages, including after interrupted work
         if: always() && steps.cache.outcome == 'success'
-        timeout-minutes: 12
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           outgoing="$RUNNER_TEMP/outgoing"
@@ -290,9 +290,9 @@ jobs:
       - name: Archive replaced tables, publish snapshot, and move CURRENT
         if: ${{ !inputs.dry_run }}
         id: publish
-        timeout-minutes: 55
+        timeout-minutes: 72
         run: |
-          if (( RELEASE_DEADLINE - $(date +%s) < 105 * 60 )); then
+          if (( RELEASE_DEADLINE - $(date +%s) < 125 * 60 )); then
             echo "::error::Insufficient budget to publish, verify and restore safely"
             exit 1
           fi

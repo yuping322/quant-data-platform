@@ -259,6 +259,21 @@ def copy_files(source, dest, names, *, immutable=False):
         remote("check", source, dest, "--one-way", *opts)
 
 
+def retire_shards(data, names):
+    """Retire only the verified journal entries, using one rate-limited transfer."""
+    if not names:
+        return
+    if any(not SHARD.fullmatch(path) for path in names):
+        raise ValueError("Invalid retirement list")
+    if len(names) == 1:
+        remote("deletefile", f"{data}/{next(iter(names))}")
+        return
+    with TemporaryDirectory() as temp:
+        paths = Path(temp) / "verified-shards"
+        paths.write_text("".join(f"{path}\n" for path in sorted(names)))
+        remote("delete", data, "--files-from-raw", paths, "--max-delete", str(len(names)), "--checkers", "6")
+
+
 def check_files(folder, expected):
     for path, digest in expected.items():
         if hashlib.sha256((folder / path).read_bytes()).hexdigest() != digest:
@@ -327,8 +342,7 @@ def stage(root, lake, archive, temp, *, report=None, preview=False):
     if report is not None:
         copy_files(root / "market_data", data, new.keys() - old.keys(), immutable=True)
         copy_files(root / "market_data", data, replaced & new.keys())
-        for path in sorted(old.keys() - new.keys()):
-            remote("deletefile", f"{data}/{path}")
+        retire_shards(data, old.keys() - new.keys())
         remote(
             "check",
             root / "market_data",
@@ -370,15 +384,17 @@ def restore(lake, archive, temp):
     check_files(backup / "market_data", replaced)
     present = set(remote("lsf", data, "-R", "--files-only", "--fast-list").decode().splitlines())
     # Never overwrite or delete bytes belonging to a third party.
-    for k in sorted((replaced.keys() | (new.keys() - old.keys())) & present):
-        digest = hashlib.sha256(remote("cat", f"{data}/{k}")).hexdigest()
-        if digest not in (old.get(k), new.get(k)):
-            raise ValueError("Unknown shard version during recovery")
+    observed = (replaced.keys() | (new.keys() - old.keys())) & present
+    with TemporaryDirectory(dir=temp) as verification:
+        copy_files(data, Path(verification), observed)
+        for k in sorted(observed):
+            digest = hashlib.sha256((Path(verification) / k).read_bytes()).hexdigest()
+            if digest not in (old.get(k), new.get(k)):
+                raise ValueError("Unknown shard version during recovery")
     if remote("cat", f"{lake}/{POINTER}") != pointer or remote("cat", f"{lake}/{RECEIPT}") != current:
         raise ValueError("Production baseline changed")
     copy_files(backup / "market_data", data, replaced)
-    for k in sorted((new.keys() - old.keys()) & present):
-        remote("deletefile", f"{data}/{k}")
+    retire_shards(data, (new.keys() - old.keys()) & present)
     if current != before:
         remote("copyto", backup / "previous.json", f"{lake}/{RECEIPT}", "--checksum")
     check_base(lake, pointer, before)

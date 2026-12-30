@@ -375,3 +375,23 @@ def test_receipt_copy_must_verify_before_compatibility_changes(prepared, monkeyp
         release.stage(root, lake, archive, temp, report=report)
     assert not (temp / "release-ready").exists()
     assert tree(lake / "market_data") == ORIGINAL
+
+
+def test_batch_retirement_uses_only_literal_verified_files(monkeypatch):
+    calls = []
+
+    def capture(op, folder, *flags):
+        assert op == "delete" and folder == "backup:lake/market_data"
+        path = flags[flags.index("--files-from-raw") + 1]
+        assert flags[flags.index("--max-delete") + 1] == "2"
+        calls.append(path.read_text().splitlines())
+
+    monkeypatch.setattr(release, "remote", capture)
+    folder = "backup:lake/market_data"
+    names = {"daily/money_flow/extra_a.parquet", "daily/money_flow/extra_b.parquet"}
+    release.retire_shards(folder, set())
+    for bad in ["../file", "*", "daily/demo/abc.parquet\n", "daily/demo/*.parquet"]:
+        with pytest.raises(ValueError):
+            release.retire_shards(folder, names | {bad})
+    release.retire_shards(folder, names)
+    assert calls == [sorted(names)]
