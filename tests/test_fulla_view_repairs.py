@@ -245,3 +245,77 @@ def test_iv_rebuild_uses_verified_market_data_and_keeps_star_50_separate(tmp_pat
     append(tmp_path, "option_list", read(tmp_path, "option_list").iloc[:1].assign(ts_code="missing"), "test")
     with pytest.raises(ValueError, match="Incomplete options"):
         rebuild_view(tmp_path, "option_iv_rebuild", DAY, DAY, DAY)
+
+
+def test_adjusted_strike_cannot_leak_to_an_earlier_option_quote():
+    from qdata.providers.tushare_etf import TushareETFProvider
+
+    terms = pd.DataFrame(
+        {
+            "ts_code": ["C", "P"],
+            "exchange": "SSE",
+            "name": "300ETF",
+            "call_put": ["C", "P"],
+            "exercise_price": 3.0,
+            "maturity_date": date(2025, 5, 28),
+            "fetch_date": DAY,
+        }
+    )
+    bars = pd.DataFrame({"ts_code": ["C", "P"], "trade_date": DAY, "close": [0.1, 0.12], "oi": 1, "vol": 3})
+    revised = pd.concat([terms, terms.assign(fetch_date=LATER, exercise_price=2.7)])
+    surface = TushareETFProvider.option_surface_from_bars
+    pd.testing.assert_frame_equal(surface(terms, bars), surface(revised, bars))
+    with pytest.raises(ValueError, match="Unresolved"):
+        surface(revised, bars.assign(trade_date=PERIOD))
+    with pytest.raises(ValueError, match="Conflicting option terms"):
+        surface(revised.assign(fetch_date=DAY), bars)
+
+
+def test_szse_early_delisting_changes_only_the_verified_contract_interval():
+    from scripts.fulla_option_events import active_terms
+    from scripts.fulla_views import aggregate_options
+
+    master = pd.DataFrame(
+        {
+            "ts_code": ["90005271.SZ", "90005272.SZ", "90005273.SZ"],
+            "exchange": "SZSE",
+            "list_date": 20250327,
+            "maturity_date": 20250528,
+            "call_put": "C",
+            "name": "300ETF",
+            "underlying": "OP159919.SZ",
+        }
+    )
+    old = master.copy()
+    active = active_terms(master)
+    assert active.expiry.dt.strftime("%Y%m%d").tolist() == ["20250330", "20250330", "20250528"]
+    pd.testing.assert_frame_equal(old, master)
+    bars = pd.DataFrame(
+        {"ts_code": ["90005273.SZ"], "date": 20250331, "open_interest": 3, "amount": 1, "volume": 3}
+    )
+    assert aggregate_options(master, bars).contract_count.item() == 1
+    assert aggregate_options(master, bars.assign(date=20250328)).attrs["coverage"]["absent_contracts"] == 2
+    assert (
+        aggregate_options(master, bars.assign(ts_code="90005272.SZ")).attrs["coverage"]["unmatched_rows"] == 1
+    )
+    with pytest.raises(ValueError, match="underlying"):
+        active_terms(master.assign(underlying="159922.SZ"))
+
+
+def test_szse_session_verification_rejects_omissions_and_turnover_changes():
+    from scripts.fulla_option_events import SZSE_SESSION_DIGESTS, verify_exchange_totals
+
+    day = "2025-03-31"
+    assert len(SZSE_SESSION_DIGESTS) == 39
+    frame = pd.DataFrame(
+        {
+            "date": pd.Timestamp(day),
+            "underlying_code": ["159919.SZ"],
+            "total_volume": 1,
+            "call_volume": 1,
+            "put_volume": 0,
+            "open_interest": 1,
+        }
+    )
+    assert verify_exchange_totals(frame, [day]) == {"szse_checked": 1, "szse_mismatches": [day]}
+    assert verify_exchange_totals(frame, ["2025-06-03"]) == {}

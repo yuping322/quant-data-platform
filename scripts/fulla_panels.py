@@ -17,6 +17,7 @@ from qdata.providers.tushare import _normalize_money_flow
 from qdata.storage._parquet import write_atomic_parquet
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import append, files_for, read
+from scripts.fulla_option_events import DELISTINGS, active_terms, verify_exchange_totals
 from scripts.fulla_optional import optional
 from scripts.fulla_snapshot import digest
 from scripts.fulla_views import aggregate_options
@@ -115,10 +116,8 @@ def _recover_options(client, master, bars, absent):
     """Retry only missing contract/date pairs, without changing a prior quote or assuming zero."""
     if not absent:
         return bars, 0
-    info = master.copy()
-    for col in ("list_date", "delist_date", "maturity_date"):
-        info[col] = parse_date_series(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
-    expiry = info[["delist_date", "maturity_date"]].min(axis=1)
+    info = active_terms(master)
+    expiry = info.expiry
     dates = parse_date_series(bars.date, errors="raise")
     quotes = bars.loc[dates.isin(pd.to_datetime(list(absent))), ["ts_code"]].assign(day=dates)
     targets = {}
@@ -250,6 +249,8 @@ def backfill_options(source, client, start, end, observed, tables, *, windows=No
         coverage = stats.attrs["coverage"]
     else:
         stats, coverage = pd.DataFrame(), {"missing_by_day": missing}
+    if "option_stats" in tables and not master.empty and master.ts_code.isin(DELISTINGS).any():
+        coverage.update(verify_exchange_totals(stats, [str(d) for d in days]))
     daily = _append(source, "option_daily", bars, "opt_daily")
     daily.update(
         last_session=days[-1].isoformat(), coverage=coverage, recovered_rows=recovered, sessions=len(days)
@@ -262,7 +263,7 @@ def backfill_options(source, client, start, end, observed, tables, *, windows=No
     if "option_stats" in tables:
         result = _append(source, "option_stats", stats, "option_daily+option_list")
         result["coverage"] = coverage
-        if coverage["missing_by_day"] or missing:
+        if coverage["missing_by_day"] or missing or coverage.get("szse_mismatches"):
             result["status"] = "partial"
         results.append(result)
     return results

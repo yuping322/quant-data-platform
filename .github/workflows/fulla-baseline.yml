@@ -10,7 +10,7 @@ on:
         description: "For history groups, YYYY-MM-DD"
       sample_end:
         type: string
-        description: "Within 31 days and the same year"
+        description: "Within 31 days (62 for options only) and the same year"
       sample_daily_basic:
         description: "Only compare monthly daily_basic samples and reference symbols by market (read-only)"
         type: boolean

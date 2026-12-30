@@ -11,6 +11,7 @@ from qdata.providers.tushare_etf import TushareETFProvider, match_option_underly
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for, read
 from scripts.fulla_derived import recent
+from scripts.fulla_option_events import DELISTINGS, active_terms, verify_exchange_totals
 
 STATEMENTS = {
     "balance_detailed": "financial_balance",
@@ -105,6 +106,8 @@ def _reconciled_stats(source, start, stop, *, surface=False):
     stats = aggregate_options(info, bars)
     if stats.attrs["coverage"]["missing_by_day"] or stats.date.nunique() != sessions:
         raise ValueError("Incomplete options cannot replace published PCRs")
+    if info.ts_code.isin(DELISTINGS).any() and verify_exchange_totals(stats, expected).get("szse_mismatches"):
+        raise ValueError("Recomputed options differ from SZSE session totals")
     grouped = stats.groupby("date")
     actual = bars.groupby("date")
     for src, dst in (
@@ -246,13 +249,10 @@ def option_stats(source, start, end):
 
 def aggregate_options(info, bars):
     """Reconcile actual bars with static contract terms during their effective interval."""
-    info, bars = info.copy(), bars.copy()
+    info, bars = active_terms(info), bars.copy()
     bars["date"] = parse_date_series(bars.date, errors="raise")
     if bars.duplicated(["ts_code", "date"]).any() or bars[["ts_code", "date"]].isna().any().any():
         raise ValueError("option_daily: invalid or duplicate bar")
-    for col in ("list_date", "delist_date", "maturity_date"):
-        info[col] = parse_date_series(info.get(col, pd.Series(pd.NaT, index=info.index)), errors="coerce")
-    info["expiry"] = info[["delist_date", "maturity_date"]].min(axis=1)
     info["underlying_code"] = [
         match_option_underlying(n, x, c)
         for n, x, c in zip(

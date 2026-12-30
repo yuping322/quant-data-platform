@@ -35,9 +35,9 @@ def plan(tables, start, stop, files):
         or set(tables) - SUPPORTED
         or not start <= stop
         or start.year != stop.year
-        or (stop - start).days > 30
+        or (stop - start).days > (61 if set(tables) <= (OPTIONS | set(bf.OPTION_REBUILDS)) else 30)
     ):
-        raise ValueError("Select supported sources and a window within one month and one year")
+        raise ValueError("Select sources within 31 days (62 for options only) and one year")
     groups = {}
     for name in tables:
         names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
@@ -142,6 +142,8 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "absent_bars_by_day",
                                 "absent_contracts",
                                 "absent_codes",
+                                "szse_checked",
+                                "szse_mismatches",
                                 "unmatched_rows",
                                 "first_observation",
                                 "last_observation",
