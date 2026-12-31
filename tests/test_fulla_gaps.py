@@ -91,3 +91,42 @@ def test_only_absent_positive_factors_are_appended(tmp_path, complete):
         assert result["status"] == "partial" and result["unresolved_by_day"] == {str(LAST): 1}
     assert calls == ["20261225"]
     assert gaps.read(tmp_path, "adj_factor").set_index("symbol").adj_factor.to_dict() == expected
+
+
+def test_valuation_gap_preserves_fractional_unit(tmp_path):
+    name = "stock_valuation"
+    folder = tmp_path / "daily" / name
+    folder.mkdir(parents=True)
+    legacy = folder / "base.parquet"
+    pd.DataFrame({"date": [LAST], "pub_date": [LAST], "symbol": ["A"], "turnover_ratio": [5.0]}).to_parquet(
+        legacy
+    )
+
+    def fetch(api, day):
+        assert api == "daily_basic" and day == str(LAST)
+        return pd.DataFrame(
+            {
+                "ts_code": ["A", "B"],
+                "total_mv": 100,
+                "circ_mv": 50,
+                "total_share": 10,
+                "float_share": 5,
+                "turnover_rate": [6.0, 5.0],
+            }
+        )
+
+    assert gaps._patch_members(tmp_path, name, {str(LAST): {"B"}}, fetch) == (1, {})
+    (patch,) = folder.glob("extra_*.parquet")
+    row = pd.read_parquet(patch)
+    assert row.symbol.tolist() == ["B"]
+    assert row.turnover_ratio.tolist() == [0.05]
+    assert row["_unit_version"].tolist() == [gaps.sessions.UNIT_VERSION]
+    assert "_unit_version" not in pd.read_parquet(legacy)
+
+
+def test_valuation_unit_label_alone_is_not_an_observation(tmp_path):
+    frame = pd.DataFrame(
+        {"date": [LAST], "pub_date": [LAST], "symbol": ["A"], "_unit_version": [gaps.sessions.UNIT_VERSION]}
+    )
+    with pytest.raises(ValueError, match="missing observation"):
+        gaps.append(tmp_path, "stock_valuation", frame, "tushare")

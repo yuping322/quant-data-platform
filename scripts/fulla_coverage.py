@@ -298,6 +298,10 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     contract = DEFAULT_CONTRACTS.get(name)
     keys = ["date"] if name == "trading_calendar" else list(contract.storage_key)
     schema = {f.name: f.dtype for f in contract.fields}
+    # Match the whole-session writer for per-symbol valuation repairs.
+    # Never add a unit label to unversioned legacy observations.
+    if name == "stock_valuation" and "_unit_version" in frame:
+        schema["_unit_version"] = "string"
     if name == "eco_calendar":
         schema.update({key + "_raw": "string" for key in ("value", "pre_value", "fore_value")})
     if name == "call_auction":
@@ -360,7 +364,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     metrics = [
         c
         for c in data
-        if c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date", "first_seen_at")
+        if c != "_unit_version"
+        and c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date", "first_seen_at")
     ]
     # These keys themselves encode a membership, a named theme or a visit.
     key_only = {
