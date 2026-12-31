@@ -115,7 +115,9 @@ def replay(root, doc, groups, start, stop, observed, client):
                     minimum_tables=1,
                 )
                 group = {
-                    "complete": result["publishable"],
+                    "complete": result["publishable"] and all(
+                        r.get("complete", True) for r in result["results"]
+                    ),
                     "tables": [
                         {
                             k: v

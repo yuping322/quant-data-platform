@@ -196,3 +196,21 @@ def test_buyback_same_volume_and_amount_cannot_choose_between_two_periods(tmp_pa
     result = lake.append(tmp_path, "repurchase", frame, "test")
     assert result["changed_fields"] == {"legacy_identity": 2}
     assert result["added"] == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "keys", "values"),
+    [
+        ("repurchase", {"announce_date": DAY, "status": "done"}, {"repurchase_amount": [10, 20]}),
+        ("analyst_report", {"broker": "B", "title": "one", "pub_date": DAY}, {"rating": ["up", "down"]}),
+    ],
+)
+def test_archived_null_does_not_hide_new_contradictions(tmp_path, name, keys, values):
+    root = tmp_path / "market_data"
+    old = pd.DataFrame({"symbol": ["A"], **keys})
+    lake.append(root, name, old, "test")
+    new = pd.DataFrame({"symbol": "A", **keys, **values})
+    report = lake.append(root, name, new, "test")
+    assert report["state"] == "conflict" and report["added"] == 0 and report["held"] == 2
+    assert len(pd.read_parquet(tmp_path / report["ambiguous_review_file"])) == 2
+    assert len(lake.read(root, name)) == 1

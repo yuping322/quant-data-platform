@@ -14,8 +14,10 @@ import hashlib
 import io
 import json
 import re
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from threading import local
 from xml.etree import ElementTree
 
 import numpy as np
@@ -43,8 +45,25 @@ class Pending(ValueError):
     """A single incomplete trading day must not invalidate unrelated days."""
 
 
+_worker = local()
+
+
 def _get(url, **params):
-    response = requests.get(
+    """Reuse one connection pool per reader. Never retry an invalid bulletin as an empty one."""
+    if not hasattr(_worker, "session"):
+        _worker.session = requests.Session()
+    for attempt in range(3):
+        try:
+            return _request(_worker.session, url, params)
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
+            if attempt == 2 or (exc.response is not None and exc.response.status_code < 500):
+                raise
+            time.sleep(2**attempt)
+    raise RuntimeError("Exhausted exchange request budget")
+
+
+def _request(session, url, params):
+    response = session.get(
         url,
         params=params,
         headers={
@@ -214,7 +233,10 @@ def run(source, start, stop, client=None):
     """Only explicit historical jobs contact the exchanges. Never edit existing sessions."""
     if start > stop:
         raise ValueError("Invalid IV evidence interval")
+    deadline = time.monotonic() + 70 * 60
     days = calendar(source, start, stop)
+    if not days:
+        raise ValueError("Expected at least one exchange session")
     sealed = _daily_groups(source, TABLE, start, stop) if files_for(source, TABLE) else {}
     stats = _daily_groups(source, "option_stats", start, stop)
     bars = _daily_groups(source, "option_daily", start, stop)
@@ -228,13 +250,22 @@ def run(source, start, stop, client=None):
     except ValueError:
         all_days = False
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for day in days:
+        failures = 0
+        for number, day in enumerate(days):
+            if number % 50 == 0:
+                print(
+                    f"IV {day}: {number}/{len(days)}, verified {len(evidence)}, pending {len(pending)}",
+                    flush=True,
+                )
             if day not in stats or day not in bars:
                 pending[day] = "missing_history"
                 continue
             if day in sealed:
                 if sorted(sealed[day].underlying_code) != sorted(stats[day].underlying_code):
                     pending[day] = "partial_existing"
+                continue
+            if failures >= 6 or time.monotonic() >= deadline:
+                pending[day] = "transport_unavailable" if failures >= 6 else "time_budget"
                 continue
             stamp = pd.Timestamp(day)
             try:
@@ -243,9 +274,12 @@ def run(source, start, stop, client=None):
                 active = master.loc[(master.list_date <= stamp) & (master.expiry >= stamp)]
                 surface, digest = _surface(day, active, bars[day], stats[day], pool)
             except Pending as error:
+                failures = 0
                 pending[day] = str(error)
+            except requests.RequestException as error:
+                failures += 1
+                pending[day] = type(error).__name__
             except (
-                requests.RequestException,
                 zipfile.BadZipFile,
                 ElementTree.ParseError,
                 ValueError,
@@ -254,8 +288,10 @@ def run(source, start, stop, client=None):
                 IndexError,
                 AttributeError,
             ) as error:
+                failures = 0
                 pending[day] = type(error).__name__
             else:
+                failures = 0
                 additions.append(surface)
                 evidence[day] = digest
     result = _metadata(source, TABLE)
@@ -270,7 +306,8 @@ def run(source, start, stop, client=None):
         maintenance="option_iv_evidence",
         sessions=len(days),
         added_sessions=len(evidence),
-        sealed_sessions=len(set(days) & set(sealed)),
+        complete=not pending,
+        sealed_sessions=len((set(days) & set(sealed)) - set(pending)),
         pending_sessions=len(pending),
         pending_by_day=pending,
         evidence_sha256=evidence,

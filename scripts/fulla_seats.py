@@ -1,5 +1,6 @@
 """Reconcile legacy Dragon and Tiger seats against complete per-session pages."""
 
+import numpy as np
 import pandas as pd
 
 from scripts.fulla_coverage import _quarantine, event_identity, read
@@ -10,6 +11,25 @@ NAME = "dragon_tiger_detail"
 GROUP = ["date", "symbol", "broker"]
 DETAIL = ["type", "reason", "rank"]
 MONEY = ["buy_amount", "sell_amount", "net_amount"]
+
+
+def _forced_pairs(hits):
+    """Find forced assignments without choosing between valid alternatives.
+
+    An old seat with only one possible new row must consume it. After removing
+    these assignments, a nonempty remainder with no forced old row has either
+    no cover or an alternative cover along a cycle or a path to an unused row.
+    The caller blocks the whole group if even one old row remains unmatched.
+    """
+    result = []
+    while not hits.empty:
+        forced = hits.loc[~hits._old.duplicated(keep=False)]
+        forced = forced.loc[~forced._new.duplicated(keep=False)]
+        if forced.empty:
+            break
+        result.append(forced)
+        hits = hits.loc[~hits._new.isin(forced._new)]
+    return pd.concat(result, ignore_index=True) if result else hits.iloc[:0]
 
 
 def reconcile(old, fresh):
@@ -33,17 +53,21 @@ def reconcile(old, fresh):
         # Require at least one nonzero side and the net or opposite side.
         amounts = pairs[MONEY]
         same = amounts.notna().sum(axis=1).ge(2) & amounts.fillna(0).ne(0).any(axis=1)
+        same &= ~amounts.isin([np.inf, -np.inf]).any(axis=1)
         for col in DETAIL + MONEY:
             same &= pairs[col].isna() | pairs[col].eq(pairs[col + "_new"]).fillna(False)
         hits = pairs.loc[same, ["_old", "_new"]]
-        matched = hits.loc[~hits._old.duplicated(keep=False) & ~hits._new.duplicated(keep=False)]
+        matched = _forced_pairs(hits)
 
     # If any old row lacks a unique match, hold the entire seat for that day.
     # This includes seats with multiple plausible reasons or changed amounts.
     unresolved = old.loc[~old.index.isin(matched._old), GROUP]
     blocked = pd.MultiIndex.from_frame(fresh[GROUP]).isin(pd.MultiIndex.from_frame(unresolved))
     blocked |= (
-        fresh.duplicated(keys, keep=False) | fresh[keys].isna().any(axis=1) | fresh[MONEY].isna().all(axis=1)
+        fresh.duplicated(keys, keep=False)
+        | fresh[keys].isna().any(axis=1)
+        | fresh[MONEY].isna().all(axis=1)
+        | fresh[MONEY].isin([np.inf, -np.inf]).any(axis=1)
     ).to_numpy()
     if blocked.any():
         blocked = pd.MultiIndex.from_frame(fresh[GROUP]).isin(

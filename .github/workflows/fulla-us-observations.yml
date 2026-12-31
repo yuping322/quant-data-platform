@@ -1,0 +1,57 @@
+name: Record US closing observations for FullA
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Collect and validate without publishing
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: fulla-us-observations
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.repository == 'yuping322/quant-data-platform' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install pinned dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Acquire::Retries=4 install -y -qq rclone
+          python -m pip install -q -c scripts/fulla-constraints.txt -e .
+      - name: Verify SPY and VIX closes for the same completed session
+        run: |
+          set -euo pipefail
+          python -m scripts.fulla_us_observations collect "$RUNNER_TEMP/us" > "$RUNNER_TEMP/result.json"
+          jq '{rows,last_us_session,observed_at,sha256}' "$RUNNER_TEMP/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Append one immutable observation and verify remote bytes
+        if: success() && !inputs.dry_run
+        env:
+          LAKE: ${{ vars.GDRIVE_LAKE_PATH || 'gdrive:Shared_Quant_Market_Data_FullA' }}
+          CONF: ${{ secrets.RCLONE_CONF }}
+          RCLONE_TPSLIMIT: '3'
+        run: |
+          set -euo pipefail
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/rclone.conf"
+          trap 'unlink "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$CONF" > "$RCLONE_CONFIG"
+          unset CONF
+          name=$(jq -er '.file' "$RUNNER_TEMP/result.json")
+          [[ "$name" =~ ^us_v1_[0-9]{8}T[0-9]{12}_[a-f0-9]{64}\.parquet$ ]]
+          path="$RUNNER_TEMP/us/$name"
+          dest="$LAKE/observations/us/$name"
+          rclone copyto "$path" "$dest" --immutable --checksum --retries 4
+          rclone cat "$dest" | cmp - "$path"
+          echo "US observations verified" >> "$GITHUB_STEP_SUMMARY"

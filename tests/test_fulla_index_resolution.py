@@ -199,3 +199,52 @@ def test_empty_month_needs_a_recent_verified_snapshot(tmp_path, case):
         assert item["state"] == "failed"
         assert item["missing_codes"] == ["I", "J"]
         assert result["index_components"]["state"] == "blocked"
+
+
+@pytest.mark.parametrize("table", NAMES)
+def test_membership_change_holds_whole_batch_but_new_date_can_rebalance(tmp_path, table):
+    from scripts.fulla_coverage import append
+
+    root = tmp_path / "market_data"
+    old = pd.DataFrame({"index_code": ["I"], "date": PRIOR, "symbol": "A", "weight": 100.0})
+    new = old.assign(date=END, symbol="B")
+    assert append(root, table, old, "test")["added"] == 1
+    result = append(root, table, pd.concat([old.assign(symbol="B"), new]), "test")
+    assert result["state"] == "conflict" and result["added"] == 0 and result["held"] == 2
+    assert result["membership_differences"] == {
+        "sessions": 1,
+        "archive_only_members": 1,
+        "source_only_members": 1,
+        "duplicate_member_rows": 0,
+    }
+    assert pd.read_parquet(tmp_path / result["review_file"]).date.tolist() == [PRIOR]
+    assert read(root, table).symbol.tolist() == ["A"]
+    assert append(root, table, new, "test")["added"] == 1
+
+
+@pytest.mark.parametrize("changed", NAMES)
+def test_review_existing_sets_before_appending_either_index_table(tmp_path, changed):
+    root = tmp_path / "market_data"
+    seed(root)
+    if changed == "index_components":
+        folder = root / "snapshot" / "index_components"
+        folder.mkdir(parents=True)
+        pd.DataFrame({"index_code": ["I"], "date": PRIOR, "symbol": "stale"}).to_parquet(
+            folder / "prior.parquet"
+        )
+
+    def query(api, **kw):
+        code = kw["index_code"]
+        previous = rows(code, PRIOR)
+        if changed == "index_weight" and code == "I":
+            previous = previous.assign(con_code="replacement")
+        return pd.concat([previous, rows(code, END)], ignore_index=True)
+
+    result = extra.update(root, END, "weekly", END, query, datasets=NAMES)
+    item = result["index_weight"]["benchmarks"]["I"]
+    assert item["state"] == "membership_conflict"
+    assert item["membership_differences"][changed]["archive_only_members"] == 1
+    assert result["index_weight"]["missing_codes"] == ["I"]
+    assert result["index_components"]["state"] == "blocked"
+    assert len(read(root, "index_weight")) == 2
+    assert (tmp_path / item["review_file"]).exists()

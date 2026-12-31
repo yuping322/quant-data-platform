@@ -707,11 +707,19 @@ def _merge_events(
     """Quarantine ambiguous duplicate or conflicting events instead of collapsing or aborting."""
     stats: dict[str, Any] = {"conflicting_rows_held": 0, "existing_key_conflicts": 0}
     keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    fresh = fresh.drop_duplicates().reset_index(drop=True)
     if "rank" in keys:
-        old = event_identity(name, _align_legacy_ranks(name, old, fresh))
+        from scripts.fulla_event_resolution import complete_observations, legacy_alignment_inputs
+
+        count = len(fresh)
+        metrics = [c for c in fresh if c not in (*keys, "_source")]
+        fresh = complete_observations(name, fresh, keys, metrics)
+        if len(fresh) < count:
+            stats["verified_event_projections"] = count - len(fresh)
+        old, candidates = legacy_alignment_inputs(old, fresh, keys)
+        old = _align_legacy_ranks(name, old, candidates)
     if not old.empty and old.duplicated(keys).any():
         raise ValueError(f"{name}: ambiguous existing event identity")
-    fresh = fresh.drop_duplicates().reset_index(drop=True)
     if not fresh.empty:
         ambiguous = fresh[keys].isna().any(axis=1) | fresh.duplicated(keys, keep=False)
         if not old.empty and old[keys].isna().any().any():
@@ -1467,6 +1475,13 @@ def run_backfill(
             for window in money.get("accepted_years", {}).values():
                 history[f"{window['first']}/{window['last']}"] = {**window, "snapshot": new_sid}
             scopes["money_flow"] = history
+            routine["historical_scopes"] = scopes
+        if tables == ["option_iv_evidence"]:
+            scopes = dict(routine.get("historical_scopes") or {})
+            history = dict(scopes.get("option_iv_evidence") or {})
+            for day, sha in results[0]["evidence_sha256"].items():
+                history[day] = {"sha256": sha, "snapshot": new_sid}
+            scopes["option_iv_evidence"] = history
             routine["historical_scopes"] = scopes
         if option_ranges:
             scopes = dict(routine.get("historical_scopes") or {})

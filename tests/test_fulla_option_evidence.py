@@ -161,3 +161,28 @@ def test_sse_out_of_window_is_not_generic_master(monkeypatch):
     )
     with pytest.raises(iv.Pending, match="SSE_date"):
         iv._shanghai(str(DAYS[0]))
+
+
+def test_transport_retry_uses_the_same_dated_query_and_never_retries_a_denied_request(monkeypatch):
+    attempts = []
+
+    def get(session, url, params):
+        attempts.append(params)
+        if len(attempts) < 3:
+            raise iv.requests.ConnectionError()
+        return "ok"
+
+    monkeypatch.setattr(iv, "_request", get)
+    monkeypatch.setattr(iv.time, "sleep", lambda seconds: None)
+    assert iv._get("exchange", day="2025-03-31") == "ok"
+    assert attempts == [{"day": "2025-03-31"}] * 3
+    attempts.clear()
+
+    def denied(*args):
+        attempts.append(403)
+        raise iv.requests.HTTPError(response=SimpleNamespace(status_code=403))
+
+    monkeypatch.setattr(iv, "_request", denied)
+    with pytest.raises(iv.requests.HTTPError):
+        iv._get("exchange")
+    assert attempts == [403]

@@ -16,6 +16,8 @@ from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.storage._parquet import write_atomic_parquet
 from qdata.time_utils import parse_date_series
 from scripts.fulla_event_resolution import (
+    PROJECTION_TABLES,
+    RANK_FIELDS,
     REPLAY_GROUPS,
     complete_observations,
     qualified_listings,
@@ -52,21 +54,7 @@ def keys_for(frame, keys):
     return pd.MultiIndex.from_frame(out)
 
 
-_PLEDGE_ORDER = (
-    "pledgee",
-    "start_date",
-    "end_date",
-    "is_release",
-    "release_date",
-    "pledge_shares",
-    "is_buyback",
-)
-_RANK_ORDER = {
-    "dragon_tiger_detail": ("buy_amount", "sell_amount", "net_amount"),
-    "shareholder_changes": ("after_shares", "change_shares", "avg_price"),
-    "equity_pledge": _PLEDGE_ORDER,
-    "stock_pledge_detail": _PLEDGE_ORDER,
-}
+_RANK_ORDER = {"dragon_tiger_detail": ("buy_amount", "sell_amount", "net_amount"), **RANK_FIELDS}
 _EVENT_KEYS = {*_RANK_ORDER, "repurchase", "stock_announcement", "stock_suspend", "analyst_report"}
 
 
@@ -436,10 +424,35 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             raise ValueError("missing observation")
     if "_source" in schema:
         data["_source"] = origin
-    data = complete_observations(name, data.drop_duplicates(), keys, metrics)
+    data = data.drop_duplicates()
+    original_rows = len(data)
+    data = complete_observations(name, data, keys, metrics)
+    projections = original_rows - len(data)
     previous = files_for(source, name)
     audit = {}
-    if previous:
+    preheld = 0
+    if previous and name in PROJECTION_TABLES:
+        # A null field in an archived observation cannot validate conflicting
+        # values in today's batch. Preserve both claims before seen-key filtering.
+        disputed = data.duplicated(keys, keep=False)
+        if disputed.any():
+            preheld = int(disputed.sum())
+            audit["ambiguous_review_file"] = _quarantine(source, name, "ambiguous", data.loc[disputed])
+            data = data.loc[~disputed].copy()
+    if previous and name in {"index_weight", "index_components"}:
+        from scripts.fulla_index_resolution import membership_conflicts
+
+        prior = read(source, name, ["index_code", "date", "symbol"])
+        drift, held = membership_conflicts(prior, data)
+        if drift:
+            return {
+                "state": "conflict",
+                "added": 0,
+                "held": len(data),
+                "membership_differences": drift,
+                "review_file": _quarantine(source, name, "membership", held),
+            }
+    if previous and not data.empty:
         # Minute feeds can use different closing conventions. Retain entire observed sessions.
         minute = name in ("stock_minute", "index_minute")
         identity = [k for k in keys if k != "time"] if minute else keys
@@ -457,7 +470,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     ambiguous = data.duplicated(keys, keep=False)
     if ambiguous.any():
         audit["ambiguous_review_file"] = _quarantine(source, name, "ambiguous", data.loc[ambiguous])
-    rejected = int(ambiguous.sum()) + sum(date_issues.values())
+    rejected = preheld + int(ambiguous.sum()) + sum(date_issues.values())
     data = data[~ambiguous].sort_values(keys).reset_index(drop=True)
     if not data.empty:
         layer = previous[0].relative_to(source).parts[0] if previous else contract.metadata["storage_layer"]
@@ -478,6 +491,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             "verified_replay_file",
         }:
             report["state"] = "conflict"
+    if projections and name in RANK_FIELDS:
+        report["verified_event_projections"] = projections
     if date_issues:
         report["held_disclosure_dates"] = date_issues
     return report

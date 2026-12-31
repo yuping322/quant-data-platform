@@ -7,7 +7,7 @@ from datetime import timedelta
 import pandas as pd
 
 from qdata.time_utils import parse_date_series
-from scripts.fulla_coverage import MONTHLY_MAX_AGE, read
+from scripts.fulla_coverage import MONTHLY_MAX_AGE, _quarantine, read
 
 USABLE = {"observed", "lagging", "archive_only"}
 
@@ -47,6 +47,44 @@ def _complete(data):
         and not data.weight.lt(0).any()
         and data.groupby("date").weight.sum().between(98, 102).all()
     )
+
+
+def membership_conflicts(old, incoming):
+    """Compare complete index-day sets only where that index-day already exists."""
+    if old.empty or incoming.empty:
+        return {}, incoming.iloc[:0]
+    group = ["index_code", "date"]
+    keys = [*group, "symbol"]
+
+    def normalize(frame):
+        data = frame[keys].copy()
+        data["date"] = parse_date_series(data.date, errors="raise")
+        for col in ("symbol", "index_code"):
+            data[col] = data[col].astype("string").str.strip()
+        return data
+
+    before, after = normalize(old), normalize(incoming)
+    old_groups = pd.MultiIndex.from_frame(before[group])
+    new_groups = pd.MultiIndex.from_frame(after[group])
+    shared = old_groups.unique().intersection(new_groups.unique())
+    if shared.empty:
+        return {}, incoming.iloc[:0]
+    left = before.loc[old_groups.isin(shared)]
+    right = after.loc[new_groups.isin(shared)]
+    a, b = pd.MultiIndex.from_frame(left), pd.MultiIndex.from_frame(right)
+    removed = left.loc[~a.isin(b)]
+    added = right.loc[~b.isin(a)]
+    repeated = pd.concat([left.loc[a.duplicated(keep=False)], right.loc[b.duplicated(keep=False)]])
+    issues = pd.concat([removed, added, repeated])
+    if issues.empty:
+        return {}, incoming.iloc[:0]
+    affected = pd.MultiIndex.from_frame(issues[group]).unique()
+    return {
+        "sessions": len(affected),
+        "archive_only_members": len(removed),
+        "source_only_members": len(added),
+        "duplicate_member_rows": len(repeated),
+    }, incoming.loc[new_groups.isin(affected)]
 
 
 def _fetch(refresh, code, start, stop):
@@ -102,9 +140,9 @@ def _request(refresh, code, windows, required, routine):
 def index_observations(refresh, start, *, routine=False):
     """Return all exact source dates or fail the batch with per-index aggregates."""
     stop = refresh.end
-    columns = ["index_code", "date"]
+    columns = ["index_code", "date", "symbol"]
     if routine:
-        columns.extend(["symbol", "weight"])
+        columns.append("weight")
     prior = read(refresh.source, "index_weight", columns)
     if prior.empty or prior.index_code.isna().any():
         raise ValueError("No published benchmark universe")
@@ -122,6 +160,16 @@ def index_observations(refresh, start, *, routine=False):
         periods = pd.period_range(start, stop, freq="M")
         windows = [(max(start, p.start_time.date()), min(stop, p.end_time.date())) for p in periods]
         required = {p for p in periods if p.start_time.date() >= start and p.end_time.date() <= stop}
+    # Check both tables before either can append a changed same-day universe.
+    # An entirely new index-day is accepted without carrying any members forward.
+    panels = {
+        "index_weight": prior,
+        "index_components": read(refresh.source, "index_components", ["index_code", "date", "symbol"]),
+    }
+    for name, panel in panels.items():
+        if not panel.empty:
+            dates = parse_date_series(panel.date, errors="raise")
+            panels[name] = panel.loc[dates.between(pd.Timestamp(start), pd.Timestamp(stop))]
     benchmarks = {}
     frames = []
     for code in sorted(prior.index_code.unique()):
@@ -163,6 +211,15 @@ def index_observations(refresh, start, *, routine=False):
             else:
                 item["state"] = "lagging"
         if not frame.empty:
+            for name, panel in panels.items():
+                if panel.empty:
+                    continue
+                drift, held = membership_conflicts(panel.loc[panel.index_code.eq(code)], frame)
+                if drift:
+                    item["state"] = "membership_conflict"
+                    item.setdefault("membership_differences", {})[name] = drift
+                    if routine:
+                        item["review_file"] = _quarantine(refresh.source, "index_weight", "membership", held)
             frames.append(frame)
     if any(item["state"] not in USABLE for item in benchmarks.values()):
         raise BenchmarkError(benchmarks)
