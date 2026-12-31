@@ -8,10 +8,14 @@ import pandas as pd
 import requests
 
 from ._free_utils import normalize_cn_symbol, normalize_iso_date, resolve_instruments
+from ._kline import KlineCooldown
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
 
 
 class AkShareMarketProvider:
+    def __init__(self, *, cooldown: KlineCooldown | None = None):
+        self.cooldown = cooldown or KlineCooldown()
+
     def capabilities(self) -> tuple[ProviderBinding, ...]:
         from .registry import default_bindings
 
@@ -46,6 +50,7 @@ class AkShareMarketProvider:
             symbols = resolve_instruments(request.instruments, request.parameters, ())
             if not symbols:
                 return ProviderResponse(error="stock_zh_a_hist requires instruments")
+            self.cooldown.check()
             prices = getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
             frames = []
             for symbol in symbols:
@@ -60,8 +65,8 @@ class AkShareMarketProvider:
                             end_date=end.replace("-", ""),
                         )
                         break
-                    except (requests.ConnectionError, requests.Timeout):
-                        if attempt == 2:
+                    except requests.RequestException as exc:
+                        if self.cooldown.rejected(exc) or isinstance(exc, requests.HTTPError) or attempt == 2:
                             raise
                         time.sleep(2**attempt)
                 if raw.empty:

@@ -545,6 +545,56 @@ def _normalize_financial_income(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_BALANCE_FIELDS = {
+    "total_assets": "total_assets",
+    "total_cur_assets": "total_current_assets",
+    "total_nca": "total_non_current_assets",
+    "total_liab": "total_liabilities",
+    "total_cur_liab": "total_current_liabilities",
+    "total_ncl": "total_non_current_liabilities",
+    "total_hldr_eqy_inc_min_int": "total_equity",
+    "total_hldr_eqy_exc_min_int": "equity_parent",
+    "total_share": "total_shares",
+    "cap_rese": "capital_reserve",
+    "surplus_rese": "surplus_reserve",
+    "undistr_porfit": "undistributed_profit",
+    "money_cap": "cash_equivalents",
+    "lt_borr": "long_term_debt",
+    "st_borr": "short_term_loan",
+    "non_cur_liab_due_1y": "noncurrent_liab_1y",
+    "bond_payable": "bonds_payable",
+    "fix_assets": "fixed_assets",
+    "notes_receiv": "notes_receivable",
+    "accounts_receiv": "accounts_receivable",
+    "inventories": "inventory",
+    "prepayment": "prepayments",
+    "intan_assets": "intangible_assets",
+    "acct_payable": "accounts_payable",
+    "contract_assets": "contract_assets",
+    "contract_liab": "contract_liabilities",
+    "minority_int": "minority_interest",
+    "goodwill": "goodwill",
+    "oth_receiv": "other_receivables",
+    "notes_payable": "notes_payable",
+    "cip": "construction_in_progress",
+    "adv_receipts": "advance_receipts",
+    "payroll_payable": "employee_benefits_payable",
+    "taxes_payable": "tax_payable",
+    "div_payable": "dividend_payable",
+    "int_payable": "interest_payable",
+    "lt_eqt_invest": "long_term_equity_investment",
+    "invest_real_estate": "investment_property",
+    "defer_tax_assets": "deferred_tax_assets",
+    "defer_tax_liab": "deferred_tax_liabilities",
+    "oth_cur_assets": "other_current_assets",
+    "oth_nca": "other_non_current_assets",
+    "oth_cur_liab": "other_current_liabilities",
+    "oth_ncl": "other_non_current_liabilities",
+    "use_right_assets": "right_of_use_assets",
+    "oth_eqt_tools": "other_equity_instruments",
+}
+
+
 def _normalize_financial_balance(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame()
     out["symbol"] = df["ts_code"].astype(str)
@@ -553,55 +603,7 @@ def _normalize_financial_balance(df: pd.DataFrame) -> pd.DataFrame:
     out["report_type"] = (
         _safe_str_series(df["report_type"]).fillna("1") if "report_type" in df.columns else "1"
     )
-    mapping = {
-        "total_assets": "total_assets",
-        "total_cur_assets": "total_current_assets",
-        "total_nca": "total_non_current_assets",
-        "total_liab": "total_liabilities",
-        "total_cur_liab": "total_current_liabilities",
-        "total_ncl": "total_non_current_liabilities",
-        "total_hldr_eqy_inc_min_int": "total_equity",
-        "total_hldr_eqy_exc_min_int": "equity_parent",
-        "total_share": "total_shares",
-        "cap_rese": "capital_reserve",
-        "surplus_rese": "surplus_reserve",
-        "undistr_porfit": "undistributed_profit",
-        "money_cap": "cash_equivalents",
-        "lt_borr": "long_term_debt",
-        "st_borr": "short_term_loan",
-        "non_cur_liab_due_1y": "noncurrent_liab_1y",
-        "bond_payable": "bonds_payable",
-        "fix_assets": "fixed_assets",
-        "notes_receiv": "notes_receivable",
-        "accounts_receiv": "accounts_receivable",
-        "inventories": "inventory",
-        "prepayment": "prepayments",
-        "intan_assets": "intangible_assets",
-        "acct_payable": "accounts_payable",
-        "contract_assets": "contract_assets",
-        "contract_liab": "contract_liabilities",
-        "minority_int": "minority_interest",
-        "goodwill": "goodwill",
-        "oth_receiv": "other_receivables",
-        "notes_payable": "notes_payable",
-        "cip": "construction_in_progress",
-        "adv_receipts": "advance_receipts",
-        "payroll_payable": "employee_benefits_payable",
-        "taxes_payable": "tax_payable",
-        "div_payable": "dividend_payable",
-        "int_payable": "interest_payable",
-        "lt_eqt_invest": "long_term_equity_investment",
-        "invest_real_estate": "investment_property",
-        "defer_tax_assets": "deferred_tax_assets",
-        "defer_tax_liab": "deferred_tax_liabilities",
-        "oth_cur_assets": "other_current_assets",
-        "oth_nca": "other_non_current_assets",
-        "oth_cur_liab": "other_current_liabilities",
-        "oth_ncl": "other_non_current_liabilities",
-        "use_right_assets": "right_of_use_assets",
-        "oth_eqt_tools": "other_equity_instruments",
-    }
-    for src, dst in mapping.items():
+    for src, dst in _BALANCE_FIELDS.items():
         if src in df.columns:
             out[dst] = _num(df, src)
     for source, target in (("total_current_assets", "current_assets"),
@@ -750,12 +752,20 @@ class TushareProvider(Provider):
     def _pages(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
         return collect_pages(lambda limit, offset: self._call(endpoint, **kwargs, limit=limit, offset=offset))
 
-    def _confirm_balance(self, group: pd.DataFrame, keys: list[str]) -> pd.DataFrame | None:
+    def _confirm_balance(
+        self, group: pd.DataFrame, keys: list[str], audit: dict[str, Any]
+    ) -> pd.DataFrame | None:
         """Accept only a single actual filing covering every value in the sparse VIP copies."""
         if "_revision_flag" not in group or group[keys].isna().any().any():
             return None
         flags = pd.to_numeric(group["_revision_flag"], errors="coerce")
         values = group.drop(columns="_revision_flag")
+        audit["sparse_fields"] = [
+            name for name in _BALANCE_FIELDS.values()
+            if name in values and values[name].isna().any() and values[name].notna().any()
+        ]
+        audit["conflicting_fields"] = int(values.nunique(dropna=True).gt(1).sum())
+        audit["unmarked"] = int(flags.eq(0).sum())
         if not flags.eq(0).all() or values.nunique(dropna=True).gt(1).any():
             return None
         row = values.iloc[0]
@@ -765,13 +775,18 @@ class TushareProvider(Provider):
                 ts_code=row["symbol"],
                 period=_fmt_ts_date(row["report_date"]),
                 report_type=row["report_type"],
+                fields=",".join(("ts_code", "end_date", "ann_date", "f_ann_date",
+                                 "report_type", "update_flag", *_BALANCE_FIELDS)),
             )
+            audit["lookup_rows"] = len(raw)
             if raw.empty or not {"report_type", "update_flag"} <= set(raw):
                 return None
             candidate = _normalize_financial_balance(raw)
-            same = candidate[keys].eq(row[keys], axis="columns").all(axis=1)
+            same = candidate[keys].eq(row[keys], axis="columns").fillna(False).all(axis=1)
             matched = candidate.loc[same].drop_duplicates()
-            if len(matched) != 1 or not pd.to_numeric(raw.loc[same, "update_flag"]).eq(0).all():
+            audit["matches"] = len(matched)
+            audit["unmarked_matches"] = int(pd.to_numeric(raw.loc[same, "update_flag"]).eq(0).sum())
+            if len(matched) != 1 or audit["unmarked_matches"] != int(same.sum()):
                 return None
             observed = values.notna().any()
             fields = list(observed.index[observed])
@@ -782,6 +797,7 @@ class TushareProvider(Provider):
                 return None
             return matched.reindex(columns=values.columns)
         except Exception:
+            audit["lookup_failed"] = True
             # Missing access, unavailable endpoint or malformed response cannot clear a conflict.
             return None
 
@@ -916,9 +932,11 @@ class TushareProvider(Provider):
             keys = list(DEFAULT_CONTRACTS.get(dataset).storage_key)
             clean, held, resolved = resolve_revisions(result, keys)
             confirmed = 0
+            evidence: list[dict[str, Any]] = []
             if dataset == "financial_balance" and not held.empty and len(held) <= 6:
                 for _, group in held.groupby(keys, dropna=False):
-                    confirmation = self._confirm_balance(group, keys)
+                    evidence.append({})
+                    confirmation = self._confirm_balance(group, keys, evidence[-1])
                     if confirmation is not None:
                         clean = pd.concat([clean, confirmation], ignore_index=True)
                         held = held.drop(index=group.index)
@@ -927,6 +945,8 @@ class TushareProvider(Provider):
                 # Preserve every unresolved row for raw capture and duplicate-key rejection.
                 clean = pd.concat([clean, held.drop(columns="_revision_flag", errors="ignore")],
                                   ignore_index=True)
+            if evidence:
+                clean.attrs["balance_checks"] = evidence
             clean.attrs.update(input_rows=len(raw), resolved_revisions=resolved,
                                confirmed_filings=confirmed, unresolved_rows=len(held))
             return clean

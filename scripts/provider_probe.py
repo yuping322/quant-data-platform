@@ -54,7 +54,13 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
     provider = registry.get(binding.source_id)
     if provider is None:
         return {"status": "unsupported"}
-    response = provider.fetch(request)
+    response = registry.fetch(binding.source_id, request)
+    failures = response.metadata.get("failures", {})
+    route = {}
+    if binding.source_id in failures:
+        route["primary_status"] = failures[binding.source_id]
+        if not response.error:
+            route["actual_source"] = response.metadata["actual_source"]
     if response.error:
         for reason in (
             "Repeated or overlapping provider page",
@@ -64,7 +70,7 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         ):
             if reason in response.error:
                 return {"status": "fetch_failed", "reason": reason}
-        return {"status": "fetch_failed"}
+        return {"status": "fetch_failed", **route}
     frame = response.data
     if frame is None or frame.empty:
         return {"status": "empty", "rows": 0}
@@ -76,9 +82,14 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         nullable_pk_cols=contract.metadata.get("nullable_pk_cols", ()),
         table=binding.dataset,
     )
+    if binding.dataset == "financial_balance" and "balance_checks" in frame.attrs:
+        route["balance_checks"] = frame.attrs["balance_checks"]
     partition = dataset_gate(frame, partition_field=contract.partition_spec)
     return {
-        "status": "ok" if gate.passed and partition.passed else "invalid",
+        "status": ("fallback" if "actual_source" in route else "ok")
+        if gate.passed and partition.passed
+        else "invalid",
+        **route,
         "rows": len(frame),
         "duplicates": gate.metrics["duplicate_keys"],
         **{
@@ -110,7 +121,7 @@ def main() -> int:
         bindings = tuple(b for b in bindings if b.endpoint in ("push2his_kline", "stock_zh_a_hist"))
         if len(bindings) != 3:
             raise SystemExit("Missing EastMoney market bindings")
-    failed = 0
+    failed = fallbacks = 0
     for index, binding in enumerate(bindings):
         if index and args.source != "tushare":
             time.sleep(2)
@@ -119,13 +130,18 @@ def main() -> int:
             result = check(registry, binding, request)
         except Exception:
             result = {"status": "exception"}
-        failed += int(result["status"] != "ok")
+        fallbacks += int(result["status"] == "fallback")
+        failed += int(result["status"] not in ("ok", "fallback"))
         print(
             json.dumps({"source": binding.source_id, "table": binding.dataset, **result}, allow_nan=False),
             flush=True,
         )
-    print(f"{len(bindings) - failed}/{len(bindings)} passed")
-    return int(bool(failed))
+    print(
+        f"{len(bindings) - failed - fallbacks}/{len(bindings)} passed directly, "
+        f"{fallbacks} via fallback, {failed} unavailable"
+    )
+    # A working alternate is useful, but this is still a native-source check.
+    return int(bool(failed or fallbacks))
 
 
 if __name__ == "__main__":

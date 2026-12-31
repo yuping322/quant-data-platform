@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .spi import Provider, ProviderBinding
+from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 # AKShare is an SDK brand, not an upstream.  Where the real upstream is known it
 # is named, so provenance does not claim a source that never served the bytes.
@@ -471,6 +471,17 @@ class ProviderRegistry:
         self._providers[source_id] = provider
         return provider
 
+    def fetch(self, source_id: str, request: ProviderRequest) -> ProviderResponse:
+        """Fetch with explicit provenance. get(source_id).fetch remains strict for raw ingestion."""
+        from ._kline import ROUTES, fetch_prices
+
+        provider = self.get(source_id)
+        if provider is None:
+            return ProviderResponse(error="Unregistered provider")
+        if source_id in ROUTES:
+            return fetch_prices(self, source_id, request)
+        return provider.fetch(request)
+
     def available(self) -> tuple[str, ...]:
         return tuple(sorted(set(self._providers) | set(self._factories)))
 
@@ -498,19 +509,21 @@ def register_tushare_provider(
 
 def register_free_providers(registry: ProviderRegistry) -> tuple[ProviderBinding, ...]:
     """Register public sources without importing any optional SDK."""
+    from ._kline import KlineCooldown
     from .akshare_market import AkShareMarketProvider
     from .eastmoney import EastMoneyF10Provider, EastMoneyMarketProvider
     from .macro import AKSHARE_FX_BINDING, FRED_FX_BINDING, MacroFreeProvider
     from .sina import SinaF10Provider
     from .tencent import TencentQuoteProvider
 
+    cooldown = KlineCooldown()
     providers: tuple[Provider, ...] = (
         EastMoneyF10Provider(),
-        EastMoneyMarketProvider(),
+        EastMoneyMarketProvider(cooldown=cooldown),
         TencentQuoteProvider(),
         SinaF10Provider(),
         MacroFreeProvider(),
-        AkShareMarketProvider(),
+        AkShareMarketProvider(cooldown=cooldown),
     )
     registered: list[ProviderBinding] = []
     for prov in providers:

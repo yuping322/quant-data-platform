@@ -29,6 +29,7 @@ from ._free_utils import (
     resolve_instruments,
     statutory_pub_date,
 )
+from ._kline import KlineCooldown
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -501,9 +502,11 @@ class EastMoneyMarketProvider(Provider):
         self,
         *,
         timeout: float = 15.0,
+        cooldown: KlineCooldown | None = None,
         user_agent: str = DEFAULT_USER_AGENT,
         http_get: Callable[[str, dict[str, Any] | None], tuple[int, bytes]] | None = None,
     ) -> None:
+        self.cooldown = cooldown or KlineCooldown()
         self.timeout = timeout
         self.user_agent = user_agent
         self._http_get = http_get
@@ -511,6 +514,8 @@ class EastMoneyMarketProvider(Provider):
     def _get(
         self, url: str, params: dict[str, Any] | None = None, *, referer: str | None = None
     ) -> tuple[int, bytes]:
+        if url == EM_KLINE_URL:
+            self.cooldown.check()
         if self._http_get is not None:
             return self._http_get(url, params)
         headers = {"User-Agent": self.user_agent}
@@ -521,8 +526,10 @@ class EastMoneyMarketProvider(Provider):
                 resp = requests.get(url, params=params, headers=headers, timeout=self.timeout)
                 resp.raise_for_status()
                 return resp.status_code, resp.content
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 2:
+            except requests.RequestException as exc:
+                if url == EM_KLINE_URL and self.cooldown.rejected(exc):
+                    raise
+                if isinstance(exc, requests.HTTPError) or attempt == 2:
                     raise
                 time.sleep(2**attempt)
         raise RuntimeError("EastMoney retry budget exhausted")

@@ -153,3 +153,77 @@ def test_renamed_akshare_market_and_macro_endpoints(monkeypatch):
         == 7.1335
     )
     assert len(macro.fetch(ProviderRequest("bond_yield", start=DAY, end=DAY)).data) == 1
+
+
+def test_registry_kline_rejects_partial_prices_and_records_actual_source(monkeypatch):
+    registry = ProviderRegistry()
+    bindings = register_free_providers(registry)
+    primary = "akshare.eastmoney.stock_zh_a_hist"
+    binding = next(b for b in bindings if b.source_id == primary)
+    req = ProviderRequest("stock_daily", ("600519.SH", "600000.SH"), DAY, DAY)
+    bars = pd.DataFrame(
+        {
+            "symbol": list(req.instruments),
+            "date": DAY,
+            "open": 9,
+            "high": 10,
+            "low": 8,
+            "close": 10,
+            "adjust": "none",
+        }
+    )
+    for name, frame in [
+        (primary, bars.iloc[:1]),
+        ("tencent.quote.stock_daily", bars.assign(low=11)),
+        ("sina.quote.stock_daily", bars),
+    ]:
+        monkeypatch.setattr(registry.get(name), "fetch", lambda r, data=frame: ProviderResponse(data=data))
+    result = registry.fetch(primary, req)
+    assert result.data["_source"].tolist() == ["sina.quote.stock_daily"] * 2
+    assert result.metadata["failed_sources"] == [primary, "tencent.quote.stock_daily"]
+    assert result.metadata["requested_source"] == primary
+    assert len(registry.get(primary).fetch(req).data) == 1
+    probe = check(registry, binding, req)
+    assert probe["status"] == "fallback" and probe["actual_source"] == "sina.quote.stock_daily"
+    for bad in (
+        bars.assign(adjust="qfq"),
+        bars.assign(symbol="000001.SZ"),
+        bars.assign(close=None),
+        bars.assign(date="2025-01-01"),
+        bars.assign(_source=primary),
+        pd.concat([bars, bars]),
+    ):
+        monkeypatch.setattr(
+            registry.get("sina.quote.stock_daily"), "fetch", lambda r, data=bad: ProviderResponse(data=data)
+        )
+        assert registry.fetch(primary, req).error
+
+
+def test_market_rate_limit_shared_by_public_adapters(monkeypatch):
+    import sys
+
+    from qdata.providers import _kline
+
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+    calls = []
+    now = [1000.0]
+    monkeypatch.setattr(_kline, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def blocked(*args, **kwargs):
+        calls.append(1)
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "600"
+        raise requests.HTTPError(response=response)
+
+    monkeypatch.setattr(requests, "get", blocked)
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_zh_a_hist=blocked))
+    req = ProviderRequest("index_daily", ("000300.SH",), DAY, DAY)
+    assert registry.get("eastmoney.kline.index_daily").fetch(req).error
+    stock = registry.get("akshare.eastmoney.stock_zh_a_hist")
+    stock_req = ProviderRequest("stock_daily", ("600519.SH",), DAY, DAY)
+    now[0] += 500
+    assert "cooling down" in stock.fetch(stock_req).error and len(calls) == 1
+    now[0] += 101
+    assert stock.fetch(stock_req).error and len(calls) == 2
