@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 
 from qdata.providers import TushareProvider
-from qdata.time_utils import parse_date_series
+from qdata.time_utils import parse_date_series, shanghai_now
 from scripts.fulla_coverage import APIS, LEGACY, META, append, files_for, max_day, read
 from scripts.fulla_derived import derive, recent
 from scripts.fulla_index_resolution import BenchmarkError, index_observations
@@ -198,6 +198,7 @@ class Refresh:
         self.fallbacks = {}
         self.end = end
         self.observed = observed
+        self.share_clock = None
         self.period = days
         self.start = end - timedelta(days=days)
         self.call = lru_cache(maxsize=96)(call)
@@ -599,7 +600,10 @@ class Refresh:
             frame = normalized(self.batches("fund_share"), {"ts_code": "etf_code"})
             if frame.empty:
                 return frame, "fund_share"
-            return etf_publication(frame, self.observed, shares=True), "fund_share"
+            # Real acquisitions can cross midnight. Use the completion of the
+            # last page as a conservative receipt for all rows in this group.
+            stamp = self.share_clock() if self.share_clock is not None else None
+            return etf_publication(frame, self.observed, shares=True, receipt=stamp), "fund_share"
         else:
             markets = ("E", "O") if name == "fund_nav" else ("E",)
             frame = normalized(
@@ -984,6 +988,7 @@ def update(
     _, demand = projections()
     if budget is None:
         budget = 2100 if mode == "monthly" else 1200
+    live = call is None
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call
     start = time.monotonic()
@@ -998,7 +1003,10 @@ def update(
 
     @cache
     def window(days):
-        return Refresh(source, end, observed, days, shared)
+        refresh = Refresh(source, end, observed, days, shared)
+        if live:
+            refresh.share_clock = shanghai_now
+        return refresh
 
     @cache
     def available(parent):
@@ -1074,7 +1082,9 @@ def update(
                     report["state"] = "cached"
             if name == "etf_share_flow" and not frame.empty and frame.ann_date.isna().any():
                 report.update(
-                    observation_only=int(frame.ann_date.isna().sum()), observation_day=str(observed)
+                    observation_only=int(frame.ann_date.isna().sum()),
+                    observation_day=str(frame["_share_receipt_time"].iloc[0])[:10]
+                    if "_share_receipt_time" in frame else str(observed),
                 )
             if frame.attrs.get("missing_org_rows"):
                 report["missing_org_rows"] = int(frame.attrs["missing_org_rows"])

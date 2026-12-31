@@ -339,6 +339,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         schema["_source"] = "string"
     if name in ("fund_portfolio", "revenue_composition", "institution_holdings"):
         schema.update(ann_date="date", fetch_date="date")
+    if name == "etf_share_flow" and "_share_receipt_time" in frame:
+        schema.update(_share_receipt_time="string", _share_availability_source="string")
     if name == "audit_opinion" and "announce_date" not in frame and "ann_date" in frame:
         frame = frame.rename(columns={"ann_date": "announce_date"})
     if name == "revenue_composition":
@@ -396,7 +398,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     metrics = [
         c
         for c in data
-        if c != "_unit_version"
+        if c not in {"_unit_version", "_share_receipt_time", "_share_availability_source"}
         and c not in (*keys, "_source", "source", "fetch_date", "ann_date", "announce_date", "first_seen_at")
     ]
     # These keys themselves encode a membership, a named theme or a visit.

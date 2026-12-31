@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from qdata.time_utils import parse_date_series
+from qdata.time_utils import SHANGHAI_TZ, parse_date_series
 from scripts.fulla_optional import convert_euros
 
 # Eastmoney's China / US government yield series. Do not take US yields or GDP from this feed.
@@ -78,7 +78,7 @@ class InvalidNAV(ValueError):
         self.count = count
 
 
-def etf_publication(frame, observed, *, shares=False):
+def etf_publication(frame, observed, *, shares=False, receipt=None):
     data = frame.copy()
     data["date"] = parse_date_series(data.date, errors="raise")
     if "ann_date" not in data:
@@ -92,7 +92,17 @@ def etf_publication(frame, observed, *, shares=False):
         # trade_date + 1 for a history request. Keep ann_date untouched.
         if data.date.gt(pd.Timestamp(observed)).any():
             raise ValueError("future fund share observation")
-        availability = data.ann_date.fillna(pd.Timestamp(observed) + timedelta(days=1))
+        received = observed
+        if receipt is not None:
+            if receipt.tzinfo is None or receipt.astimezone(SHANGHAI_TZ).date() < observed:
+                raise ValueError("Invalid fund share receipt")
+            receipt = receipt.astimezone(SHANGHAI_TZ)
+            received = receipt.date()
+            data["_share_receipt_time"] = receipt.isoformat()
+            data["_share_availability_source"] = np.where(
+                data.ann_date.isna(), "observed_plus_one_day", "source_announcement"
+            )
+        availability = data.ann_date.fillna(pd.Timestamp(received) + timedelta(days=1))
         data["available_at"] = availability.where(availability.gt(data.date), data.date + timedelta(days=1))
         values = pd.to_numeric(data.fd_share, errors="raise")
         if values.isna().any() or not np.isfinite(values).all() or (values < 0).any():
@@ -362,6 +372,7 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
         last = min(first + timedelta(days=30), stop)
         refresh = HistoricalRefresh(source, last, observed, (last - first).days, client.call)
         if "etf_share_flow" in selected:
+            refresh.share_clock = getattr(client, "share_clock", None)
             share_days.update(refresh.days)
         for name in selected:
             if name == "bond_yield":
@@ -414,7 +425,11 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
             else:
                 result = _append(source, name, data, "+".join(sorted(origins[name])))
                 if missing:
-                    result.update(observation_only=missing, observation_day=str(observed))
+                    receipt = data.get("_share_receipt_time")
+                    result.update(
+                        observation_only=missing,
+                        observation_day=str(receipt.max())[:10] if receipt is not None else str(observed),
+                    )
         if name == "etf_share_flow":
             covered = {day for part in chunks[name] for day in part.date.dt.strftime("%Y%m%d").unique()}
             missing_days = sorted(share_days - covered)

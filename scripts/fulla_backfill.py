@@ -42,6 +42,7 @@ from qdata.providers.tushare import (
 )
 from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
+from qdata.time_utils import shanghai_now
 from scripts import fulla_snapshot
 from scripts.fulla_coverage import event_identity, files_for, max_day, read
 from scripts.fulla_daily_basic import backfill_daily_basic
@@ -159,6 +160,7 @@ class TushareBackfillClient:
         self._last_call = 0.0
         self._throttle = Lock()
         self.parallel_pages = True
+        self.share_clock = shanghai_now if pro is None else None
         self.observed = observed or datetime.now(SH_TZ).date()
         self.checkpoint_dir = checkpoint_dir
         self.hits = self.requests = 0
@@ -1499,6 +1501,24 @@ def run_backfill(
             for window in money.get("accepted_years", {}).values():
                 history[f"{window['first']}/{window['last']}"] = {**window, "snapshot": new_sid}
             scopes["money_flow"] = history
+            routine["historical_scopes"] = scopes
+        if tables == ["bse_aliases"]:
+            scopes = dict(routine.get("historical_scopes") or {})
+            alias_checks = dict(scopes.get("bse_aliases") or {})
+            alias_checks[f"{start}/{stop}"] = {
+                "snapshot": new_sid,
+                "mapping_sha256": results[0]["mapping_sha256"],
+                "mapping_valid": results[0]["mapping_valid"],
+                "tables": {
+                    row["table"]: {k: row[k] for k in (
+                        "complete", "alias_filled", "pre_listing", "post_listing", "unmapped",
+                        "unresolved_market", "listing_disputed", "free_float_unresolved",
+                        "existing_alias_keys", "both_daily_codes", "queried_alias_keys",
+                    ) if k in row}
+                    for row in results
+                },
+            }
+            scopes["bse_aliases"] = alias_checks
             routine["historical_scopes"] = scopes
         if tables == ["option_iv_evidence"]:
             scopes = dict(routine.get("historical_scopes") or {})

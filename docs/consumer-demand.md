@@ -129,6 +129,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 | 操作 | 检查对象 | 核实与重跑 |
 |---|---|---|
 | [member_repair](../scripts/fulla_member_repair.py) | 指标、估值、股票换手率、资金流 | 以不复权股票日线为分母，按证券和缺口窗口重查。核对收盘、市值和已有换手率。按交易所、年份、挂牌前和零成交统计余量，后两种分类可能重叠。保留日线外的源记录 |
+| [bse_aliases](../scripts/fulla_member_repair.py) | 北交所新旧代码 | 根据[新旧代码对照表](https://tushare.pro/document/2?doc_id=375)复核另一侧代码。仅在一一对应、上市日及以后、两侧无重复经济记录且原日线收盘核实时接受。保留原始证券日键，证据另记来源代码和映射摘要。与[北交所公告](https://www.bse.cn/service/code_mapping.html)对照，不能仅凭 920 前缀推断旧代码 |
 | [halt_evidence](../scripts/fulla_halts.py) | 停牌原因和复牌日期 | 停牌原因来自与证券及停牌日期匹配的公开记录。复牌日期只写入同时有复牌标识和真实成交的记录。不向停牌日回填未来复牌时间 |
 | [field_repair](../scripts/fulla_field_repair.py) | PCF、PEG、应付账款周转率 | 先补财报与计算基期。按披露时间计算，保留原值。新值同时写入对应的 `_字段名_source` 和 `_字段名_pub_date` |
 | [hygiene](../scripts/fulla_hygiene.py) | 股东、分红、估值、转债与期货 | 对有证据的缺失或错误值定向修正。只有同一报告、同一组实际数值且唯一可证的公告日才可使用 |
@@ -153,7 +154,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ### 份额、净值与跨市场时间
 
-[基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，检查重复代码与日期。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
+[基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，检查重复代码与日期。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。实采跨午夜时按该批最后一页完成的北京时间确定收录日。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
 
 [美股收盘观测工作流](../.github/workflows/fulla-us-observations.yml)在北京时间周二至周六 07:10 和 08:40 采集 [SPY 收盘价](https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy)与 [VIX 收盘值](https://www.cboe.com/tradable_products/vix/vix_historical_data/)。以实际请求和收到时间为准，计划时间不能证明已经收录。独立文件保存在私有库的 `observations/us`，不会切换行情快照。手动执行默认只读。纽约交易日历超出已核实年份时停止。
 

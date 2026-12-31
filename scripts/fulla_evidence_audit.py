@@ -66,27 +66,27 @@ def _iv(db, surface, stats):
                    count(*) FILTER (WHERE isfinite(iv) AND iv<=0) nonpositive
               FROM surface GROUP BY d,u
         ), expected AS (
-            SELECT {stats.day("date")} d, {stats.text("underlying_code")} u, count(*) ref
+            SELECT {stats.day("date")} d, {stats.text("underlying_code")} u, count(*) ref_count
               FROM {SCAN} GROUP BY 1,2
         ), joined AS (
             SELECT *, d IS NOT NULL AND u IS NOT NULL valid_key FROM grouped FULL JOIN expected USING (d,u)
         ), compared AS (
-            SELECT *, coalesce(valid_key AND ref=1 AND n=1 AND missing_iv+bad_iv+nonpositive=0,false) ok
+            SELECT *, coalesce(valid_key AND ref_count=1 AND n=1 AND missing_iv+bad_iv+nonpositive=0,false) ok
               FROM joined
         ), checked AS (
             SELECT *, bool_and(ok) OVER (PARTITION BY d) AS whole_day FROM compared
         )
-        SELECT coalesce(sum(n),0) AS rows, coalesce(sum(ref),0) AS reference_rows,
-            count(*) FILTER (WHERE valid_key AND ref>0) expected_keys,
-            count(*) FILTER (WHERE valid_key AND ref>0 AND n IS NULL) missing_keys,
-            count(*) FILTER (WHERE valid_key AND n>0 AND ref IS NULL) extra_keys,
+        SELECT coalesce(sum(n),0) AS rows, coalesce(sum(ref_count),0) AS reference_rows,
+            count(*) FILTER (WHERE valid_key AND ref_count>0) expected_keys,
+            count(*) FILTER (WHERE valid_key AND ref_count>0 AND n IS NULL) missing_keys,
+            count(*) FILTER (WHERE valid_key AND n>0 AND ref_count IS NULL) extra_keys,
             count(*) FILTER (WHERE valid_key AND n>1) duplicate_keys,
-            count(*) FILTER (WHERE valid_key AND ref>1) duplicate_reference_keys,
+            count(*) FILTER (WHERE valid_key AND ref_count>1) duplicate_reference_keys,
             coalesce(sum(n) FILTER (WHERE NOT valid_key),0) invalid_key_rows,
-            coalesce(sum(ref) FILTER (WHERE NOT valid_key),0) invalid_reference_rows,
+            coalesce(sum(ref_count) FILTER (WHERE NOT valid_key),0) invalid_reference_rows,
             coalesce(sum(missing_iv),0) missing_iv, coalesce(sum(bad_iv),0) nonfinite_iv,
             coalesce(sum(nonpositive),0) nonpositive_iv, count(*) FILTER (WHERE ok) covered_keys,
-            count(DISTINCT d) FILTER (WHERE ref>0) expected_sessions,
+            count(DISTINCT d) FILTER (WHERE ref_count>0) expected_sessions,
             count(DISTINCT d) FILTER (WHERE n>0) observed_sessions,
             count(DISTINCT d) FILTER (WHERE whole_day) covered_sessions,
             cast(min(d) FILTER (WHERE whole_day) AS varchar) first_covered,
@@ -115,14 +115,14 @@ def _iv(db, surface, stats):
 
 def _shares(db, table):
     """Check the trade-day floor separately from the disclosed or receipt-based date."""
-    method = "_share_availability_source"
+    basis_type = "_share_availability_source"
     receipt = "_share_receipt_time"
     result = _one(
         db,
         f"""
         WITH shares AS (
             SELECT {table.day("date")} d, {table.day("ann_date")} a, {table.day("available_at")} v,
-                   {table.text(method)} method, {table.day(receipt)} receipt_day,
+                   {table.text(basis_type)} basis_type, {table.day(receipt)} receipt_day,
                    {table.text("ann_date")} raw_ann, {table.text("available_at")} raw_visible
               FROM {SCAN}
         )
@@ -136,18 +136,20 @@ def _shares(db, table):
             count(*) FILTER (WHERE a<d) announcement_before_trade,
             count(*) FILTER (WHERE v<a) before_announcement,
             count(*) FILTER (WHERE a IS NULL AND raw_ann IS NULL AND v IS NOT NULL) observation_only,
-            count(*) FILTER (WHERE raw_ann IS NULL AND v IS NOT NULL AND method IS NULL)
+            count(*) FILTER (WHERE raw_ann IS NULL AND v IS NOT NULL AND basis_type IS NULL)
                 unlabelled_observations,
-            count(*) FILTER (WHERE method='source_announcement') source_announcement,
-            count(*) FILTER (WHERE method='snapshot_upper_bound_plus_one_day')
+            count(*) FILTER (WHERE basis_type='source_announcement') source_announcement,
+            count(*) FILTER (WHERE basis_type='snapshot_upper_bound_plus_one_day')
                 snapshot_upper_bound_plus_one_day,
-            count(*) FILTER (WHERE method IS NULL) unlabelled,
-            count(*) FILTER (WHERE method NOT IN
-                ('source_announcement','snapshot_upper_bound_plus_one_day')) other,
-            count(*) FILTER (WHERE method='source_announcement' AND a IS NULL) unproved_announcement,
-            count(*) FILTER (WHERE method='snapshot_upper_bound_plus_one_day'
+            count(*) FILTER (WHERE basis_type IS NULL) unlabelled,
+            count(*) FILTER (WHERE basis_type='observed_plus_one_day') observed_plus_one_day,
+            count(*) FILTER (WHERE basis_type NOT IN
+                ('source_announcement','snapshot_upper_bound_plus_one_day','observed_plus_one_day')) other,
+            count(*) FILTER (WHERE basis_type='source_announcement' AND a IS NULL) unproved_announcement,
+            count(*) FILTER (WHERE basis_type IN ('snapshot_upper_bound_plus_one_day','observed_plus_one_day')
                          AND (receipt_day IS NULL OR receipt_day<d)) invalid_receipt,
-            count(*) FILTER (WHERE method='snapshot_upper_bound_plus_one_day' AND v<=receipt_day)
+            count(*) FILTER (WHERE basis_type IN ('snapshot_upper_bound_plus_one_day','observed_plus_one_day')
+                         AND v<=receipt_day)
                 before_receipt_floor
         FROM shares""",
         table,
@@ -165,10 +167,16 @@ def _shares(db, table):
         "invalid_receipt",
         "before_receipt_floor",
     )
-    result["absent"] = sorted({"date", "ann_date", "available_at", method, receipt} - table.fields.keys())
-    types = ("source_announcement", "snapshot_upper_bound_plus_one_day", "unlabelled", "other")
+    result["absent"] = sorted({"date", "ann_date", "available_at", basis_type, receipt} - table.fields.keys())
+    types = (
+        "source_announcement",
+        "snapshot_upper_bound_plus_one_day",
+        "observed_plus_one_day",
+        "unlabelled",
+        "other",
+    )
     result["evidence_types"] = {kind: result.pop(kind) for kind in types}
-    if method not in table.fields:
+    if basis_type not in table.fields:
         result["evidence_types"] = None
         result["issues"].append("evidence_type_unavailable")
     if receipt not in table.fields:
@@ -255,19 +263,19 @@ def _derived(db, table, name):
                 SELECT {table.raw(field)} IS NOT NULL present, {table.number(field)} val,
                     {table.day(cutoff)} asof_day, {table.day(publication)} disclosed,
                     {table.day("pub_date")} publication_day,
-                    {table.text(source)} method
+                    {table.text(source)} basis_type
                 FROM {SCAN}
             )
             SELECT count(*) AS rows, count(*) FILTER (WHERE present) non_null,
                 count(*) FILTER (WHERE isfinite(val)) finite_values,
                 count(*) FILTER (WHERE present AND NOT coalesce(isfinite(val),false)) invalid_values,
-                count(*) FILTER (WHERE present AND starts_with(method,'derived.')) derived_rows,
+                count(*) FILTER (WHERE present AND starts_with(basis_type,'derived.')) derived_rows,
                 count(*) FILTER (WHERE present AND disclosed IS NOT NULL) dated_values,
-                count(*) FILTER (WHERE present AND method IS NULL) unattributed_values,
+                count(*) FILTER (WHERE present AND basis_type IS NULL) unattributed_values,
                 count(*) FILTER (WHERE present AND disclosed IS NOT NULL AND asof_day IS NOT NULL)
                     checked_disclosures,
                 count(*) FILTER (WHERE present AND disclosed>publication_day) after_publication,
-                count(*) FILTER (WHERE present AND method IS NOT NULL AND disclosed IS NULL)
+                count(*) FILTER (WHERE present AND basis_type IS NOT NULL AND disclosed IS NULL)
                     missing_input_date,
                 count(*) FILTER (WHERE present AND asof_day IS NULL) missing_cutoff,
                 count(*) FILTER (WHERE present AND disclosed>asof_day) future_disclosures,

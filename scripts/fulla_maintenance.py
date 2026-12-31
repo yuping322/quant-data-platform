@@ -33,6 +33,7 @@ MAINTENANCE = (
     "compat_compact",
     "history_metrics",
     "member_repair",
+    "bse_aliases",
     "field_repair",
     "halt_evidence",
     "hygiene",
@@ -135,6 +136,10 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         from scripts.fulla_halts import run as halts
 
         return halts(source, start, stop, client)
+    if operation == "bse_aliases":
+        from scripts.fulla_member_repair import run_aliases
+
+        return run_aliases(source, start, stop, client)
     if operation == "member_repair":
         from scripts.fulla_member_repair import run as member_repair
 

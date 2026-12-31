@@ -111,6 +111,7 @@ def test_share_evidence_enforces_announcement_receipt_and_calendar_floors(tmp_pa
     assert info["evidence_types"] == {
         "source_announcement": 3,
         "snapshot_upper_bound_plus_one_day": 2,
+        "observed_plus_one_day": 0,
         "other": 1,
         "unlabelled": 1,
     }
