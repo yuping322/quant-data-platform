@@ -487,6 +487,7 @@ class TushareETFProvider(Provider):
             b = self._pages("opt_basic", params={"exchange": exch})
             if not b.empty:
                 b["exchange"] = exch
+                b["fetch_date"] = shanghai_today()
                 basics_frames.append(b)
         if not basics_frames:
             return pd.DataFrame()
@@ -535,34 +536,27 @@ class TushareETFProvider(Provider):
             match_option_underlying(n, e, c) for n, e, c in terms.itertuples(index=False, name=None)
         ]
         fields = ["ts_code", "underlying_code", "call_put", "exercise_price", "maturity_date"]
-        master = basics[fields].drop_duplicates()
         if daily.duplicated(["ts_code", "trade_date"]).any():
             raise ValueError("Ambiguous option settlement")
-        variable = master.loc[master.ts_code.duplicated(keep=False), "ts_code"]
-        moving = daily.ts_code.isin(variable)
-        merged = daily.loc[~moving].merge(
-            master.loc[~master.ts_code.isin(variable)], on="ts_code", how="left", validate="m:1"
+        # A single late snapshot is just as unsafe as the latest of several
+        # revisions. A dated exchange bulletin is evidence for that day only.
+        bulletin = "exchange_trade_date" in basics
+        stamp = "exchange_trade_date" if bulletin else "fetch_date"
+        if stamp not in basics:
+            raise ValueError("Undated option adjustments")
+        dated = basics[fields].copy()
+        dated["_asof"] = parse_date_series(basics[stamp], errors="raise").astype("datetime64[ns]")
+        dated = dated.dropna(subset=["_asof"]).drop_duplicates()
+        if dated.duplicated(["ts_code", "_asof"]).any():
+            raise ValueError("Conflicting option terms on one observation day")
+        quotes = daily.copy()
+        quotes["_asof"] = parse_date_series(quotes.trade_date, errors="raise").astype("datetime64[ns]")
+        for side in (quotes, dated):
+            side["ts_code"] = side.ts_code.astype("string[python]")
+        merged = pd.merge_asof(
+            quotes.sort_values("_asof"), dated.sort_values("_asof"), by="ts_code", on="_asof",
+            direction="backward", tolerance=pd.Timedelta(0) if bulletin else None,
         )
-        if moving.any():
-            # After a contract adjustment strike can change without a new code.
-            # A later master may never supply the strike of an earlier quote.
-            if "fetch_date" not in basics:
-                raise ValueError("Undated option adjustments")
-            dated = basics.loc[basics.ts_code.isin(variable), [*fields, "fetch_date"]].drop_duplicates()
-            dated["_asof"] = parse_date_series(dated.fetch_date, errors="raise").astype("datetime64[ns]")
-            if dated.duplicated(["ts_code", "_asof"]).any():
-                raise ValueError("Conflicting option terms on one observation day")
-            quotes = daily.loc[moving].copy()
-            quotes["_asof"] = parse_date_series(quotes.trade_date, errors="raise").astype("datetime64[ns]")
-            # DuckDB and Arrow can return distinct string extension dtypes.
-            # merge_asof requires the same exact key dtype on both sides.
-            for side in (quotes, dated):
-                side["ts_code"] = side.ts_code.astype("string[python]")
-            aligned = pd.merge_asof(
-                quotes.sort_values("_asof"), dated.sort_values("_asof"), by="ts_code", on="_asof",
-                direction="backward",
-            )
-            merged = pd.concat([merged, aligned], ignore_index=True)
         if not merged.call_put.isin(["C", "P"]).all() or merged.underlying_code.isna().any():
             raise ValueError("Unresolved option contract")
         merged["trade_dt"] = parse_date_series(merged["trade_date"])

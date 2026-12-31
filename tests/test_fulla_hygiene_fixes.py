@@ -5,12 +5,11 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
-from qdata.quality.rules import check_frame_value_sanity
 from scripts import fulla_coverage, fulla_sessions, repair_fulla_hygiene
 
 
@@ -195,30 +194,16 @@ def test_repair_fulla_hygiene_dry_run_and_apply(tmp_path: Path) -> None:
         ),
     )
 
-    # Dry run must report changes without modifying files
-    dry = repair_fulla_hygiene.repair_lake(tmp_path, apply=False)
+    # A detached canonical inventory is inspectable, never writable.
+    originals = {p: p.read_bytes() for p in (sv_fp, sh_fp, cb_fp, fut_fp, div_fp)}
+    dry = repair_fulla_hygiene.repair_lake(tmp_path, apply=False, stop=date(2026, 12, 31))
     assert dry["datasets"]["stock_valuation"]["totals"]["pub_date_backfilled"] == 1
-    assert dry["datasets"]["shareholder"]["totals"]["pit_nullified"] == 1
-    assert dry["datasets"]["shareholder"]["totals"]["duplicates_removed"] == 1
-    assert dry["datasets"]["dividend"]["totals"]["pit_nullified"] == 1
+    assert dry["datasets"]["shareholder"]["totals"]["held"] == 1
+    assert dry["datasets"]["shareholder"]["files_changed"] == 0
+    assert dry["datasets"]["dividend"]["totals"]["held"] == 1
     assert dry["datasets"]["convert_bond_hist"]["totals"]["ohl_nullified"] == 3
     assert dry["datasets"]["commodity_futures_daily"]["totals"]["ohl_nullified"] == 3
-    assert pq.read_table(sv_fp).to_pandas()["pub_date"].isna().sum() == 1
-
-    # Apply repairs
-    applied = repair_fulla_hygiene.repair_lake(tmp_path, apply=True)
-    assert applied["apply"] is True
-
-    sv_after = pq.read_table(sv_fp).to_pandas()
-    assert sv_after["pub_date"].isna().sum() == 0
-    sh_after = pq.read_table(sh_fp).to_pandas()
-    assert len(sh_after) == 2
-    assert sh_after.loc[sh_after["symbol"] == "000001.SZ", "num_shareholders"].iloc[0] == 105.0
-    assert pd.isna(sh_after.loc[sh_after["symbol"] == "000002.SZ", "pub_date"].iloc[0])
-    div_after = pq.read_table(div_fp).to_pandas()
-    assert pd.isna(div_after.loc[0, "announce_date"])
-    for fp, table_name in ((cb_fp, "convert_bond_hist"), (fut_fp, "commodity_futures_daily")):
-        df_after = pq.read_table(fp).to_pandas()
-        assert np.isnan(df_after.loc[0, "open"])
-        issues = check_frame_value_sanity(table_name, df_after)
-        assert not any(i.severity == "critical" for i in issues), issues
+    with pytest.raises(ValueError, match="versioned lake"):
+        repair_fulla_hygiene.repair_lake(tmp_path, apply=True)
+    assert all(p.read_bytes() == saved for p, saved in originals.items())
+    assert not (tmp_path / "disclosure_review").exists()

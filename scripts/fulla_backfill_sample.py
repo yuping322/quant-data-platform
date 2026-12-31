@@ -19,7 +19,7 @@ from scripts.fulla_index_resolution import BenchmarkError
 OPTIONS = {"option_stats", "option_daily", "option_list"}
 SUPPORTED = (
     set(bf.ALL_TABLES)
-    - set(bf.MAINTENANCE)
+    - (set(bf.MAINTENANCE) - {"option_iv_evidence"})
     - {
         "industry",
         "audit_opinion",
@@ -42,7 +42,7 @@ def plan(tables, start, stop, files):
     groups = {}
     for name in tables:
         names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
-        if name in ("option_iv_rebuild", "etf_option_iv_surface"):
+        if name in ("option_iv_rebuild", "etf_option_iv_surface", "option_iv_evidence"):
             names = OPTIONS | {"etf_option_iv_surface"}
         if name in bf.DERIVED_STATEMENTS:
             names = {name, bf.DERIVED_STATEMENTS[name]}
@@ -55,6 +55,7 @@ def plan(tables, start, stop, files):
             "option_stats",
             *bf.OPTION_REBUILDS,
             "etf_option_iv_surface",
+            "option_iv_evidence",
             "stock_suspend",
             *bf.PRIMARY,
         ):
@@ -127,6 +128,11 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "rows_after",
                                 "added_rows",
                                 "missing_periods",
+                                "filing_checks",
+                                "added_sessions",
+                                "sealed_sessions",
+                                "pending_sessions",
+                                "pending_by_day",
                                 "benchmarks",
                                 "missing_org_rows",
                                 "missing_publication",

@@ -471,6 +471,9 @@ def _enrich_quarterly(
     stats["accepted_rows"] = len(inc)
     if not pending.empty:
         stats["conflicting_rows_held"] = len(pending)
+        stats["held_by_report_year"] = (
+            pd.to_datetime(pending.report_date).dt.year.value_counts().sort_index().to_dict()
+        )
         print(
             f"::warning::{name or 'quarterly'} held {len(pending)} conflicting disclosure rows for review",
             flush=True,
@@ -1278,14 +1281,14 @@ def run_backfill(
     if "fina_indicator" in tables:
         results.append(
             backfill_fina_indicator(
-                source, client, start_year=start_year, end_year=end_year, observed=observed
+                source, client, start_year=start_year, end_year=end_year, observed=stop
             )
         )
     for name in STATEMENTS:
         if name in tables:
             results.append(
                 backfill_financial_balance(
-                    source, client, start_year=start_year, end_year=end_year, observed=observed, name=name
+                    source, client, start_year=start_year, end_year=end_year, observed=stop, name=name
                 )
             )
     if "dragon_tiger_detail" in tables:

@@ -29,7 +29,15 @@ LAYOUTS = (
     "stock_info",
 )
 COMPACT = ("daily_basic", "money_flow")
-MAINTENANCE = ("compat_compact", "history_metrics", "member_repair", "field_repair", "halt_evidence")
+MAINTENANCE = (
+    "compat_compact",
+    "history_metrics",
+    "member_repair",
+    "field_repair",
+    "halt_evidence",
+    "hygiene",
+    "option_iv_evidence",
+)
 
 
 def _paths(source, name):
@@ -105,18 +113,26 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         return [_layout(source, n) for n in LAYOUTS if files_for(source, n)] + [
             _compact(source, n) for n in COMPACT if files_for(source, n)
         ]
+    if operation == "hygiene":
+        from scripts.fulla_hygiene import run as hygiene
+
+        return hygiene(source, start, stop, client)
+    if operation == "option_iv_evidence":
+        from scripts.fulla_option_evidence import run as dated_options
+
+        return dated_options(source, start, stop, client)
     if operation == "halt_evidence":
-        from scripts.fulla_halts import run
+        from scripts.fulla_halts import run as halts
 
-        return run(source, start, stop, client)
+        return halts(source, start, stop, client)
     if operation == "member_repair":
-        from scripts.fulla_member_repair import run
+        from scripts.fulla_member_repair import run as member_repair
 
-        return run(source, start, stop, client)
+        return member_repair(source, start, stop, client)
     if operation == "field_repair":
-        from scripts.fulla_field_repair import run
+        from scripts.fulla_field_repair import run as field_repair
 
-        return run(source, start, stop, client)
+        return field_repair(source, start, stop, client)
     if operation == "history_metrics":
         from scripts.fulla_metrics import enrich_history
 
