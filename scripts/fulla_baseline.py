@@ -12,6 +12,7 @@ import duckdb
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from scripts import fulla_demand as demand
+from scripts.fulla_evidence_audit import inspect_evidence
 
 PANELS = ("stock_daily", "daily_basic", "adj_factor", "money_flow", "stock_valuation", "stk_limit_price")
 
@@ -152,6 +153,7 @@ def inspect_keys(report, root, parts):
             tables["option_stats"]["option_days"] = _option_days(
                 db, paths("option_daily"), paths("option_stats")
             )
+        inspect_evidence(db, tables, parts, paths)
         for name, table in tables.items():
             pair = {"report_date", "pub_date"}
             if not pair.issubset(table["fields"]) or not parts.get(name):
@@ -180,6 +182,8 @@ def baseline(root):
             table = report["tables"][name]
             if any(table.get("disclosure", {}).values()):
                 use["issues"].append("review_disclosure_dates")
+            if table.get("evidence", {}).get("issues"):
+                use["issues"].append("review_field_evidence")
             if table.get("option_days", {}).get("issues"):
                 use["issues"].append("review_option_sessions")
             if table.get("panel", {}).get("exceptions"):

@@ -17,6 +17,7 @@ def test_baseline(tmp_path):
     assert tables["financial_income"]["disclosure"]["invalid_publication"] == 1
     assert not tables["stock_daily"]["panel"]["exceptions"]
     assert tables["daily_basic"]["state"] == "not_published"
+    assert tables["etf_option_iv_surface"]["evidence"]["issues"] == ["not_published"]
     assert "daily_basic" in report["projects"]["short-alpha-admission"]["review"]["required"]
     assert {t["batch"] for t in tables.values()} == {f"H{i}" for i in range(9)}
 
