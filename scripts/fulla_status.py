@@ -44,6 +44,7 @@ def classify(items):
             retry.append(name)
         if (
             not item["rows"]
+            or item.get("benchmark_lag")
             or state not in {"ok", "cached", "checked", "not_due"}
             or item.get("freshness") in {"unknown", "stale"}
         ):
@@ -95,6 +96,8 @@ def describe(report):
         elif item.get("existing_key_changes"):
             reason = f"{item['existing_key_changes']} changed rows held in {item['review_file']}"
         scope = item.get("scope", "")
+        if item.get("benchmark_lag"):
+            scope += " · pending publication for " + ", ".join(item["benchmark_lag"])
         lines.append(f"|{name}|{item['state']}|{item.get('latest', '-')}|{reason} {scope}|")
     lines.extend(["", "Missing from snapshot", ", ".join(missing) or "None", ""])
     return "\n".join(lines)

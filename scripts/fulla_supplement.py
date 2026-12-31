@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from datetime import date, timedelta
 from functools import cache, lru_cache
+from typing import Any
 
 import pandas as pd
 
@@ -992,7 +993,7 @@ def update(
             raise TimeoutError("supplement budget")
         return call(*args, **kwargs)
 
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     shared = lru_cache(maxsize=96)(bounded)
 
     @cache

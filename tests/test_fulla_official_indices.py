@@ -221,3 +221,21 @@ def test_routine_provenance_only_records_actual_additions(root, monkeypatch, rea
     assert state["historical_scopes"]["other"]["preserved"]
     assert official.refresh_lagging(root, DAY, {}) == []
     json.dumps(state, allow_nan=False)
+
+
+def test_suspended_member_uses_its_dated_halt_and_requires_market_session(root):
+    from scripts.fulla_status import classify, describe
+
+    files = feed()
+    archive(root, "stock_info", pd.DataFrame({"fetch_date": [EARLIER], "symbol": ["000001.SZ"]}))
+    reports = official.run(root, DAY, DAY, codes=[CNI], fetch=files.__getitem__, apply=False)
+    assert reports[0]["benchmark_gaps"] == {CNI: "unverified_market"}
+    archive(
+        root, "stock_suspend", pd.DataFrame({"date": [DAY], "symbol": ["000001.SZ"], "suspend_type": ["S"]})
+    )
+    reports = official.run(root, DAY, DAY, codes=[CNI], fetch=files.__getitem__)
+    assert reports[0]["added_rows"] == 2 and reports[1]["added_rows"] == 0
+    coverage = {official.WEIGHTS: {"state": "cached", "rows": 2, "benchmark_lag": [CNI]}}
+    health = classify(coverage)
+    assert health["review"] == [official.WEIGHTS] and health["retry"] == []
+    assert CNI in describe({"coverage": coverage, "daily": {"through": str(DAY)}, "snapshot": "example"})

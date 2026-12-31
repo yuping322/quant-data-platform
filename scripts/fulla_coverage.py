@@ -123,7 +123,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     data = data.reset_index(drop=True)
     incoming = keys_for(data, identity)
     taken = np.zeros(len(data), dtype=bool)
-    changes = {}
+    changes: dict[str, set[int]] = {}
     legacy_matches = set()
     repeated_hits = np.zeros(len(data), dtype=bool)
     reposts = set()
@@ -481,7 +481,9 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         if target.exists():
             raise ValueError("refuse overwrite")
         write_atomic_parquet(data, target, schema=schema)
-    report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
+    report: dict[str, object] = {
+        "state": "conflict" if rejected else "ok", "added": len(data), "held": rejected
+    }
     if audit:
         report.update(audit)
         if audit.keys() - {

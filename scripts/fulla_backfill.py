@@ -56,6 +56,15 @@ from scripts.routine_update import refresh_manifest
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 
+CONFIRMED_TABLES = frozenset({"fund_nav", "etf_nav_premium", *SHAREHOLDER_DISCLOSURES})
+CONFIRMED_COUNTS = ("nav_unpriced_held", "holder_held_rows", "holder_held_filings", "holder_reasons")
+
+
+def check_scope(tables, confirmed_only):
+    if confirmed_only and (not tables or not set(tables) <= CONFIRMED_TABLES):
+        raise ValueError("Confirmed-only windows require fund NAV, premium or shareholder disclosures")
+
+
 # Keep the original "all" workload bounded. Long daily panels are opt-in.
 DEFAULT_TABLES: tuple[str, ...] = (
     "industry",
@@ -1258,6 +1267,7 @@ def run_backfill(
     max_audit_symbols: int = 0,
     minimum_tables: int = 40,
     require_sh_sz: bool = False,
+    confirmed_only: bool = False,
     option_ranges: str = "",
     start_date: date | None = None,
     end_date: date | None = None,
@@ -1269,6 +1279,7 @@ def run_backfill(
 
     from scripts.fulla_panels import option_windows
 
+    check_scope(tables, confirmed_only)
     if set(tables).intersection(MAINTENANCE) and len(tables) != 1:
         raise ValueError("Maintenance requires a separate verified snapshot")
     if set(tables).intersection(OPTION_REBUILDS) and set(tables).difference(OPTION_REBUILDS):
@@ -1372,9 +1383,13 @@ def run_backfill(
     if set(tables).intersection(EXTERNAL_TABLES):
         from scripts.fulla_cross_market import backfill_external
 
-        appended.extend(backfill_external(source, client, start, stop, observed, tables))
+        appended.extend(
+            backfill_external(source, client, start, stop, observed, tables, confirmed_only=confirmed_only)
+        )
     for name in sorted(SHAREHOLDER_DISCLOSURES.intersection(tables)):
-        appended.append(backfill_shareholder(source, client, start, stop, name=name))
+        appended.append(
+            backfill_shareholder(source, client, start, stop, name=name, confirmed_only=confirmed_only)
+        )
     if set(tables).intersection({"option_list", "option_daily", "option_stats"}):
         options = backfill_options(source, client, start, stop, observed, tables, windows=windows)
         if option_ranges:
@@ -1510,6 +1525,18 @@ def run_backfill(
             }
             scopes["daily_basic"] = history
             routine["historical_scopes"] = scopes
+        if confirmed_only:
+            scopes = dict(routine.get("historical_scopes") or {})
+            for item in results:
+                periods = dict(scopes.get(item["table"]) or {})
+                periods[f"{start}/{stop}"] = {
+                    "scope": item.get("scope", "confirmed_only"),
+                    "complete": item.get("complete", item["status"] == "ok"),
+                    "snapshot": new_sid,
+                    **{field: item[field] for field in CONFIRMED_COUNTS if field in item},
+                }
+                scopes[item["table"]] = periods
+            routine["historical_scopes"] = scopes
         if tables == ["official_indices"]:
             from scripts.fulla_official_indices import record
 
@@ -1530,6 +1557,7 @@ def run_backfill(
     return {
         "base_snapshot": base_sid,
         "reference_sessions": reference_days,
+        "confirmed_only": confirmed_only,
         "requested_ranges": window_names,
         "publishable": max_audit_symbols == 0
         and all(
@@ -1591,6 +1619,11 @@ def _render_markdown(report: dict[str, Any]) -> str:
             notes.append(f"held={r['conflicting_rows_held']}")
         if r.get("existing_key_conflicts"):
             notes.append(f"existing_conflicts={r['existing_key_conflicts']}")
+        if r.get("complete") is False:
+            notes.append("incomplete")
+        for count in ("nav_unpriced_held", "holder_held_rows", "pending_sessions", "unresolved"):
+            if r.get(count):
+                notes.append(f"{count}={r[count]}")
         status = r["status"] if not notes else f"{r['status']} ({', '.join(notes)})"
         lines.append(
             f"| `{r['table']}` | {r['rows_before']} | {r['rows_after']} | "
@@ -1604,7 +1637,7 @@ def run_series(root, client, selection, observed, *, minimum_tables=40):
     from scripts.fulla_release import sid
 
     scopes = []
-    seen = set()
+    seen: set[str] = set()
     for group in selection.split(";"):
         tables, dates = group.strip().split("@")
         if tables.strip().lower() == "all":
@@ -1680,6 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("root", type=Path)
     parser.add_argument("--tables", default="all")
     parser.add_argument("--require-sh-sz", action="store_true")
+    parser.add_argument("--confirmed-only", action="store_true")
     parser.add_argument("--option-ranges", default=os.getenv("OPTION_RANGES") or "")
     parser.add_argument("--start-year", type=int, default=2015)
     parser.add_argument("--end-year", default="")
@@ -1698,6 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
     if "@" in args.tables:
         if (
             args.require_sh_sz
+            or args.confirmed_only
             or args.option_ranges
             or args.max_audit_symbols
             or args.start_date
@@ -1718,6 +1753,7 @@ def main(argv: list[str] | None = None) -> int:
             observed=observed,
             max_audit_symbols=args.max_audit_symbols,
             require_sh_sz=args.require_sh_sz,
+            confirmed_only=args.confirmed_only,
             option_ranges=args.option_ranges,
             start_date=args.start_date,
             end_date=args.end_date,

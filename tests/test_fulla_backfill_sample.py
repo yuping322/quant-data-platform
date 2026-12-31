@@ -73,3 +73,50 @@ def test_sample_builds_and_reads_back_using_real_backfill(tmp_path):
     result = probe.replay(tmp_path, doc, groups, DAY, DAY, DAY, SimpleNamespace(pages=pages))
     assert result["groups"]["daily_basic"]["complete"]
     assert not result["publishable"] and fulla_snapshot.inventory(source)[1] == files
+
+
+def test_scoped_preview_is_distinct_from_complete_coverage(tmp_path, monkeypatch):
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    pd.DataFrame({"date": [DAY], "is_trading_day": True}).to_parquet(source / "meta/trading_calendar.parquet")
+    files = fulla_snapshot.inventory(source)[1]
+    doc = {"snapshot_id": "fixed", "metadata": {"fulla_files": files}}
+    groups = probe.plan(["fund_nav"], DAY, DAY, files)
+
+    def run(root, client, *, confirmed_only, **kwargs):
+        assert confirmed_only
+        return {
+            "publishable": True,
+            "results": [
+                {
+                    "table": "fund_nav",
+                    "status": "ok",
+                    "complete": False,
+                    "nav_unpriced_held": 12,
+                    "scope": "priced",
+                    "review_file": "private",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(probe.bf, "run_backfill", run)
+    result = probe.replay(tmp_path, doc, groups, DAY, DAY, DAY, None, confirmed_only=True)
+    assert not result["publishable"] and result["confirmed_only"]
+    group = result["groups"]["fund_nav"]
+    assert group["scope_accepted"] and not group["complete"]
+    assert group["tables"][0]["nav_unpriced_held"] == 12 and "private" not in str(result)
+    for names in ([], ["daily_basic"], ["fund_nav", "option_daily"], ["etf_share_flow"]):
+        with pytest.raises(ValueError, match="Confirmed-only"):
+            probe.bf.check_scope(names, True)
+
+
+def test_workflows_default_to_full_coverage():
+    from pathlib import Path
+
+    import yaml
+
+    for task in ("fulla-backfill", "fulla-baseline"):
+        wf = yaml.safe_load(Path(f".github/workflows/{task}.yml").read_text())
+        inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
+        assert inputs["confirmed_only"]["default"] is False
+        assert "inputs.confirmed_only" in str(wf["jobs"])

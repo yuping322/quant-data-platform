@@ -71,9 +71,19 @@ def _sessions(source, start, end):
     return [d for (d,) in dates]
 
 
-def backfill_shareholder(source, client, start, end, *, name="shareholder"):
+def backfill_shareholder(source, client, start, end, *, name="shareholder", confirmed_only=False):
     """Keep each genuine disclosure date, including subsequent corrections."""
-    from scripts.fulla_filing_resolution import verify_holder_dates
+    from scripts.fulla_filing_resolution import confirmed_holders, verify_holder_dates
+
+    if confirmed_only is True:
+        api, accepted, details, conflict = confirmed_holders(source, client, name, start, end)
+        if conflict or (accepted.empty and details["holder_held_rows"]):
+            result = _metadata(source, name)
+            result.update(status="conflict", audit={"state": "conflict", "added": 0})
+        else:
+            result = _append(source, name, accepted, api)
+        result.update(details)
+        return result
 
     parts = []
     first = start
@@ -124,7 +134,7 @@ def _recover_options(client, master, bars, absent):
     expiry = info.expiry
     dates = parse_date_series(bars.date, errors="raise")
     quotes = bars.loc[dates.isin(pd.to_datetime(list(absent))), ["ts_code"]].assign(day=dates)
-    targets = {}
+    targets: dict[tuple[str, str], set[str]] = {}
     for stamp, count in absent.items():
         day = pd.Timestamp(stamp)
         active = info.loc[
@@ -203,7 +213,7 @@ def option_windows(raw, start, end):
     """A job can certify disjoint periods, but never silently extend their coverage."""
     if not raw:
         return [(start, end)]
-    windows = []
+    windows: list[tuple[date, date]] = []
     for item in raw.split(","):
         first, last = map(date.fromisoformat, item.split("/"))
         if not start <= first <= last <= end or (windows and windows[-1][1] >= first):

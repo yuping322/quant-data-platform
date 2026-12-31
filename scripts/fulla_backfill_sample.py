@@ -45,7 +45,7 @@ def plan(tables, start, stop, files):
         if name in ("option_iv_rebuild", "etf_option_iv_surface", "option_iv_evidence"):
             names = OPTIONS | {"etf_option_iv_surface"}
         if name == "official_indices":
-            names = {"index_weight", "index_components", "stock_info", "stock_daily"}
+            names = {"index_weight", "index_components", "stock_info", "stock_daily", "stock_suspend"}
         if name in bf.DERIVED_STATEMENTS:
             names = {name, bf.DERIVED_STATEMENTS[name]}
         if name in OPTIONS:
@@ -83,7 +83,8 @@ def plan(tables, start, stop, files):
     return groups
 
 
-def replay(root, doc, groups, start, stop, observed, client):
+def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=False):
+    bf.check_scope(groups, confirmed_only)
     source = root / "market_data"
     hashes = doc["metadata"]["fulla_files"]
     paths = set().union(*groups.values())
@@ -91,6 +92,7 @@ def replay(root, doc, groups, start, stop, observed, client):
     report = {
         "snapshot": doc["snapshot_id"],
         "publishable": False,
+        "confirmed_only": confirmed_only,
         "files": len(paths),
         "start": str(start),
         "end": str(stop),
@@ -115,8 +117,10 @@ def replay(root, doc, groups, start, stop, observed, client):
                     end_date=stop,
                     observed=observed,
                     minimum_tables=1,
+                    confirmed_only=confirmed_only,
                 )
                 group = {
+                    "scope_accepted": result["publishable"],
                     "complete": result["publishable"] and all(
                         r.get("complete", True) for r in result["results"]
                     ),
@@ -170,6 +174,8 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "changed_fields",
                                 "held_disclosure_dates",
                                 "held",
+                                "scope",
+                                *bf.CONFIRMED_COUNTS,
                                 "nav_diagnostics",
                                 "invalid_nav",
                                 "nav_rechecked",
@@ -208,6 +214,8 @@ def main():
     if stop > observed:
         raise ValueError("Future end date")
     groups = plan(bf._parse_tables(os.environ["SAMPLE_TABLES"]), start, stop, doc["metadata"]["fulla_files"])
+    confirmed_only = os.environ.get("CONFIRMED_ONLY") == "true"
+    bf.check_scope(groups, confirmed_only)
     if args.files:
         args.files.write_text("".join(f"market_data/{p}\n" for p in sorted(set().union(*groups.values()))))
         return
@@ -220,9 +228,11 @@ def main():
             stop,
             observed,
             bf.TushareBackfillClient(checkpoint_dir=Path(cache)),
+            confirmed_only=confirmed_only,
         )
     args.report.write_text(json.dumps(result, allow_nan=False))
-    if any(not g["complete"] for g in result["groups"].values()):
+    criterion = "scope_accepted" if confirmed_only else "complete"
+    if any(not g.get(criterion) for g in result["groups"].values()):
         raise SystemExit("Some samples need review. See the aggregate history report.")
 
 

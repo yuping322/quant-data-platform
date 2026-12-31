@@ -11,6 +11,10 @@ on:
       sample_end:
         type: string
         description: "Within 31 days (62 for options only) and the same year"
+      confirmed_only:
+        type: boolean
+        description: "Only for NAV, premium or holder tables. Isolate unpriced or disputed records and verify the confirmed subset"
+        default: false
       sample_daily_basic:
         description: "Only compare monthly daily_basic samples and reference symbols by market (read-only)"
         type: boolean
@@ -40,6 +44,7 @@ jobs:
       - name: Verify one immutable snapshot
         env:
           SAMPLE_TABLES: ${{ inputs.history_tables }}
+          CONFIRMED_ONLY: ${{ inputs.confirmed_only }}
           SAMPLE_START: ${{ inputs.sample_start }}
           SAMPLE_END: ${{ inputs.sample_end }}
           TUSHARE_TOKEN: ${{ (inputs.sample_daily_basic || inputs.history_tables) && secrets.TUSHARE_TOKEN || '' }}
@@ -65,6 +70,7 @@ jobs:
             test "$(jq -r .v2_snapshot_id "$root/manifest.json")" = "$sid"
           fi
           module=scripts.fulla_baseline
+          if [[ "$CONFIRMED_ONLY" == true ]]; then test -n "$SAMPLE_TABLES"; fi
           if [[ "$PROBE" == true ]]; then module=scripts.fulla_panel_probe; fi
           if [[ -n "$SAMPLE_TABLES" ]]; then
             test "$PROBE" != true

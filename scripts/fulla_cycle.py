@@ -113,7 +113,8 @@ def _grouped_disclosure(provider, name, day, codes, prefix):
 
 def disclosure_day(provider, name, day, folder, checkpoint):
     """Only publish a whole day. Resume verified full pages after an interrupted request."""
-    parts, seen = [], set()
+    parts: list[pd.DataFrame] = []
+    seen: set[int] = set()
     offset = 0
     source = folder.parent / "market_data"
     folder = folder / "pages" / name / str(day)
@@ -128,7 +129,7 @@ def disclosure_day(provider, name, day, folder, checkpoint):
                 raise ValueError("Unverified financial page")
             frame = pd.read_parquet(path)
         else:
-            params = {"include_revision_flag": True}
+            params: dict[str, bool | int] = {"include_revision_flag": True}
             if offset:
                 params.update(limit=PAGE_SIZE, offset=offset)
             response = provider.fetch(ProviderRequest(dataset=name, start=day, end=day, parameters=params))
@@ -375,7 +376,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     summary = refresh_manifest(source, manifest, snapshot_id=current)
     if (not promote and not requested) or prior:
         # Advisory retry state is valid only for its own published snapshot.
-        state = dict(prior, snapshot=current, through=actual, health=health)
+        state: dict[str, Any] = dict(prior, snapshot=current, through=actual, health=health)
         fulla_official_indices.record(state, official, current)
         proof = supplement.get("etf_option_iv_surface", {}).get("evidence_sha256", {})
         if proof:

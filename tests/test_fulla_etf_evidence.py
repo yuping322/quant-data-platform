@@ -203,7 +203,7 @@ def test_legacy_same_day_visibility_can_only_move_later(tmp_path):
     assert pd.read_parquet(path).available_at.tolist() == [date(2025, 2, 11), STOP]
 
 
-def _missing_nav_case(tmp_path, batch, answer):
+def _missing_nav_case(tmp_path, batch, answer, *, confirmed_only=False):
     (tmp_path / "meta").mkdir()
     pd.DataFrame({"date": [DAY], "is_trading_day": True}).to_parquet(
         tmp_path / "meta/trading_calendar.parquet"
@@ -219,7 +219,9 @@ def _missing_nav_case(tmp_path, batch, answer):
         calls.append((market, params["ts_code"]))
         return answer(market, params["ts_code"])
 
-    (report,) = backfill_external(tmp_path, SimpleNamespace(call=query), DAY, DAY, STOP, ["fund_nav"])
+    (report,) = backfill_external(
+        tmp_path, SimpleNamespace(call=query), DAY, DAY, STOP, ["fund_nav"], confirmed_only=confirmed_only
+    )
     json.dumps(report, allow_nan=False)
     return report, calls
 
@@ -313,3 +315,144 @@ def test_matching_day_alone_cannot_repair_missing_nav(tmp_path, change):
     report, calls = _missing_nav_case(tmp_path, {"E": raw}, recheck)
     assert len(calls) == 1 and report["invalid_nav"] == report["nav_recheck_failed"] == 1
     assert report["added_rows"] == 0
+
+
+def _with_unpriced():
+    return pd.DataFrame(
+        {
+            "ts_code": ["A", "B"],
+            "nav_date": "20250210",
+            "ann_date": [None, "20250212"],
+            "unit_nav": [None, 1.2],
+            "accum_nav": [1.5, 1.8],
+            "net_asset": [100.0, 200.0],
+        }
+    )
+
+
+def test_confirmed_only_holds_identically_unpriced_source_with_evidence(tmp_path):
+    raw = _with_unpriced()
+
+    def answer(market, code):
+        return raw.iloc[:1].copy()
+
+    report, calls = _missing_nav_case(tmp_path, {"E": raw}, answer, confirmed_only=True)
+    assert calls == [("E", "A")] and report["added_rows"] == 1 and report["status"] == "ok"
+    assert report["scope"] == "confirmed_priced_nav" and not report["complete"]
+    assert report["nav_unpriced_held"] == report["nav_diagnostics"]["E"]["source_unpriced"] == 1
+    assert report["nav_diagnostics"]["E"]["unpriced_held"] == 1 and not report["nav_recovered"]
+    out = read(tmp_path, "fund_nav")
+    assert (
+        out.fund_code.tolist() == ["B"] and out.nav.item() == 1.2 and out.ann_date.item() == date(2025, 2, 12)
+    )
+    (rel,) = report["review_files"]
+    assert rel.startswith("disclosure_review/nav_unpriced/fund_nav/")
+    evidence = pd.read_parquet(tmp_path.parent / rel)
+    assert evidence["ts_code"].tolist() == ["A"] and evidence.market.tolist() == ["E"]
+    for prefix in ("by_day", "by_code"):
+        assert evidence[f"{prefix}_unit_nav"].isna().all()
+        assert evidence[f"{prefix}_ann_date"].isna().all()
+        assert evidence[f"{prefix}_accum_nav"].item() == 1.5
+
+
+def test_no_unpriced_exemption_by_default(tmp_path):
+    raw = _with_unpriced()
+    report, _ = _missing_nav_case(tmp_path, {"E": raw}, lambda *_: raw.iloc[:1])
+    assert report["status"] == "invalid_nav" and not report["added_rows"]
+    assert report["nav_unpriced_held"] == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ann_date": "20250211"},
+        {"accum_nav": 2.4},
+        {"net_asset": 120.0},
+        {"unit_nav": 0.0},
+        {"unit_nav": -1.0},
+        {"unit_nav": "bad"},
+        {"ts_code": "OTHER"},
+        {"nav_date": "20250211"},
+        {"market": "O"},
+        {"accum_nav": None, "net_asset": None},
+    ],
+)
+def test_confirmed_only_never_discards_uncertain_observations(tmp_path, change):
+    raw = _with_unpriced()
+    report, _ = _missing_nav_case(
+        tmp_path, {"E": raw}, lambda *_: raw.iloc[:1].assign(**change), confirmed_only=True
+    )
+    assert report["status"] == "invalid_nav" and not report["added_rows"]
+    assert not report["nav_unpriced_held"] and not report["complete"]
+
+
+def test_positive_without_announcement_still_blocks_with_held_rows(tmp_path):
+    raw = _with_unpriced().assign(ann_date=None)
+    report, _ = _missing_nav_case(tmp_path, {"E": raw}, lambda *_: raw.iloc[:1], confirmed_only=True)
+    assert report["status"] == "missing_publication" and not report["added_rows"]
+    assert report["nav_unpriced_held"] == report["nav_diagnostics"]["E"]["positive_missing_announcement"] == 1
+    assert not report["complete"]
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, "invalid"])
+def test_initial_zero_negative_or_malformed_remains_blocked(tmp_path, value):
+    raw = _with_unpriced()
+    bad = raw.astype({"unit_nav": "object"})
+    bad.at[0, "unit_nav"] = value
+    report, _ = _missing_nav_case(tmp_path, {"E": bad}, lambda *_: raw.iloc[:1], confirmed_only=True)
+    assert report["status"] == "invalid_nav" and not report["nav_unpriced_held"] and not report["added_rows"]
+
+
+def test_all_unpriced_batch_has_no_verified_scope_to_publish(tmp_path):
+    raw = _with_unpriced().iloc[:1]
+    report, _ = _missing_nav_case(tmp_path, {"E": raw}, lambda *_: raw, confirmed_only=True)
+    assert report["status"] == "empty" and not report["complete"] and not report["added_rows"]
+    assert report["nav_unpriced_held"] == 1 and not report["nav_recovered"]
+
+
+def test_unpriced_archive_shared_between_nav_views_and_independent_by_market(tmp_path):
+    source = tmp_path / "market_data"
+    (source / "meta").mkdir(parents=True)
+    (source / "daily").mkdir()
+    pd.DataFrame({"date": [DAY], "is_trading_day": True}).to_parquet(source / "meta/trading_calendar.parquet")
+    pd.DataFrame({"date": [DAY], "etf_code": ["B"], "close": [1.3]}).to_parquet(
+        source / "daily/etf_hist.parquet"
+    )
+    frames = {"E": _with_unpriced(), "O": _with_unpriced().assign(ts_code=["C", "D"])}
+    calls = []
+
+    def query(api, **params):
+        market = params["market"]
+        if "ts_code" not in params:
+            return frames[market]
+        calls.append(params["ts_code"])
+        return frames[market].iloc[:1].assign(unit_nav=None)
+
+    premium, nav = backfill_external(
+        source,
+        SimpleNamespace(call=query),
+        DAY,
+        DAY,
+        STOP,
+        ["fund_nav", "etf_nav_premium"],
+        confirmed_only=True,
+    )
+    assert calls == ["A", "C"]
+    assert premium["status"] == nav["status"] == "ok" and not premium["complete"] and not nav["complete"]
+    assert premium["nav_unpriced_held"] == premium["added_rows"] == 1
+    assert (
+        nav["nav_unpriced_held"] == nav["added_rows"] == 2
+        and premium["review_files"] == nav["review_files"][:1]
+    )
+    evidence_files = list((tmp_path / "disclosure_review/nav_unpriced/fund_nav").glob("*.parquet"))
+    assert len(evidence_files) == 2
+    assert {pd.read_parquet(p).market.item() for p in evidence_files} == {"E", "O"}
+    assert read(source, "etf_nav_premium").premium_rate.item() == pytest.approx(1.3 / 1.2 - 1)
+    assert set(read(source, "fund_nav").fund_code) == {"B", "D"}
+
+
+def test_nonunique_fund_day_is_never_quarantined_as_unpriced(tmp_path):
+    raw = _with_unpriced().assign(ts_code=["A", "A"])
+    report, calls = _missing_nav_case(tmp_path, {"E": raw}, lambda *_: raw.iloc[:1], confirmed_only=True)
+    assert not calls and report["status"] == "invalid_nav" and not report["nav_unpriced_held"]
+    assert not report["added_rows"] and report["nav_diagnostics"]["E"]["positive_same_fund_day"] == 1

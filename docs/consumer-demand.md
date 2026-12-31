@@ -95,7 +95,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 | H2 | option_list、option_daily、option_stats、etf_option_iv_surface | 选择统计时同时处理合约和日行情。到期日与退市日取较早者，缺行情的交易日暂不计算 |
 | H3 | industry 和[独立历史库](fulla-history.md) | 当日观察与历史重建分开 |
 | H4 | fina_indicator、financial_balance、financial_income、financial_cashflow、audit_opinion、balance_detailed、cashflow_detailed、income_detailed、finance_indicators、goodwill | 以年份为边界。没有有效响应的季度及抽样审计不得作为完整历史发布 |
-| H5 | shareholder、top_shareholders、top10_float_shareholders、shareholder_changes、equity_pledge、stock_pledge_detail、institutional_research | 户数和前十大股东按披露窗口查询。增减持、质押按年处理。冲突键拒绝替换 |
+| H5 | shareholder、top_shareholders、top10_float_shareholders、shareholder_changes、equity_pledge、stock_pledge_detail、institutional_research | 户数和前十大股东按披露窗口查询。增减持、质押也受显式起止日期约束。冲突键拒绝替换 |
 | H6 | etf_hist、fund_nav、etf_nav_premium、etf_share_flow | 份额缺公告时保留空公告日，按首次采集次日限制可见性。消费包另验公司行为、标的目录和已知时点 |
 | H7 | bond_yield、currency_exchange_rate、gold_price | 国债分市场，境内曲线不能用美国数据填空。汇率来自欧洲央行完整历史。外部观测日期不代表发布时间 |
 | H8 | [主行情回放](../.github/workflows/verify-fulla-feeds.yml)和[定向试采](fulla-trial.md) | 只验对应来源的实际范围，无授权的分钟、主题和新闻历史不自动扩展 |
@@ -120,3 +120,41 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 如果大批次跨过北京时间午夜，仅允许单个显式指定的每日指标归档在次日续跑。为唯一的 `checkpoint_parts` 条目指定原批次的 `sealed_day`（YYYY-MM-DD），目标截止日必须早于该归档日。只读取整包和各页摘要均正确的压缩包，按请求参数识别同一交易日完整的分页序列。缺末页的交易日重新整日请求，不混用两次截面。其他表、当日未闭合窗口以及散页不适用。新的运行使用独立批次并重做完整校验。
 
 对于有确切历史空洞的期权统计，可以用 `tables=option_stats` 和 `option_ranges` 一次申请多个互不重叠的区间。每段写成 `YYYY-MM-DD/YYYY-MM-DD`，按日期顺序用逗号分隔。首尾与起止日期一致，每段分别核验交易日，合约与行情按实际有效期对账，缺失合约会按代码回查。任一指定区间不完整或已有值冲突均阻止整批发布。报告和回执记录实际覆盖区间，不把两段之间的缺口算作已验收。
+
+
+## 维护、证据与重试
+
+使用[历史回补工作流](../.github/workflows/fulla-backfill.yml)。先在临时副本检查 `dry_run=true` 的汇总，发布时仍要校验最新基线。操作名可作为单独的 `tables`，按顺序执行多个窗口时用 `;` 分隔，每段写成 `操作名@YYYY-MM-DD/YYYY-MM-DD`。一个阶段失败不切换生产指针。只读[历史抽查](../.github/workflows/fulla-baseline.yml)支持按月核实 `official_indices`、`option_iv_evidence` 及常规历史组。
+
+| 操作 | 检查对象 | 核实与重跑 |
+|---|---|---|
+| [member_repair](../scripts/fulla_member_repair.py) | 指标、估值、股票换手率、资金流 | 以不复权股票日线为分母，按证券和缺口窗口重查。核对收盘、市值和已有换手率。按交易所、年份、挂牌前和零成交统计余量，后两种分类可能重叠。保留日线外的源记录 |
+| [halt_evidence](../scripts/fulla_halts.py) | 停牌原因和复牌日期 | 停牌原因来自与证券及停牌日期匹配的公开记录。复牌日期只写入同时有复牌标识和真实成交的记录。不向停牌日回填未来复牌时间 |
+| [field_repair](../scripts/fulla_field_repair.py) | PCF、PEG、应付账款周转率 | 先补财报与计算基期。按披露时间计算，保留原值。新值同时写入对应的 `_字段名_source` 和 `_字段名_pub_date` |
+| [hygiene](../scripts/fulla_hygiene.py) | 股东、分红、估值、转债与期货 | 对有证据的缺失或错误值定向修正。只有同一报告、同一组实际数值且唯一可证的公告日才可使用 |
+| [option_iv_evidence](../scripts/fulla_option_evidence.py) | 按交易日重建隐含波动率 | 对齐沪深交易所当日合约名单、调整标志、行权价、到期日、实际行情和已发布统计。逐日完整才追加。检查 `pending_by_day`，可用同一区间安全重跑，已封存的交易日不重复写入 |
+| [official_indices](../scripts/fulla_official_indices.py) | 7 个指数的名单与权重 | 各自读取文件中的真实日期并核对当日交易、完整样本量、证券身份、同日成分和权重合计。国证名单仅披露部分权重时仅使用名单。按表、日期和指数保留下载时间、来源与摘要 |
+| [etf_evidence](../scripts/fulla_etf_evidence.py) | ETF 份额可见时间 | 核对已提交清单、当前分片摘要及历史快照收录时间。没有公告的历史行，只能从最早可证收录日的次日 08:00 起使用。真实公告与接收证据分列，重跑不前移时点 |
+
+`publishable` 表示本批符合切换要求。仍需检查 `complete`、`missing_days`、`benchmark_lag`、`unresolved`、`pending_by_day` 和争议行数。新增 0 行只说明本次未写入。可验证的完整交易日允许独立补齐，未确认的交易日仍保留缺口。相同来源生成两张表时，核实源数据影响范围要按底层事件去重。
+
+### 隔离争议并验证其余公告
+
+历史回补和隔离试采均默认关闭 `confirmed_only`。此选项限于 `fund_nav`、`etf_nav_premium`、`shareholder`、`top_shareholders` 和 `top10_float_shareholders`。启用后，净值仅可隔离两次查询都明确无价格和公告、同一市场基金日唯一且其他指标一致的记录。股东披露按整份公告核验，单行存疑会保留整份原件。已有公告的存量键冲突仍会阻断本批发布。
+
+试采显示 `scope_accepted=true` 表示限定范围通过。只要有隔离行，`complete` 仍为假。正式任务记录确认范围和隔离数量，私有原件保存在 `disclosure_review/`。检索历史结果可在 `manifest.json` 的 `routine.historical_scopes` 下按表和区间定位。不得把隔离数计作恢复数。
+
+### 估值与财务口径
+
+- 日终估值使用当日收盘数据和严格早于交易日披露的合并报表。上海时间 16:00 前按具体时间查询看不到当日估值。日期查询表示该日结束。新披露不全时保留缺值。
+- PCF 使用当日总市值除以过去十二个月经营现金流量净额。总市值与同日 `daily_basic.total_mv` 按万元转元后交叉核对，分母不得为零。
+- PEG 使用正的 `pe_ttm` 除以过去十二个月归母净利润同比增长的百分点数。仅使用正增长及可验证基期。该值表示已经披露的增长，不能当作预测增速。
+- 应付账款周转率使用年初至报告期末营业成本除以上年末和本报告期末应付账款均值。保留累计口径，不年化。取数上界为该指标的实际披露日。
+
+### 份额、净值与跨市场时间
+
+[基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，检查重复代码与日期。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
+
+[美股收盘观测工作流](../.github/workflows/fulla-us-observations.yml)在北京时间周二至周六 07:10 和 08:40 采集 [SPY 收盘价](https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy)与 [VIX 收盘值](https://www.cboe.com/tradable_products/vix/vix_historical_data/)。以实际请求和收到时间为准，计划时间不能证明已经收录。独立文件保存在私有库的 `observations/us`，不会切换行情快照。手动执行默认只读。纽约交易日历超出已核实年份时停止。
+
+将该私有目录同步至本地后，运行 `python -m scripts.fulla_us_observations preopen "$QDATA_ROOT/observations/us" --date YYYY-MM-DD`，日期填写拟使用数据的上海交易日。只选择 09:30 前实收、两源日期一致且对应最近已收盘美股交易日的版本。缺证据时报错。旧年份只有终值的记录不能用于证明当时开盘前已经可见。

@@ -151,7 +151,13 @@ def _references(source, days):
     if not eligible:
         return verified, evidence
     with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
-        for table, field in (("stock_daily", "date"), ("stock_info", "fetch_date")):
+        # A suspended CNI member may have no quote and this job may run
+        # after midnight. A same-day dated exchange halt can supply its suffix.
+        for table, field in (
+            ("stock_daily", "date"),
+            ("stock_info", "fetch_date"),
+            ("stock_suspend", "date"),
+        ):
             files = [str(p) for p in files_for(source, table)]
             if not files:
                 continue

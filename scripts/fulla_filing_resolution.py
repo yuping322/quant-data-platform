@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers._disclosures import resolve_revisions
 from qdata.providers._free_utils import is_valid_secucode
 from qdata.providers.tushare import (
@@ -15,6 +20,7 @@ from qdata.providers.tushare import (
     _normalize_financial_cashflow,
     _normalize_financial_income,
 )
+from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import keys_for
 from scripts.fulla_prefetch import ordered_pages
 
@@ -220,7 +226,6 @@ def _holder_payload(frame, fields):
 
 def verify_holder_dates(source, name, api, data, pages, start, end):
     """Use only an identical, fully dated holder filing within the requested window."""
-    from qdata.contracts import DEFAULT_CONTRACTS
     from scripts.fulla_coverage import _quarantine
 
     if data.empty or not {"symbol", "report_date", "pub_date"} <= set(data):
@@ -268,3 +273,166 @@ def verify_holder_dates(source, name, api, data, pages, start, end):
             if failures >= 3:
                 break
     return result
+
+
+_HOLDER_APIS = {
+    "shareholder": "stk_holdernumber",
+    "top_shareholders": "top10_holders",
+    "top10_float_shareholders": "top10_floatholders",
+}
+_FILING = ["symbol", "report_date", "pub_date"]
+
+
+def _holder_window(client, api, start, end):
+    """Collect complete announcement windows before assigning any holder ranks."""
+    parts = []
+    first = start
+    while first <= end:
+        last = min(first + timedelta(days=29), end)
+        raw = client.pages(
+            api, start_date=first.strftime("%Y%m%d"), end_date=last.strftime("%Y%m%d"), limit=1000
+        )
+        if not raw.empty:
+            pub = parse_date_series(raw.reindex(columns=["ann_date"]).ann_date)
+            # Ignore overlapping range echoes. Undated claims go to review.
+            parts.append(raw.loc[pub.between(pd.Timestamp(first), pd.Timestamp(last)) | pub.isna()])
+        first = last + timedelta(days=1)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def _screen_holders(name, raw):
+    """A single invalid observation prevents publication of its entire filing."""
+    normalized = raw.rename(
+        columns={
+            "ts_code": "symbol",
+            "end_date": "report_date",
+            "ann_date": "pub_date",
+            "holder_num": "num_shareholders",
+            "holder_name": "shareholder_name",
+            "hold_amount": "holding_shares",
+            "hold_ratio": "holding_ratio",
+            "hold_change": "change",
+            "holder_type": "shareholder_type",
+        }
+    )
+    contract = DEFAULT_CONTRACTS.get(name)
+    fields = [f for f in contract.fields if f.name != "_source"]
+    data = normalized.reindex(columns=[f.name for f in fields]).copy()
+    invalid = pd.Series(False, index=data.index)
+    for field in fields:
+        values = data[field.name]
+        if field.dtype == "date":
+            data[field.name] = parse_date_series(values).dt.date
+        elif field.dtype == "string":
+            data[field.name] = values.astype("string").str.strip().replace("", pd.NA)
+        else:
+            numeric = pd.to_numeric(values, errors="coerce").astype(float)
+            invalid |= values.notna() & ~np.isfinite(numeric)
+            data[field.name] = numeric
+    filing = data.groupby(_FILING, dropna=False, sort=False).ngroup()
+    reasons = pd.Series(pd.NA, index=data.index, dtype="string")
+
+    def hold(mask, reason):
+        affected = filing.isin(filing.loc[mask.index[mask.fillna(False)]])
+        reasons.loc[affected & reasons.isna()] = reason
+
+    hold(data.pub_date.isna() | data.report_date.isna(), "undated")
+    hold(parse_date_series(data.pub_date).lt(parse_date_series(data.report_date)), "before_report")
+    hold(data.symbol.isna(), "missing_symbol")
+    hold(invalid, "invalid_measurement")
+    # A repeated observation cannot consume another rank.
+    unique = data.drop_duplicates().copy()
+    if name == "shareholder":
+        count = data.num_shareholders
+        hold(~count.gt(0) | count.mod(1).ne(0), "invalid_count")
+    else:
+        # An undated constituent might belong to a dated filing in the same
+        # response. Never rank a partial group just because one date is missing.
+        for missing, known in (("pub_date", "report_date"), ("report_date", "pub_date")):
+            uncertain = data[missing].isna() & data[known].notna() & data.symbol.notna()
+            if uncertain.any():
+                partial = pd.MultiIndex.from_frame(data[["symbol", known]])
+                hold(pd.Series(partial.isin(partial[uncertain]), index=data.index), "undated")
+        hold(data.shareholder_name.isna(), "missing_holder")
+        hold(~data.holding_shares.gt(0) | data.holding_ratio.lt(0), "invalid_holding")
+        hold(unique.duplicated([*_FILING, "shareholder_name"], keep=False), "duplicate_holder")
+        rank = unique.groupby(_FILING, dropna=False).holding_shares.rank(method="min", ascending=False)
+        hold(unique["rank"].notna() & unique["rank"].ne(rank), "inconsistent_rank")
+        unique["rank"] = rank
+    hold(unique.duplicated(list(contract.storage_key), keep=False), "ambiguous_key")
+    return unique, filing, reasons
+
+
+def _archived_holder_conflicts(source, name, incoming):
+    """Reject changes to old metrics or the set of ranks in an already published filing."""
+    from scripts.fulla_coverage import files_for
+
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    selected = keys_for(incoming, _FILING)
+    previous = []
+    lower, upper = incoming.pub_date.min(), incoming.pub_date.max()
+    for path in files_for(source, name):
+        schema = pq.read_schema(path)
+        if not set(_FILING) <= set(schema.names):
+            continue
+        filters = None
+        if pa.types.is_date(schema.field("pub_date").type):
+            filters = [("pub_date", ">=", lower), ("pub_date", "<=", upper)]
+        columns = [col for col in incoming if col in schema.names]
+        old = pd.read_parquet(path, columns=columns, filters=filters)
+        if old.empty:
+            continue
+        for field in ("pub_date", "report_date"):
+            old[field] = parse_date_series(old[field]).dt.date
+        match = keys_for(old, _FILING).isin(selected)
+        if match.any():
+            previous.append(old.loc[match].reindex(columns=incoming.columns))
+    if not previous:
+        return set()
+    prior = pd.concat(previous, ignore_index=True)
+    archived = keys_for(prior, _FILING)
+    current = incoming.loc[selected.isin(archived)].copy()
+    currents = keys_for(current, _FILING)
+    prior.index = keys_for(prior, keys)
+    current.index = keys_for(current, keys)
+    duplicate = prior.index.duplicated(keep=False)
+    disputed = set(archived[duplicate | ~prior.index.isin(current.index)])
+    aligned = prior.loc[~duplicate].reindex(current.index)
+    changed = ~current.index.isin(aligned.dropna(subset=keys).index)
+    required = {"num_shareholders", "holding_shares", "shareholder_name"}
+    for col in current.columns.difference(keys):
+        left, right = current[col], aligned[col]
+        if pd.api.types.is_numeric_dtype(left):
+            same = left.eq(pd.to_numeric(right, errors="coerce"))
+        else:
+            same = left.eq(right.astype("string").str.strip())
+        compare = left.notna() & right.notna() if col not in required else left.notna()
+        changed |= (compare & ~same.fillna(False)).to_numpy(dtype=bool)
+    return disputed | set(currents[changed])
+
+
+def confirmed_holders(source, client, name, start, end):
+    """Preflight the whole range. A changed archive key vetoes the atomic append."""
+    from scripts.fulla_coverage import _quarantine
+
+    api = _HOLDER_APIS[name]
+    raw = _holder_window(client, api, start, end)
+    data, filing, reasons = _screen_holders(name, raw)
+    accepted = data.loc[reasons.loc[data.index].isna()]
+    conflicts = _archived_holder_conflicts(source, name, accepted) if not accepted.empty else set()
+    if conflicts:
+        positions = keys_for(data, _FILING).isin(conflicts)
+        reasons.loc[filing.isin(filing.loc[data.index[positions]])] = "existing_key_conflict"
+    held = reasons.notna()
+    report = {
+        "scope": "confirmed_holder_filings",
+        "holder_held_rows": int(held.sum()),
+        "holder_held_filings": int(filing.loc[held].nunique()),
+        "holder_reasons": {k: int(v) for k, v in reasons.value_counts().items()},
+        "complete": not held.any() and not accepted.empty,
+    }
+    if held.any():
+        report["holder_review_file"] = _quarantine(
+            source, name, "holder_filings", raw.loc[held].assign(_reason=reasons.loc[held])
+        )
+    return api, accepted, report, bool(conflicts)
