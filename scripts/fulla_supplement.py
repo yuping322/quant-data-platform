@@ -760,6 +760,13 @@ class Refresh:
                 raise ValueError("invalid opening match")
         if name == "st_history":
             f["is_st"] = True
+        if name == "commodity_futures_daily" and "close" in f.columns:
+            quotes = [c for c in ("open", "high", "low") if c in f.columns]
+            close_pos = pd.to_numeric(f["close"], errors="coerce").gt(0)
+            for col in quotes:
+                bad_col = close_pos & pd.to_numeric(f[col], errors="coerce").le(0)
+                if bad_col.any():
+                    f.loc[bad_col, col] = float("nan")
         return f, api
 
 

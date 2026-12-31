@@ -358,6 +358,12 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             data = data.loc[~(missing | early)].copy()
             if data.empty:
                 raise ValueError("null key" if missing.any() else "shareholder disclosure predates report")
+    if name in ("dividend", "dividend_detail") and {"announce_date", "report_date"} <= set(data.columns):
+        early = parse_date_series(data.announce_date).lt(parse_date_series(data.report_date))
+        if early.any():
+            data = data.copy()
+            data.loc[early, "announce_date"] = pd.NaT
+            date_issues["before_report"] = int(early.sum())
     required = [k for k in keys if k not in contract.metadata.get("nullable_pk_cols", ())]
     if data[required].isna().any().any():
         raise ValueError("null key")
