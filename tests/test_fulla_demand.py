@@ -193,3 +193,33 @@ def test_only_new_version_needs_field_inspection(tmp_path, monkeypatch):
     new = fulla_snapshot.read_manifest(tmp_path, sid)["metadata"]["field_counts"]
     assert len(set(new) - set(old)) == len(set(old) - set(new)) == 1
     assert new[calls[0].parent.relative_to(tmp_path).as_posix()]["non_null"]["close"] == 3
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("available", [True, False])
+def test_legacy_shares_are_readable_without_inventing_physical_values(tmp_path, canonical, available):
+    sample(tmp_path)
+    source = tmp_path / "market_data"
+    frame = pd.DataFrame({
+        "symbol": ["A"], "date": date(2026, 1, 7), "turnover_rate": 0.01,
+        "circulating_shares": 25.0 if available else None,
+    })
+    if canonical:
+        frame["circulating_shares_10k"] = None
+    frame.to_parquet(source / "daily/daily_basic.parquet")
+    sid = fulla_snapshot.build(tmp_path, source, minimum=5)
+    doc = fulla_snapshot.read_manifest(tmp_path, sid)
+    coverage = {k: {"rows": n, "state": "ok"} for k, n in doc["metadata"]["rows"].items()}
+    manifest = {
+        "v2_snapshot_id": sid,
+        "routine": {"snapshot": sid, "through": "2026-01-07", "coverage": coverage},
+    }
+    for root in (None, tmp_path):
+        report = demand.audit(demand.plan(["legacy-factors"], ["daily_basic"]), doc, manifest, root=root)
+        stats = report["tables"]["daily_basic"]["partitions"]["2026"]
+        assert stats["alias_non_null"]["circulating_shares_10k"] == {"circulating_shares": int(available)}
+        assert ("circulating_shares_10k" in stats["absent"]) == (not canonical)
+        assert not stats["non_null"].get("circulating_shares_10k")
+        issues = report["projects"]["legacy-factors"]["uses"]["daily_basic"]["issues"]
+        assert ("2026.circulating_shares_10k:all_null" in issues) != available
+        assert "2026.circulating_shares_10k:absent" not in issues

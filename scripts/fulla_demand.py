@@ -13,6 +13,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_date_series
 from scripts import fulla_backfill, fulla_supplement
 from scripts.fulla_requirements import PROFILES, projections
@@ -156,6 +157,12 @@ def audit(report, doc, manifest, *, root=None):
         if not table["rows"] or (root is None and recorded is None):
             continue
         table["partitions"] = {}
+        contract = DEFAULT_CONTRACTS.get(name)
+        aliases = {
+            f.name: [alias for alias in f.aliases if alias not in contract.field_names]
+            for f in contract.fields if f.name in table["fields"] and f.aliases
+        }
+        extra = {alias for names in aliases.values() for alias in names}
         for year, part in sorted(parts[name].items()):
             if root is None:
                 cached = recorded[part["path"]]
@@ -170,8 +177,18 @@ def audit(report, doc, manifest, *, root=None):
                     "absent": sorted(set(table["fields"]) - counts.keys()),
                 }
             else:
-                stats, days = _inspect(root, part, table["fields"])
+                stats, days = _inspect(root, part, [*table["fields"], *sorted(extra)])
                 dates[name].update(days)
+                counts = dict(stats["non_null"])
+                for alias in extra:
+                    stats["non_null"].pop(alias, None)
+                stats["absent"] = sorted(set(stats["absent"]) - extra)
+            # Preserve physical statistics. Match DataClient's legacy columns for
+            # consumer availability without adding potentially overlapping counts.
+            for field, names in aliases.items():
+                evidence = {a: counts[a] for a in names if a in counts}
+                if evidence:
+                    stats.setdefault("alias_non_null", {})[field] = evidence
             table["partitions"][year] = stats
         if sum(s["rows"] for s in table["partitions"].values()) != table["rows"]:
             raise ValueError(f"Physical row count mismatch for {name}")
@@ -223,12 +240,14 @@ def audit(report, doc, manifest, *, root=None):
                 if name in DAILY_PANELS and profile.since and year != "all" and int(year) < profile.since:
                     continue
                 for field in use["fields"]:
-                    if field in stats["absent"]:
+                    evidence = stats.get("alias_non_null", {}).get(field, {})
+                    lower_bound = max([stats["non_null"].get(field, 0), *evidence.values()])
+                    if field in stats["absent"] and not evidence:
                         issues.append(f"{year}.{field}:absent")
-                    elif not stats["non_null"][field] and field not in NULLABLE_DATES:
+                    elif not lower_bound and field not in NULLABLE_DATES:
                         issues.append(f"{year}.{field}:all_null")
                     elif field in {"pub_date", "announce_date", "ann_date"} and (
-                        stats["non_null"][field] < stats["rows"]
+                        lower_bound < stats["rows"]
                     ):
                         issues.append(f"{year}.{field}:undated_rows")
     return report
