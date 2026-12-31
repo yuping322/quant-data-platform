@@ -220,6 +220,9 @@ class Refresh:
         def comparable(data):
             subset = data.reindex(columns=keys + fields).copy()
             subset["period"] = parse_date_series(subset.period, errors="raise").dt.strftime("%Y-%m-%d")
+            # A Parquet StringDtype and the SDK's object dtype otherwise compare
+            # unequal inside a pandas 2.x MultiIndex even for identical text.
+            subset[keys] = subset[keys].astype("string")
             return subset.set_index(keys).sort_index().apply(pd.to_numeric, errors="raise").astype(float)
 
         actual, prior = comparable(frame), comparable(old)
