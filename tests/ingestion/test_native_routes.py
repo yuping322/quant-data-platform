@@ -203,3 +203,63 @@ def test_verify_sparse_balance_against_single_filing(case):
         assert data.total_assets.item() == 100 and data.total_liabilities.item() == 70
     else:
         assert len(data) == 2 and data.attrs["unresolved_rows"] == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["match", "wrong_symbol", "no_notice", "later", "amount", "different", "parent"]
+)
+def test_independent_balance_requires_same_dated_filing_and_exact_values(monkeypatch, case):
+    from qdata.providers.eastmoney import EastMoneyF10Provider
+
+    row = {
+        "ts_code": "600000.SH",
+        "ann_date": "20261030",
+        "end_date": "20260930",
+        "update_flag": "0",
+        "report_type": "6" if case == "parent" else "1",
+        "total_assets": 200,
+        "total_liab": 150,
+        "total_hldr_eqy_inc_min_int": 50,
+    }
+    copies = pd.DataFrame([dict(row, total_share=15), dict(row, fix_assets=18)])
+
+    def lookup(**kwargs):
+        assert {"fix_assets", "total_share", "update_flag"} <= set(kwargs["fields"].split(","))
+        if case == "different":
+            return copies.assign(total_share=[16, None])
+        return copies.iloc[::-1].reset_index(drop=True)
+
+    def independent(self, url, params):
+        assert "600000.SH" in params["filter"] and "2026-09-30" in params["filter"]
+        assert "token" not in params
+        return 200, {
+            "result": {
+                "data": [
+                    {
+                        "SECUCODE": "600001.SH" if case == "wrong_symbol" else "600000.SH",
+                        "REPORT_DATE": "2026-09-30",
+                        "NOTICE_DATE": None if case == "no_notice" else "2026-10-30",
+                        "UPDATE_DATE": "2026-11-01" if case == "later" else "2026-10-30",
+                        "TOTAL_ASSETS": 200,
+                        "TOTAL_LIABILITIES": 150,
+                        "TOTAL_EQUITY": 50,
+                        "SHARE_CAPITAL": 15,
+                        "FIXED_ASSET": 19 if case == "amount" else 18,
+                    }
+                ]
+            }
+        }
+
+    monkeypatch.setattr(EastMoneyF10Provider, "_get_json", independent)
+    api = SimpleNamespace(balancesheet_vip=lambda **kw: copies, balancesheet=lookup)
+    data = (
+        TushareProvider(pro_api=api, max_retries=1)
+        .fetch(ProviderRequest("financial_balance", start="20261030"))
+        .data
+    )
+    if case == "match":
+        assert data.attrs["confirmed_filings"] == 1
+        assert data.attrs["balance_checks"][0]["public_check"] == "eastmoney.f10.financial_balance"
+        assert data.total_shares.item() == 15 and data.fixed_assets.item() == 18
+    else:
+        assert data.attrs["unresolved_rows"] == 2 and len(data) == 2

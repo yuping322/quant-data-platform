@@ -210,6 +210,27 @@ class Refresh:
         self.days = [d.strftime("%Y%m%d") for d in self.open if self.start <= d.date() <= end]
         self.window = {"start_date": self.start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
 
+    def _matches_express(self, frame, day):
+        """Require the exact dated key set and matching metrics for the positive control."""
+        old = read(self.source, "performance_express")
+        old = old.loc[parse_date_series(old.announce_date).dt.date.eq(day)]
+        keys = ["symbol", "period"]
+        fields = ["operating_revenue", "net_profit", "eps", "roe"]
+
+        def comparable(data):
+            subset = data.reindex(columns=keys + fields).copy()
+            subset["period"] = parse_date_series(subset.period, errors="raise").dt.strftime("%Y-%m-%d")
+            return subset.set_index(keys).sort_index().apply(pd.to_numeric, errors="raise").astype(float)
+
+        actual, prior = comparable(frame), comparable(old)
+        return (
+            not actual.empty
+            and actual.index.is_unique
+            and not actual.index.to_frame().isna().any().any()
+            and actual.notna().any(axis=1).all()
+            and actual.equals(prior)
+        )
+
     def pages(self, api, **kwargs):
         parts = []
         seen = set()
@@ -463,6 +484,16 @@ class Refresh:
         if name in ("performance_forecast", "performance_express"):
             api = "forecast_vip" if name == "performance_forecast" else "express_vip"
             raw = self.pages(api, **self.window)
+            anchor = None
+            if api == "express_vip" and raw.empty:
+                # A sparse event feed can legitimately have a quiet fortnight.
+                # Re-query the full interval including a known earlier filing.
+                latest = max_day(self.source, name, "announce_date", through=self.end)
+                if latest and self.end - timedelta(days=120) <= latest < self.start:
+                    anchor = latest
+                    raw = self.pages(
+                        api, start_date=anchor.strftime("%Y%m%d"), end_date=self.window["end_date"]
+                    )
             f = normalized(
                 raw,
                 {
@@ -481,7 +512,15 @@ class Refresh:
                 f["net_profit_lower"] = f.net_profit_min * 10000
                 f["net_profit_upper"] = f.net_profit_max * 10000
             if "period" in f:
-                f["period"] = pd.to_datetime(f.period).dt.strftime("%Y-%m-%d")
+                f["period"] = parse_date_series(f.period, errors="raise").dt.strftime("%Y-%m-%d")
+            if anchor and not f.empty:
+                dates = parse_date_series(f.announce_date, errors="raise").dt.date
+                if not dates.between(anchor, self.end).all():
+                    raise ValueError("out-of-window performance disclosure")
+                current = f.loc[dates >= self.start].copy()
+                if current.empty and dates.eq(anchor).all() and self._matches_express(f, anchor):
+                    current.attrs["verified_prior"] = str(anchor)
+                return current, api
             return f, api
         if name == "disclosure_date":
             period = (pd.Timestamp(self.end).to_period("Q") - 1).end_time
@@ -984,6 +1023,8 @@ def update(
                 frame, origin = fetch.inputs(name)
             frame = through_session(name, frame, end, observed=observed)
             report = append(source, name, frame, origin)
+            if name == "performance_express" and frame.empty and frame.attrs.get("verified_prior"):
+                report.update(state="checked", verified_prior=frame.attrs["verified_prior"], window_rows=0)
             if frame.attrs.get("sealed_rows"):
                 report["sealed_rows"] = int(frame.attrs["sealed_rows"])
                 if report["state"] == "empty":

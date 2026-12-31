@@ -268,6 +268,29 @@ class EastMoneyF10Provider(Provider):
     def capabilities(self) -> tuple[ProviderBinding, ...]:
         return (EM_INCOME_BINDING, EM_BALANCE_BINDING, EM_CASHFLOW_BINDING)
 
+    def published_balance(self, symbol: str, period: date, published: date) -> dict[str, Any] | None:
+        """Independent evidence only. Never infer a date or accept a later restatement."""
+        if not is_valid_secucode(symbol):
+            return None
+        report, source = _DATASET_TO_REPORT["financial_balance"]
+        _, payload = self._get_json(DATACENTER_URL, {
+            "reportName": report, "columns": "ALL",
+            "filter": f"(SECUCODE=\"{symbol}\")(REPORT_DATE='{period.isoformat()}')",
+            "pageNumber": 1, "pageSize": 10, "sortTypes": -1, "sortColumns": "REPORT_DATE",
+        })
+        result = payload.get("result") or {}
+        rows = result.get("data") or []
+        if len(rows) != 1 or int(result.get("count", 1)) != 1:
+            return None
+        row = rows[0]
+        if (
+            row.get("SECUCODE") != symbol or _parse_date(row.get("REPORT_DATE")) != period
+            or _parse_date(row.get("NOTICE_DATE")) != published
+            or _parse_date(row.get("UPDATE_DATE")) != published
+        ):
+            return None
+        return _map_balance_row(symbol, row, source)
+
     def fetch(self, request: ProviderRequest) -> ProviderResponse:
         if request.dataset not in _DATASET_TO_REPORT:
             return ProviderResponse(error=f"Unsupported dataset for EastMoneyF10Provider: {request.dataset}")

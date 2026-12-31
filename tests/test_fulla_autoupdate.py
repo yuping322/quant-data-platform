@@ -226,3 +226,34 @@ def test_failed_monthly_refresh_is_retried_at_full_scope():
     assert scheduled_mode("daily", date(2026, 12, 28), state) == "monthly"
     with pytest.raises(SystemExit, match="no_data"):
         check({"coverage": {"no_data": {"state": "conflict", "rows": 0}}})
+
+
+@pytest.mark.parametrize("case", ["replay", "amount", "volume", "price", "source", "star", "stamp"])
+def test_archive_tick_retained_only_for_exact_tencent_snapshot_replay(tmp_path, case):
+    source = "tencent.opening_print"
+    tick = pd.DataFrame(
+        {
+            "date": ["20261228"],
+            "symbol": ["688001.SH" if case == "star" else "600519.SH"],
+            "time": ["09:25:01"],
+            "price": [10.0],
+            "volume": [2015],
+            "amount": [20150.0],
+        }
+    )
+    assert fulla_coverage.append(tmp_path, "call_auction", tick, source)["added"] == 1
+    snapshot = tick.assign(time="09:30:00", volume=2000, amount=20000.0)
+    if case in ("volume", "amount", "price"):
+        snapshot[case] += 1
+    if case == "stamp":
+        snapshot["time"] = "09:25:02"
+    report = fulla_coverage.append(
+        tmp_path, "call_auction", snapshot, "other" if case == "source" else source
+    )
+    assert report["added"] == 0
+    if case == "replay":
+        assert report["state"] == "ok" and report["verified_opening_replays"] == 1
+    else:
+        assert report["state"] == "conflict"
+    kept = fulla_coverage.read(tmp_path, "call_auction")
+    assert kept.volume.item() == 2015 and kept.time.item() == "09:25:01"

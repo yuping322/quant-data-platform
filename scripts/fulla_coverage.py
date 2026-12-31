@@ -94,6 +94,29 @@ def _quarantine(source, name, label, frame):
     return target.relative_to(source.parent).as_posix()
 
 
+def _auction_replays(pairs):
+    """Match the lower-precision Tencent 09:30 replay to an archived 09:25 tick."""
+    tick = pairs.volume_old
+    board = pairs.index.get_level_values("symbol").astype(str)
+    lots = ((tick + 50) // 100) * 100
+    expected = lots.where(~board.str.startswith("688"), tick)
+    return (
+        pairs["_source"].eq("tencent.opening_print")
+        & pairs["_source_old"].eq("tencent.opening_print")
+        & pairs.time.eq("09:30:00")
+        & pairs.time_old.astype("string").str.fullmatch(r"09:25:[0-5]\d")
+        & pairs.price.eq(pairs.price_old)
+        & board.str.fullmatch(r"\d{6}\.SH")
+        & pairs.price.gt(0)
+        & tick.gt(0)
+        & tick.mod(1).eq(0)
+        & pairs.volume.eq(expected)
+        & pairs.volume.gt(0)
+        & (pairs.amount_old - tick * pairs.price).abs().le(0.501)
+        & (pairs.amount_old + (expected - tick) * pairs.price - pairs.amount).abs().le(0.011)
+    ).fillna(False)
+
+
 def unseen(source, name, data, paths, identity, metrics, audit):
     """Compare overlapping keys per shard, archiving changed candidates outside the live lake."""
     data = data.reset_index(drop=True)
@@ -101,6 +124,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     taken = np.zeros(len(data), dtype=bool)
     changes = {}
     reposts = set()
+    replays = set()
     date_key = next((c for c in ("pub_date", "date", "fetch_date") if c in identity), None)
     if date_key:
         days = parse_date_series(data[date_key]).dt.date
@@ -115,6 +139,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         if date_key in schema.names and pa.types.is_date(schema.field(date_key).type):
             filters = [(date_key, ">=", days.min()), (date_key, "<=", days.max())]
         cols = [c for c in metrics if c in schema.names and c not in identity]
+        if name == "call_auction" and "_source" in schema.names and "_source" in data:
+            cols.append("_source")
         columns = [*identity, *cols]
         if name == "audit_opinion":
             # Some historical shards only stored ann_date. Never substitute
@@ -143,15 +169,22 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             required = [k for k in identity if not (name == "repurchase" and k == "end_date" and k in old)]
             legacy = old.reindex(columns=required).isna().any(axis=1)
             if legacy.any():
-                common = [
-                    k for k in identity if k != "rank" and k in old and old.loc[legacy, k].notna().all()
-                ]
-                if not common:
+                # Each historical row can rule out different incoming events.
+                # Taking a shard-wide intersection loses those distinctions.
+                partial = old.loc[legacy].reset_index(drop=True)
+                available = [k for k in identity if k != "rank" and k in partial]
+                if not available:
                     raise ValueError("missing legacy event identity")
-                overlap = keys_for(data, common).isin(keys_for(old.loc[legacy], common))
-                if overlap.any():
-                    taken |= overlap
-                    changes.setdefault("legacy_identity", set()).update(np.flatnonzero(overlap))
+                masks = partial[available].notna()
+                for positions in masks.groupby(available, sort=False).indices.values():
+                    present = masks.iloc[positions[0]]
+                    common = present.index[present].tolist()
+                    if not common:
+                        raise ValueError("missing legacy event identity")
+                    overlap = keys_for(data, common).isin(keys_for(partial.iloc[positions], common))
+                    if overlap.any():
+                        taken |= overlap
+                        changes.setdefault("legacy_identity", set()).update(np.flatnonzero(overlap))
                 old = old.loc[~legacy].copy()
         if name == "etf_share_flow" and "available_at" not in identity:
             dates = old.reindex(columns=["ann_date", "available_at"])
@@ -192,6 +225,10 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         left.index = incoming[hit]
         left["_position"] = np.flatnonzero(hit)
         pairs = left.join(old[cols].add_suffix("_old"), how="inner")
+        auction = None
+        if name == "call_auction" and {"time", "price", "amount", "volume", "_source"} <= set(cols):
+            auction = _auction_replays(pairs)
+            replays.update(pairs.loc[auction, "_position"])
         repeated = None
         if name == "news_raw" and {"content", "source_id", "pub_ts", "url"} <= set(cols):
             # The raw key denotes a body. Reposts with a new URL and timestamp
@@ -211,6 +248,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             repeated &= hashes.eq(pairs.index.get_level_values("content_hash"))
             reposts.update(pairs.loc[repeated, "_position"])
         for col in cols:
+            if col == "_source":
+                continue
             x, y = pairs[col], pairs[col + "_old"]
             if pd.api.types.is_numeric_dtype(x):
                 same = np.isclose(
@@ -223,11 +262,15 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                 same = parse_date_series(x).eq(parse_date_series(y))
             else:
                 same = x.astype("string").str.strip().eq(y.astype("string").str.strip()).fillna(False)
+            if auction is not None and col in ("time", "volume", "amount"):
+                same = same | auction
             if repeated is not None and col in ("date", "url", "pub_ts"):
                 same = same | repeated
             differing = pairs.loc[x.notna() & y.notna() & ~same, "_position"]
             if len(differing):
                 changes.setdefault(col, set()).update(differing)
+    if replays:
+        audit["verified_opening_replays"] = len(replays)
     if reposts:
         audit["repeat_publications"] = len(reposts)
     if changes:
@@ -379,7 +422,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
     if audit:
         report.update(audit)
-        if audit.keys() - {"repeat_publications"}:
+        if audit.keys() - {"repeat_publications", "verified_opening_replays"}:
             report["state"] = "conflict"
     if date_issues:
         report["held_disclosure_dates"] = date_issues

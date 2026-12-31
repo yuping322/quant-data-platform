@@ -254,3 +254,70 @@ def test_separate_same_day_reports_and_buyback_periods(tmp_path):
             "held": 0,
             "added": 0,
         }
+
+
+def test_legacy_event_comparison_keeps_each_rows_known_fields(tmp_path):
+    root = tmp_path / "market_data"
+    folder = root / "events" / "dragon_tiger_detail"
+    folder.mkdir(parents=True)
+    old = pd.DataFrame(
+        {
+            "symbol": "X",
+            "date": END,
+            "broker": ["A", None],
+            "type": "buy",
+            "reason": [None, "prior"],
+            "buy_amount": [10, 11],
+        }
+    )
+    old.to_parquet(folder / "legacy.parquet")
+    new = pd.DataFrame(
+        {
+            "symbol": "X",
+            "date": END,
+            "broker": ["A", "B", "C"],
+            "type": "buy",
+            "reason": ["later", "prior", "later"],
+            "buy_amount": [20, 21, 22],
+        }
+    )
+    report = lake.append(root, "dragon_tiger_detail", new, "fixture")
+    assert report["changed_fields"] == {"legacy_identity": 2}
+    assert report["added"] == 1
+    assert pd.read_parquet(next(folder.glob("extra_*.parquet"))).broker.item() == "C"
+
+
+@pytest.mark.parametrize("kind", ["unchanged", "missing", "revised", "new"])
+def test_quiet_express_needs_matching_prior_control(tmp_path, kind):
+    name = "performance_express"
+    anchor = END - timedelta(days=62)
+    old = pd.DataFrame(
+        [{"symbol": "600000.SH", "announce_date": anchor, "period": "2026-09-30", "net_profit": 70}]
+    )
+    assert lake.append(tmp_path, name, old, "test")["added"] == 1
+
+    def query(api, **params):
+        assert api == "express_vip"
+        if params["start_date"] != anchor.strftime("%Y%m%d") or kind == "missing":
+            return pd.DataFrame()
+        rows = [
+            {
+                "ts_code": "600000.SH",
+                "ann_date": anchor.strftime("%Y%m%d"),
+                "end_date": "20260930",
+                "n_income": 71 if kind == "revised" else 70,
+            }
+        ]
+        if kind == "new":
+            rows.append(dict(rows[0], ts_code="600001.SH", ann_date=END.strftime("%Y%m%d")))
+        return pd.DataFrame(rows)
+
+    report = feed.update(tmp_path, END, "weekly", NEXT, query, datasets=[name])[name]
+    if kind == "new":
+        assert report["state"] == "ok" and report["added"] == 1
+    elif kind == "unchanged":
+        assert report["state"] == "checked" and report["verified_prior"] == str(anchor)
+        assert report["window_rows"] == 0
+    else:
+        assert report["state"] == "empty"
+    assert len(lake.read(tmp_path, name)) == 1 + int(kind == "new")

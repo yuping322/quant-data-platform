@@ -224,6 +224,11 @@ def weekly(
         folder = root / "quarterly" / name
         keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
         candidates, pending, resolved = resolve_revisions(pd.concat(frames, ignore_index=True), keys)
+        if name == "financial_balance" and not pending.empty and isinstance(provider, TushareProvider):
+            candidates, pending, evidence = provider.confirm_balances(candidates, pending, keys)
+            if evidence:
+                report[name]["balance_checks"] = evidence
+                resolved += sum(bool(item.get("confirmed")) for item in evidence)
         fresh = (
             new_disclosures(name, folder, candidates, audit=report[name])
             if not candidates.empty

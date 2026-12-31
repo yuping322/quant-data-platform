@@ -752,6 +752,68 @@ class TushareProvider(Provider):
     def _pages(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
         return collect_pages(lambda limit, offset: self._call(endpoint, **kwargs, limit=limit, offset=offset))
 
+    @staticmethod
+    def _check_public_balance(
+        values: pd.DataFrame, matched: pd.DataFrame, audit: dict[str, Any]
+    ) -> pd.DataFrame | None:
+        """Require two identical sets of sparse copies AND a complete independent disclosure."""
+        from .eastmoney import EastMoneyF10Provider
+
+        row = values.iloc[0]
+        fields = ["total_shares", "fixed_assets"]
+        totals = ["total_assets", "total_liabilities", "total_equity"]
+        if (
+            len(values) != 2 or len(matched) != 2
+            or set(audit["sparse_fields"]) != set(fields)
+            or not set(totals) <= set(values)
+            or row["report_type"] != "1"
+        ):
+            return None
+        audit["public_check"] = "different_copies"
+        if not set(values) <= set(matched):
+            return None
+        # Both Tushare endpoints must repeat the same rows, including null positions.
+        left = values.sort_values("total_shares").reset_index(drop=True)
+        right = matched[values.columns].sort_values("total_shares").reset_index(drop=True)
+        if not (left.eq(right).fillna(False) | (left.isna() & right.isna())).all().all():
+            return None
+        audit["public_check"] = "no_matching_filing"
+        filing = EastMoneyF10Provider().published_balance(
+            str(row["symbol"]), date.fromisoformat(str(row["report_date"])),
+            date.fromisoformat(str(row["pub_date"])),
+        )
+        if not filing:
+            return None
+        mismatches = [
+            k for k in totals + fields if filing.get(k) is None
+            or values[k].count() != (2 if k in totals else 1)
+            or not values[k].dropna().eq(filing[k]).all()
+        ]
+        if mismatches:
+            audit["public_check"] = "mismatch"
+            audit["mismatch_fields"] = mismatches
+            return None
+        # Only the two independently attested cells may be restored. No inferred values.
+        audit["public_check"] = "eastmoney.f10.financial_balance"
+        result = left.iloc[:1].copy()
+        for k in fields:
+            result[k] = filing[k]
+        return result
+
+    def confirm_balances(
+        self, clean: pd.DataFrame, held: pd.DataFrame, keys: list[str]
+    ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict[str, Any]]]:
+        evidence: list[dict[str, Any]] = []
+        if not held.empty and len(held) <= 6:
+            for _, group in held.groupby(keys, dropna=False):
+                evidence.append({})
+                confirmation = self._confirm_balance(group, keys, evidence[-1])
+                if confirmation is not None:
+                    clean = pd.concat([clean, confirmation], ignore_index=True)
+                    held = held.drop(index=group.index)
+                    evidence[-1]["confirmed"] = True
+        return clean, held, evidence
+
     def _confirm_balance(
         self, group: pd.DataFrame, keys: list[str], audit: dict[str, Any]
     ) -> pd.DataFrame | None:
@@ -786,8 +848,10 @@ class TushareProvider(Provider):
             matched = candidate.loc[same].drop_duplicates()
             audit["matches"] = len(matched)
             audit["unmarked_matches"] = int(pd.to_numeric(raw.loc[same, "update_flag"]).eq(0).sum())
-            if len(matched) != 1 or audit["unmarked_matches"] != int(same.sum()):
+            if audit["unmarked_matches"] != int(same.sum()):
                 return None
+            if len(matched) != 1:
+                return self._check_public_balance(values, matched, audit)
             observed = values.notna().any()
             fields = list(observed.index[observed])
             if not set(fields) <= set(matched):
@@ -931,16 +995,10 @@ class TushareProvider(Provider):
                 return result
             keys = list(DEFAULT_CONTRACTS.get(dataset).storage_key)
             clean, held, resolved = resolve_revisions(result, keys)
-            confirmed = 0
             evidence: list[dict[str, Any]] = []
-            if dataset == "financial_balance" and not held.empty and len(held) <= 6:
-                for _, group in held.groupby(keys, dropna=False):
-                    evidence.append({})
-                    confirmation = self._confirm_balance(group, keys, evidence[-1])
-                    if confirmation is not None:
-                        clean = pd.concat([clean, confirmation], ignore_index=True)
-                        held = held.drop(index=group.index)
-                        confirmed += 1
+            if dataset == "financial_balance":
+                clean, held, evidence = self.confirm_balances(clean, held, keys)
+            confirmed = sum(bool(item.get("confirmed")) for item in evidence)
             if not held.empty:
                 # Preserve every unresolved row for raw capture and duplicate-key rejection.
                 clean = pd.concat([clean, held.drop(columns="_revision_flag", errors="ignore")],
