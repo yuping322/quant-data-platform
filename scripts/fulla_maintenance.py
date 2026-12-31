@@ -37,6 +37,8 @@ MAINTENANCE = (
     "halt_evidence",
     "hygiene",
     "option_iv_evidence",
+    "official_indices",
+    "etf_evidence",
 )
 
 
@@ -113,6 +115,14 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         return [_layout(source, n) for n in LAYOUTS if files_for(source, n)] + [
             _compact(source, n) for n in COMPACT if files_for(source, n)
         ]
+    if operation == "etf_evidence":
+        from scripts.fulla_etf_evidence import run as shares
+
+        return shares(source, start, stop, client)
+    if operation == "official_indices":
+        from scripts.fulla_official_indices import run as official_indices
+
+        return official_indices(source, start, stop, client)
     if operation == "hygiene":
         from scripts.fulla_hygiene import run as hygiene
 

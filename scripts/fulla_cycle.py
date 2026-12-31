@@ -322,6 +322,9 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             pages=prior.get("disclosure_pages"),
             datasets=list(prior["disclosures"]) if retry_only else None,
         )
+    from scripts import fulla_official_indices
+
+    official = []
     supplement = {}
     if not promote and not requested:
         supplement = fulla_supplement.update(
@@ -335,6 +338,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             cached_coverage=prior.get("coverage") if prior.get("through") == str(end) else None,
             retry_only=retry_only,
         )
+        official = fulla_official_indices.refresh_lagging(source, end, supplement)
     repaired = []
     if not promote:
         from scripts.fulla_field_repair import run as enrich
@@ -372,6 +376,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
     if (not promote and not requested) or prior:
         # Advisory retry state is valid only for its own published snapshot.
         state = dict(prior, snapshot=current, through=actual, health=health)
+        fulla_official_indices.record(state, official, current)
         state["coverage"] = audit
         deferred = set(prior.get("deferred", [])) - supplement.keys()
         state["deferred"] = sorted(deferred | {k for k, v in supplement.items() if v["state"] == "deferred"})
@@ -401,6 +406,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         "daily": feed,
         "weekly": extra,
         "derived_fields": repaired,
+        "official_indices": official,
         "coverage": audit,
         "health": health,
         "gate": verification,

@@ -43,7 +43,7 @@ from qdata.providers.tushare import (
 from qdata.storage._io import write_text_atomic
 from qdata.storage._parquet import write_atomic_parquet
 from scripts import fulla_snapshot
-from scripts.fulla_coverage import event_identity, files_for, read
+from scripts.fulla_coverage import event_identity, files_for, max_day, read
 from scripts.fulla_daily_basic import backfill_daily_basic
 from scripts.fulla_gaps import PRIMARY, backfill_primary, calendar, check_reference
 from scripts.fulla_maintenance import MAINTENANCE, run_maintenance
@@ -1354,6 +1354,10 @@ def run_backfill(
             from scripts.fulla_views import rebuild_view
 
             results.append(rebuild_view(source, name, start, stop, observed))
+    if tables == ["official_indices"]:
+        # Official index-days are append-only, even in an administrative replay.
+        primary.extend(results)
+        results = []
     replaced_tables = [r["table"] for r in results]
     replaced_table_paths = sorted({r["table_path"] for r in results})
     replaced_files = sorted({p for r in results for p in r.get("replaced_files", [])})
@@ -1501,6 +1505,15 @@ def run_backfill(
             }
             scopes["daily_basic"] = history
             routine["historical_scopes"] = scopes
+        if tables == ["official_indices"]:
+            from scripts.fulla_official_indices import record
+
+            record(routine, results, new_sid)
+            for item in results:
+                if item["added_rows"]:
+                    cov[item["table"]]["latest"] = str(
+                        max_day(source, item["table"], "date")
+                    )
         routine["coverage"] = cov
         updated_manifest["routine"] = routine
         write_text_atomic(

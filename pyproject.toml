@@ -18,10 +18,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fulla-xls = ["xlrd>=2.0.2", "openpyxl>=3.1.5"]
 tushare = ["tushare>=1.4.29", "six>=1.16.0"]
 akshare = ["akshare>=1.18.0"]
 all-sources = ["akshare>=1.18.0", "tushare>=1.4.29", "six>=1.16.0"]
 dev = [
+    "xlrd>=2.0.2",
+    "openpyxl>=3.1.5",
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
     # tests/test_packaging.py reads pyproject.toml; tomllib is stdlib only

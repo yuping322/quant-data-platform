@@ -128,7 +128,7 @@ jobs:
           cache: pip
 
       - name: Install qdata with Tushare provider
-        run: python -m pip install --retries 5 --timeout 45 -c scripts/fulla-constraints.txt -e '.[tushare]'
+        run: python -m pip install --retries 5 --timeout 45 -c scripts/fulla-constraints.txt -e '.[tushare,fulla-xls]'
 
       - name: Validate required secrets
         env:

@@ -321,3 +321,22 @@ def test_quiet_express_needs_matching_prior_control(tmp_path, kind):
     else:
         assert report["state"] == "empty"
     assert len(lake.read(tmp_path, name)) == 1 + int(kind == "new")
+
+
+@pytest.mark.parametrize("cap", [1000, 2000])
+def test_fund_share_pages_at_lower_limit_and_rejects_partial_overlap(tmp_path, cap):
+    data = pd.DataFrame({"trade_date": "20261229", "ts_code": [str(i) for i in range(2031)], "fd_share": 3})
+
+    def fetch(api, trade_date, limit=cap, offset=0):
+        assert api == "fund_share" and trade_date == "20261229"
+        return data.iloc[offset:offset + limit]
+
+    def load_shares():
+        refresh = feed.Refresh(tmp_path, END, NEXT, 3, fetch)
+        refresh.days = ["20261229"]
+        return refresh.inputs("etf_share_flow")[0]
+
+    assert len(load_shares()) == 2031
+    data.loc[2030, "ts_code"] = "20"
+    with pytest.raises(ValueError, match="inconsistent fund_share pages"):
+        load_shares()

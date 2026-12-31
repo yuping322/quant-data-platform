@@ -99,3 +99,17 @@ def test_invalid_source_never_published(tmp_path, monkeypatch, spy, vix):
     with pytest.raises(ValueError):
         us.collect(tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_us_schedule_records_two_real_morning_observations():
+    from pathlib import Path
+
+    import yaml
+
+    wf = yaml.safe_load(Path(".github/workflows/fulla-us-observations.yml").read_text())
+    triggers = wf.get("on", wf.get(True))
+    assert triggers["schedule"] == [{"cron": "10 23 * * 1-5"}, {"cron": "40 0 * * 2-6"}]
+    assert triggers["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
+    step = wf["jobs"]["collect"]["steps"][-1]
+    assert "!inputs.dry_run" in step["if"] and "rclone cat" in step["run"]
+    assert "/observations/us/" in step["run"] and "CURRENT" not in step["run"]

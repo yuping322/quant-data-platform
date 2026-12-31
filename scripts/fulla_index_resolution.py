@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -174,7 +175,7 @@ def index_observations(refresh, start, *, routine=False):
     frames = []
     for code in sorted(prior.index_code.unique()):
         archived = visible.get(code)
-        item = {
+        item: dict[str, Any] = {
             "archive_last": str(archived.date()) if pd.notna(archived) else None,
             "required_months": sorted(str(p) for p in required),
         }

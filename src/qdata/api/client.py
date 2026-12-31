@@ -397,13 +397,14 @@ class DataClient:
                 f"{query.dataset} requires {available!r} for point-in-time reads but the "
                 "published partitions do not contain it"
             )
-        if query.dataset == "stock_valuation":
-            # Date-only queries represent the completed day. An explicit
-            # timestamp must not see end-of-day valuations before the close.
+        if query.dataset in {"stock_valuation", "etf_share_flow"}:
+            # A date denotes the completed Shanghai day. Intraday cuts
+            # must also respect the dataset's local release hour.
             value = query.knowledge_time
             if not _date_only(value):
+                hour = 16 if query.dataset == "stock_valuation" else 8
                 values, cutoff = _normalize_pit_timestamps(frame[available], value)
-                frame = frame.loc[values + pd.Timedelta(hours=16) <= cutoff]
+                frame = frame.loc[values + pd.Timedelta(hours=hour) <= cutoff]
         if query.dataset in SHAREHOLDER_DISCLOSURES:
             # Older imports may report a publication before the holdings were measured.
             # Retain those records for raw inspection only, never for a dated decision.

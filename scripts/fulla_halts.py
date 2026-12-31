@@ -32,7 +32,7 @@ def reasons(first, last):
     pages = count = None
     rows = []
     for page in range(1, 101):
-        params = {
+        params: dict[str, str | int] = {
             "sortColumns": "SUSPEND_START_DATE,SECURITY_CODE",
             "sortTypes": "-1,1",
             "pageSize": 500,

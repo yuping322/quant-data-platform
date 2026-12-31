@@ -1,5 +1,8 @@
 name: Record US closing observations for FullA
 on:
+  schedule:
+    - cron: "10 23 * * 1-5"  # 07:10 Shanghai, Tuesday through Saturday
+    - cron: "40 0 * * 2-6"   # 08:40 second observation
   workflow_dispatch:
     inputs:
       dry_run:

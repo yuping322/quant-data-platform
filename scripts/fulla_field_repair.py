@@ -94,7 +94,7 @@ def _timeline(data, field, growth=False):
     if data.empty:
         return pd.DataFrame()
     rows = []
-    known = {}
+    known: dict[int, float] = {}
     previous = None
     for symbol, period, day, value in data.sort_values(["symbol", "disclosed", "period"])[
         ["symbol", "period", "disclosed", field]

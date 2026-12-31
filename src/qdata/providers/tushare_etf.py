@@ -392,8 +392,9 @@ class TushareETFProvider(Provider):
             announced, days = parse_date_series(df.ann_date), parse_date_series(df.date)
             if (days > observed).any() or (announced < days).any():
                 raise ValueError("Invalid share observation or disclosure date")
-            df["available_at"] = announced.fillna(observed + timedelta(days=1)).dt.date
-            frames.append(df)
+            visibility = announced.fillna(observed + timedelta(days=1))
+            df["available_at"] = visibility.where(visibility.gt(days), days + timedelta(days=1)).dt.date
+            frames.append(df[announced.isna() | announced.le(observed)])
         if not frames:
             return pd.DataFrame(columns=["etf_code", "date", "fd_share", "ann_date", "_source"])
         out = pd.concat(frames, ignore_index=True)

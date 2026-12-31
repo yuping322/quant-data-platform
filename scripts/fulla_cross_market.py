@@ -89,7 +89,10 @@ def etf_publication(frame, observed, *, shares=False):
         # fund_share has no announcement date. The earliest defensible
         # day-level availability is after our actual observation, never
         # trade_date + 1 for a history request. Keep ann_date untouched.
-        data["available_at"] = data.ann_date.fillna(pd.Timestamp(observed) + timedelta(days=1))
+        if data.date.gt(pd.Timestamp(observed)).any():
+            raise ValueError("future fund share observation")
+        availability = data.ann_date.fillna(pd.Timestamp(observed) + timedelta(days=1))
+        data["available_at"] = availability.where(availability.gt(data.date), data.date + timedelta(days=1))
         values = pd.to_numeric(data.fd_share, errors="raise")
         if values.isna().any() or not np.isfinite(values).all() or (values < 0).any():
             raise ValueError("invalid fund shares")
@@ -111,6 +114,72 @@ def _fx(start, end):
     return data
 
 
+_NAV_REFERENCES = ("accum_nav", "adj_nav", "accum_div", "net_asset", "total_netasset")
+
+
+def _confirm_nav(refresh, key, original):
+    """Re-query one fund by its code. A second output of the same projection is not evidence."""
+    market, code, day, ann = key[:4]
+    stamp = day.strftime("%Y%m%d")
+    check = refresh.pages("fund_nav", ts_code=code, market=market, start_date=stamp, end_date=stamp)
+    required = {"ts_code", "nav_date", "ann_date", "unit_nav"}
+    if len(check) != 1 or not required <= set(check):
+        return None
+    row = check.iloc[0]
+    if (
+        str(row.ts_code) != code
+        or str(row.get("market", market)) != market
+        or parse_date_series(check.nav_date).iloc[0] != day
+        or parse_date_series(check.ann_date).iloc[0] != ann
+    ):
+        return None
+    for field in _NAV_REFERENCES:
+        reference = original.get(field)
+        if pd.notna(reference) and (pd.isna(row.get(field)) or float(row[field]) != float(reference)):
+            return None
+    value = float(row.unit_nav)
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _recheck_nav(refresh, raw, market, checks):
+    if raw.empty or "unit_nav" not in raw:
+        return raw
+    values = pd.to_numeric(raw.unit_nav, errors="coerce").astype(float)
+    invalid = ~np.isfinite(values) | values.le(0)
+    if not invalid.any():
+        return raw
+    result = raw.reset_index(drop=True).copy()
+    result["unit_nav"] = values.to_numpy()
+    required = ["ts_code", "nav_date", "ann_date"]
+    if not set(required) <= set(result):
+        return result
+    days = parse_date_series(result.nav_date)
+    announced = parse_date_series(result.ann_date)
+    codes = result.ts_code.astype("string").str.strip()
+    duplicate = pd.DataFrame({"code": codes, "day": days, "announcement": announced}).duplicated(keep=False)
+    candidates = (
+        invalid.reset_index(drop=True)
+        & ~duplicate
+        & announced.between(days, pd.Timestamp(refresh.observed))
+        & codes.notna()
+        & codes.ne("")
+    )
+    for i in result.index[candidates]:
+        original = result.loc[i]
+        context = tuple(str(original.get(field)) for field in _NAV_REFERENCES)
+        key = (market, codes[i], days[i], announced[i], context)
+        # Both the ETF premium and fund NAV use the same E-market records.
+        # Cache the result, including failures, across both calls in this batch.
+        if key not in checks:
+            try:
+                checks[key] = _confirm_nav(refresh, key, original)
+            except (ValueError, TypeError, RuntimeError, requests.RequestException, TimeoutError):
+                checks[key] = None
+        if checks[key] is not None:
+            result.at[i, "unit_nav"] = checks[key]
+    return result
+
+
 def backfill_external(source, client, start, stop, observed, tables):
     from scripts.fulla_panels import _append, _metadata
     from scripts.fulla_supplement import Refresh
@@ -126,11 +195,20 @@ def backfill_external(source, client, start, stop, observed, tables):
     chunks = {name: [] for name in selected}
     origins = {name: set() for name in selected}
     invalid = dict.fromkeys(selected, 0)
+    checks: dict[tuple, float | None] = {}
+
+    class HistoricalRefresh(Refresh):
+        def batches(self, api, field="trade_date", **kwargs):
+            raw = super().batches(api, field, **kwargs)
+            if api == "fund_nav":
+                return _recheck_nav(self, raw, kwargs["market"], checks)
+            return raw
+
     cn = domestic_yields(start, stop) if "bond_yield" in selected else None
     first = start
     while first <= stop:
         last = min(first + timedelta(days=30), stop)
-        refresh = Refresh(source, last, observed, (last - first).days, client.call)
+        refresh = HistoricalRefresh(source, last, observed, (last - first).days, client.call)
         for name in selected:
             if name == "bond_yield":
                 raw = refresh.pages("us_tycr", **refresh.window)
@@ -178,5 +256,12 @@ def backfill_external(source, client, start, stop, observed, tables):
                 result = _append(source, name, data, "+".join(sorted(origins[name])))
                 if missing:
                     result.update(observation_only=missing, observation_day=str(observed))
+        if name in ("etf_nav_premium", "fund_nav"):
+            attempts = [v for k, v in checks.items() if k[0] == "E" or name == "fund_nav"]
+            result.update(
+                nav_rechecked=len(attempts),
+                nav_recovered=sum(v is not None for v in attempts),
+                nav_recheck_failed=sum(v is None for v in attempts),
+            )
         results.append(result)
     return results

@@ -241,8 +241,8 @@ def run(source, start, stop, client=None):
     stats = _daily_groups(source, "option_stats", start, stop)
     bars = _daily_groups(source, "option_daily", start, stop)
     master = _contracts(source)
-    pending = {}
-    evidence = {}
+    pending: dict[str, str] = {}
+    evidence: dict[str, str] = {}
     additions = []
     try:
         check_reference(source, start, stop)

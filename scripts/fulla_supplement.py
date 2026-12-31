@@ -270,8 +270,18 @@ class Refresh:
                 continue
             if field in part and not part[field].astype(str).str.replace("-", "").eq(day).all():
                 raise ValueError("ignored date")
-            if len(part) >= 5000 and len(part) % 1000 == 0:
+            # fund_share caps unpaged responses at 2,000 rows. Page from
+            # the beginning even when an intermediary caps at 1,000.
+            if (api == "fund_share" and len(part) >= 1000) or (
+                len(part) >= 5000 and len(part) % 1000 == 0
+            ):
+                head = part
                 part = self.pages(api, **{field: day}, **kwargs)
+                if api == "fund_share" and (
+                    "ts_code" not in part or part.ts_code.isna().any() or part.ts_code.duplicated().any()
+                    or not set(head.ts_code).issubset(part.ts_code)
+                ):
+                    raise ValueError("inconsistent fund_share pages")
                 if field not in part or not part[field].astype(str).str.replace("-", "").eq(day).all():
                     raise ValueError("ignored date")
             frames.append(part)
