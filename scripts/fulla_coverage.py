@@ -20,6 +20,7 @@ from scripts.fulla_event_resolution import (
     RANK_FIELDS,
     REPLAY_GROUPS,
     complete_observations,
+    daily_insider_trades,
     qualified_listings,
     replay_metrics,
     verified_replays,
@@ -93,6 +94,12 @@ def _quarantine(source, name, label, frame):
     if not target.exists():
         write_atomic_parquet(frame, target)
     return target.relative_to(source.parent).as_posix()
+
+
+def _category_set(value):
+    if pd.isna(value):
+        return None
+    return ",".join(sorted(part.strip() for part in str(value).split(",")))
 
 
 def _auction_replays(pairs):
@@ -276,6 +283,9 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                 same = parse_date_series(x).eq(parse_date_series(y))
             else:
                 same = x.astype("string").str.strip().eq(y.astype("string").str.strip()).fillna(False)
+            if name == "stock_announcement" and col == "category":
+                # Article ID (URL), title, issuer and day already matched. Tags have no ordering.
+                same |= x.map(_category_set).eq(y.map(_category_set))
             if auction is not None and col in ("time", "volume", "amount"):
                 same = same | auction
             if repeated is not None and col in ("date", "url", "pub_ts"):
@@ -427,6 +437,15 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     if "_source" in schema:
         data["_source"] = origin
     data = data.drop_duplicates()
+    executions = {}
+    if name == "insider_trade" and origin == "eastmoney.RPT_EXECUTIVE_HOLD_DETAILS":
+        data, legs = daily_insider_trades(data, keys)
+        if not legs.empty:
+            executions = {
+                "execution_rows": len(legs),
+                "execution_days": len(legs.drop_duplicates(keys)),
+                "execution_file": _quarantine(source, name, "insider_executions", legs),
+            }
     original_rows = len(data)
     data = complete_observations(name, data, keys, metrics)
     projections = original_rows - len(data)
@@ -495,6 +514,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             "verified_replay_file",
         }:
             report["state"] = "conflict"
+    report.update(executions)
     if projections and name in RANK_FIELDS:
         report["verified_event_projections"] = projections
     if date_issues:

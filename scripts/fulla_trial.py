@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pyarrow.parquet as pq
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers import TushareProvider
 from scripts import fulla_coverage, fulla_cycle, fulla_snapshot, fulla_status, fulla_supplement
 
@@ -102,6 +104,72 @@ def trial(root, mode="weekly", datasets=None, manifest=None, *, disclosures=None
         return _run(stage, root, mode, datasets, manifest, disclosures, announcement_date)
 
 
+def review_counts(root, source, name, item):
+    """Measure unresolved discrepancies before the temporary shards disappear.
+
+    Return aggregate counts only. Never include payloads or security identifiers.
+    """
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    stats = {}
+    if item.get("ambiguous_review_file"):
+        rows = pd.read_parquet(root / item["ambiguous_review_file"])
+        groups = rows.groupby(keys, dropna=False)
+        counts = groups.nunique(dropna=True).gt(1).sum()
+        stats["ambiguous_groups"] = len(groups)
+        stats["disputed_metrics"] = {k: int(n) for k, n in counts.items() if n}
+    if not item.get("review_file") or not item.get("existing_key_changes"):
+        return stats
+    rows = pd.read_parquet(root / item["review_file"])
+    fields = [c for c in item.get("changed_fields", {}) if c in rows and c not in keys]
+    if name in fulla_coverage.REPLAY_GROUPS:
+        keys = sorted(fulla_coverage.REPLAY_GROUPS[name])
+        fields = [c for c in fulla_coverage.replay_metrics(name) if c in rows]
+    if not fields:
+        return stats
+    source_rows = []
+    current = fulla_coverage.keys_for(rows, keys)
+    for path in fulla_coverage.files_for(source, name):
+        schema = pq.read_schema(path)
+        if not set(keys) <= set(schema.names):
+            continue
+        cols = [*keys, *(c for c in fields if c in schema.names)]
+        filters = None
+        for field in keys:
+            if field.endswith("date") and str(schema.field(field).type).startswith("date"):
+                days = pd.to_datetime(rows[field], errors="coerce").dt.date.dropna()
+                if len(days) == len(rows):
+                    filters = [(field, ">=", days.min()), (field, "<=", days.max())]
+                    break
+        old = pd.read_parquet(path, columns=cols, filters=filters)
+        old.index = fulla_coverage.keys_for(old, keys)
+        source_rows.append(old.loc[old.index.isin(current), cols].reindex(columns=fields))
+    if not source_rows:
+        return stats
+    prior = pd.concat(source_rows)
+    stats["no_match"] = int((~current.isin(prior.index)).sum())
+    unique = prior.loc[~prior.index.duplicated(keep=False)]
+    hit = current.isin(unique.index) & ~current.duplicated(keep=False)
+    stats["unique_pairs"] = int(hit.sum())
+    previous = unique.reindex(current[hit]).reset_index(drop=True)
+    incoming = rows.loc[hit].reset_index(drop=True)
+    details = {}
+    for col in fields:
+        x, y = incoming[col], previous[col]
+        summary = {
+            "missing_old": int((x.notna() & y.isna()).sum()),
+            "missing_new": int((x.isna() & y.notna()).sum()),
+            "equal": int(x.eq(y).sum()),
+        }
+        if pd.api.types.is_numeric_dtype(x) and pd.api.types.is_numeric_dtype(y):
+            for factor in (-1, 100, 10000, 0.01, 0.0001):
+                count = (x.ne(0) & x.eq(y * factor)).sum()
+                if count:
+                    summary[str(factor)] = int(count)
+        details[col] = summary
+    stats["metrics"] = details
+    return stats
+
+
 def _run(root, output, mode, datasets=None, manifest=None, selected=None, announcement_date=None):
     source = root / "market_data"
     end = fulla_coverage.max_day(source, "stock_daily", "date")
@@ -170,6 +238,11 @@ def _run(root, output, mode, datasets=None, manifest=None, selected=None, announ
         "mode": mode,
         "coverage": audit,
         "health": fulla_status.classify(audit),
+        "review_counts": {
+            name: review_counts(root, source, name, item)
+            for name, item in audit.items()
+            if item["state"] == "conflict"
+        },
         "through": str(end),
         "weekly": disclosures,
         "supplement": result,

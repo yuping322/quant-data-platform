@@ -546,6 +546,8 @@ class EastMoneyMarketProvider(Provider):
                 if url == EM_KLINE_URL:
                     self.cooldown.rejected(exc)
                 raise
+        if url == EM_KLINE_URL:
+            self.cooldown.acquire()
         headers = {"User-Agent": self.user_agent}
         if referer:
             headers["Referer"] = referer

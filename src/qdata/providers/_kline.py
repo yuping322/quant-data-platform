@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from http.client import RemoteDisconnected
 from typing import Any
@@ -61,6 +62,18 @@ class KlineCooldown:
 
     def __init__(self) -> None:
         self.until = 0.0
+        self._next = 0.0
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """Space successful requests across adapters, including the ETF adjustment leg."""
+        with self._lock:
+            self.check()
+            remaining = self._next - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+                self.check()
+            self._next = time.monotonic() + 5.0
 
     def check(self) -> None:
         if time.monotonic() < self.until:
@@ -81,7 +94,7 @@ class KlineCooldown:
             seconds = response.headers.get("Retry-After", "")
             if seconds.isdecimal() and len(seconds) < 10:
                 wait = max(wait, int(seconds))
-        self.until = time.monotonic() + wait
+        self.until = max(self.until, time.monotonic() + wait)
         return True
 
 
@@ -163,9 +176,12 @@ def fetch_prices(registry: Any, source: str, request: ProviderRequest) -> Provid
                     status_code=response.status_code,
                 )
             reason = response.error or ""
-            errors[candidate] = (
-                "cooldown" if "cooling down" in reason else "fetch_failed" if reason else "invalid"
-            )
+            if "cooling down" in reason:
+                errors[candidate] = "cooldown"
+            elif response.metadata.get("rate_limited") is True:
+                errors[candidate] = "rate_limited"
+            else:
+                errors[candidate] = "fetch_failed" if reason else "invalid"
         except (requests.RequestException, ValueError, RuntimeError):
             errors[candidate] = "fetch_failed"
         attempts.append(candidate)

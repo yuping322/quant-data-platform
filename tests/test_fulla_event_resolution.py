@@ -214,3 +214,99 @@ def test_archived_null_does_not_hide_new_contradictions(tmp_path, name, keys, va
     assert report["state"] == "conflict" and report["added"] == 0 and report["held"] == 2
     assert len(pd.read_parquet(tmp_path / report["ambiguous_review_file"])) == 2
     assert len(lake.read(root, name)) == 1
+
+
+@pytest.mark.parametrize("case", ["exact", "extra", "missing", "changed", "duplicate"])
+def test_multiple_legacy_events_need_a_complete_unique_pairing(tmp_path, case):
+    folder = tmp_path / "event" / "dragon_tiger_detail"
+    folder.mkdir(parents=True)
+    old = pd.DataFrame(
+        {
+            "symbol": "600000.SH",
+            "date": DAY,
+            "broker": "seat",
+            "type": "buy",
+            "buy_amount": [101.0, 203.0],
+            "sell_amount": [20.0, 30.0],
+            "net_amount": [81.0, 173.0],
+        }
+    )
+    fresh = old.assign(reason=["one", "two"]).iloc[::-1]
+    if case == "extra":
+        old = pd.concat([old, old.iloc[:1].assign(buy_amount=50.0)])
+    if case == "missing":
+        old = old.iloc[:1]
+    if case == "duplicate":
+        old = pd.concat([old, old.iloc[:1]])
+    if case == "changed":
+        old.loc[0, "net_amount"] += 1
+    old.to_parquet(folder / "old.parquet", index=False)
+    result = lake.append(tmp_path, "dragon_tiger_detail", fresh, "test")
+    assert result["added"] == 0
+    if case == "exact":
+        assert result["verified_legacy_replays"] == 2 and result["state"] == "ok"
+    else:
+        assert result["changed_fields"] == {"legacy_identity": 2} and result["state"] == "conflict"
+
+
+@pytest.mark.parametrize("case", ["matched", "duplicate", "opposite", "positions", "relation", "missing"])
+def test_insider_daily_total_only_for_disjoint_executions(tmp_path, case):
+    frame = pd.DataFrame(
+        {
+            "symbol": "600000.SH",
+            "trade_date": DAY,
+            "trader_name": "A",
+            "relation": "本人",
+            "change_shares": [-200.0, -100.0],
+            "change_price": [10.0, 13.0],
+            "hold_shares_after": 100.0,
+            "change_type": ["竞价交易", "大宗交易"],
+        }
+    )
+    changes = {
+        "duplicate": ("change_type", "竞价交易"),
+        "opposite": ("change_shares", 100.0),
+        "positions": ("hold_shares_after", 200.0),
+        "relation": ("relation", "受控法人"),
+        "missing": ("change_price", None),
+    }
+    if case in changes:
+        column, value = changes[case]
+        frame.loc[1, column] = value
+    root = tmp_path / "market_data"
+    origin = "eastmoney.RPT_EXECUTIVE_HOLD_DETAILS"
+    result = lake.append(root, "insider_trade", frame, origin)
+    if case == "matched":
+        assert result["state"] == "ok" and result["execution_rows"] == 2
+        assert len(pd.read_parquet(tmp_path / result["execution_file"])) == 2
+        row = lake.read(root, "insider_trade").iloc[0]
+        assert row.change_price == 11 and row.change_shares == -300 and row.hold_shares_after == 100
+        replay = lake.append(root, "insider_trade", frame.iloc[::-1], origin)
+        assert replay["added"] == 0 and replay["state"] == "ok"
+    else:
+        assert result["state"] == "conflict" and result["held"] == 2
+
+
+def test_announcement_category_order_is_not_a_new_classification(tmp_path):
+    frame = pd.DataFrame(
+        {"symbol": ["600000.SH"], "announce_date": DAY, "title": "A", "url": "one", "category": "A,B"}
+    )
+    assert lake.append(tmp_path, "stock_announcement", frame, "test")["added"] == 1
+    for tags, state in [("B, A", "ok"), ("A,C", "conflict")]:
+        result = lake.append(tmp_path, "stock_announcement", frame.assign(category=tags), "test")
+        assert result["state"] == state and result["added"] == 0
+
+
+def test_trial_review_measures_units_without_disclosing_records(tmp_path):
+    from scripts.fulla_trial import review_counts
+
+    source = tmp_path / "market_data"
+    name = "restricted_release"
+    old = pd.DataFrame(
+        {"symbol": ["600000.SH"], "release_date": DAY, "release_shares": 15.0, "release_ratio": 1.0}
+    )
+    lake.append(source, name, old, "fixture")
+    report = lake.append(source, name, old.assign(release_shares=150000.0), "fixture")
+    summary = review_counts(tmp_path, source, name, report)
+    assert summary["unique_pairs"] == 1 and summary["metrics"]["release_shares"]["10000"] == 1
+    assert "600000.SH" not in str(summary) and report["state"] == "conflict"

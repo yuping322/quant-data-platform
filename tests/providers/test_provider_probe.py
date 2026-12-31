@@ -299,3 +299,31 @@ def test_gateway_retries_preserve_the_same_instrument_and_dates(monkeypatch):
     result = registry.get("eastmoney.kline.index_daily").fetch(req)
     assert result.error is None and result.data.close.item() == 4.0
     assert len(calls) == 2 and calls[0] == calls[1] and sleeps == [1]
+
+
+def test_shared_kline_budget_spaces_both_adapters_and_rechecks_cooldown(monkeypatch):
+    from qdata.providers import _kline
+
+    now = [120.0]
+    waits = []
+
+    def sleep(delay):
+        waits.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(_kline, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+    direct = registry.get("eastmoney.kline.etf_hist").cooldown
+    sdk = registry.get("akshare.eastmoney.stock_zh_a_hist").cooldown
+    direct.acquire()
+    direct.acquire()
+    now[0] += 2
+    sdk.acquire()
+    assert waits == [5, 3]
+    assert sdk.rejected(ConnectionResetError())
+    import pytest
+
+    with pytest.raises(RuntimeError, match="cooling down"):
+        direct.acquire()
+    assert waits == [5, 3]

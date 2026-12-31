@@ -142,19 +142,31 @@ def replay_metrics(name):
 
 
 def verified_replays(name, data, old, current_keys, old_keys):
-    """Prove singleton replays. Never infer an identity by order or partial amount alone."""
+    """Prove one-to-one replays. Never infer an identity by order or partial amount alone."""
     if name not in REPLAY_GROUPS or not REPLAY_GROUPS[name].issubset(current_keys.names):
         return set()
-    # Repeated groups in either direction require additional evidence.
-    unique = ~current_keys.duplicated(keep=False) & current_keys.isin(
-        old_keys[~old_keys.duplicated(keep=False)]
-    )
+    # A missing dimension (seat reason, filing period, trade direction) can
+    # collapse several events into the same old key. Require a full bijection
+    # on independent measurements, then compare every remaining claim.
+    anchors = {
+        "repurchase": ["repurchase_shares", "repurchase_amount"],
+        "dragon_tiger_detail": ["buy_amount", "sell_amount", "net_amount"],
+        "shareholder_changes": ["change_shares", "after_shares"],
+    }[name]
+
+    def measured(frame, index):
+        observations = frame.reindex(columns=anchors).reset_index(drop=True)
+        return pd.MultiIndex.from_frame(pd.concat([index.to_frame(index=False), observations], axis=1))
+
+    incoming = measured(data, current_keys)
+    archived = measured(old, old_keys)
+    unique = ~incoming.duplicated(keep=False) & incoming.isin(archived[~archived.duplicated(keep=False)])
     positions = np.flatnonzero(unique)
     if not len(positions):
         return set()
     left = data.iloc[positions].reset_index(drop=True)
-    right = old.set_index(old_keys)
-    right = right[~right.index.duplicated(keep=False)].reindex(current_keys[unique]).reset_index(drop=True)
+    right = old.set_index(archived)
+    right = right[~right.index.duplicated(keep=False)].reindex(incoming[unique]).reset_index(drop=True)
     same = pd.Series(True, index=left.index)
     if "rank" in right:
         same &= right["rank"].isna() | right["rank"].eq(left["rank"]).fillna(False)
@@ -169,4 +181,54 @@ def verified_replays(name, data, old, current_keys, old_keys):
         same &= x.notna().sum(axis=1).ge(2) & x.fillna(0).ne(0).any(axis=1)
     elif name == "shareholder_changes":
         same &= x.change_shares.abs().gt(0) & x.after_shares.notna()
-    return set(positions[same.fillna(False).to_numpy(dtype=bool)])
+    exact = positions[same.fillna(False).to_numpy(dtype=bool)]
+    # Reject an entire group on missing, duplicated or extra witnesses.
+    missing_left = current_keys[~np.isin(np.arange(len(data)), exact)]
+    missing_right = old_keys[~archived.isin(incoming[exact])]
+    return set(exact[~current_keys[exact].isin(missing_left) & ~current_keys[exact].isin(missing_right)])
+
+
+def daily_insider_trades(data, keys):
+    """Consolidate disjoint trading methods at the contract's trader/day grain.
+
+    Accept only one same-direction execution per distinct method with the
+    same reported closing position. Leave possible amendments unresolved.
+    """
+    required = ["change_shares", "change_price", "hold_shares_after", "relation", "change_type"]
+    if not set(required) <= set(data):
+        return data, data.iloc[:0]
+    data = data.reset_index(drop=True)
+    duplicates = data.duplicated(keys, keep=False)
+    accepted, daily = [], []
+    methods = {"竞价交易", "大宗交易", "盘后定价"}
+    for _, rows in data.loc[duplicates].groupby(keys, dropna=False, sort=False):
+        if (
+            rows[required].isna().any().any()
+            or not rows.relation.eq("本人").all()
+            or not rows.change_type.is_unique
+            or not rows.change_type.isin(methods).all()
+            or rows.hold_shares_after.nunique() != 1
+            or not np.isfinite(rows[required[:3]].to_numpy(dtype=float)).all()
+            or not rows.change_price.gt(0).all()
+        ):
+            continue
+        volume = rows.change_shares
+        total = volume.sum()
+        closing = rows.hold_shares_after.iloc[0]
+        if (
+            not (volume.gt(0).all() or volume.lt(0).all())
+            or not volume.mod(1).eq(0).all()
+            or closing < 0
+            or closing % 1
+            or closing < total
+        ):
+            continue
+        record = rows.sort_values("change_type").iloc[:1].copy()
+        record["change_shares"] = total
+        record["change_price"] = np.average(rows.change_price, weights=volume.abs())
+        record["change_type"] = ",".join(sorted(rows.change_type))
+        daily.append(record)
+        accepted.extend(rows.index)
+    if not daily:
+        return data, data.iloc[:0]
+    return pd.concat([data.drop(index=accepted), *daily], ignore_index=True), data.loc[accepted]
