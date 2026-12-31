@@ -186,3 +186,32 @@ def test_transport_retry_uses_the_same_dated_query_and_never_retries_a_denied_re
     with pytest.raises(iv.requests.HTTPError):
         iv._get("exchange")
     assert attempts == [403]
+
+
+def test_routine_resolves_late_contracts_from_dated_bulletins_only(tmp_path, monkeypatch):
+    from scripts.fulla_views import new_surfaces
+
+    _fixture(tmp_path)
+    monkeypatch.setattr(iv, "_shanghai", lambda day: SH)
+    monkeypatch.setattr(iv, "_shenzhen", lambda day: SZ)
+    frame = new_surfaces(tmp_path, DAYS[0], DAYS[-1])
+    assert len(frame) == 6
+    assert sorted(frame.attrs["evidence_sha256"]) == list(map(str, DAYS))
+    assert not iv.files_for(tmp_path, iv.TABLE)
+    monkeypatch.setattr(iv, "_shenzhen", lambda day: SZ[:1] if day == str(DAYS[-1]) else SZ)
+    with pytest.raises(iv.Pending, match="exchange_coverage"):
+        new_surfaces(tmp_path, DAYS[0], DAYS[-1])
+    assert not iv.files_for(tmp_path, iv.TABLE)
+
+
+def test_routine_never_substitutes_a_conflicting_master(tmp_path, monkeypatch):
+    from scripts.fulla_views import new_surfaces
+
+    _fixture(tmp_path)
+    info = read(tmp_path, "option_list").assign(fetch_date=DAYS[0])
+    pd.concat([info, info.iloc[:1].assign(exercise_price=1.11)]).to_parquet(
+        tmp_path / "meta/option_list.parquet", index=False
+    )
+    monkeypatch.setattr(iv, "_shanghai", lambda day: pytest.fail("Unexpected fallback"))
+    with pytest.raises(ValueError):
+        new_surfaces(tmp_path, DAYS[0], DAYS[-1])

@@ -377,6 +377,11 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         # Advisory retry state is valid only for its own published snapshot.
         state = dict(prior, snapshot=current, through=actual, health=health)
         fulla_official_indices.record(state, official, current)
+        proof = supplement.get("etf_option_iv_surface", {}).get("evidence_sha256", {})
+        if proof:
+            history = state.setdefault("historical_scopes", {}).setdefault("option_iv_evidence", {})
+            for day, sha in proof.items():
+                history.setdefault(day, {"sha256": sha, "snapshot": current})
         state["coverage"] = audit
         deferred = set(prior.get("deferred", [])) - supplement.keys()
         state["deferred"] = sorted(deferred | {k for k, v in supplement.items() if v["state"] == "deferred"})

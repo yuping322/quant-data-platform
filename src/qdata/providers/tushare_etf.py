@@ -302,6 +302,10 @@ def _fmt_ts_date(val: date | Any | None) -> str:
     return str(val).replace("-", "")[:8]
 
 
+class MissingDatedTerms(ValueError):
+    """At least one quoted option lacks an eligible as-of master observation."""
+
+
 class TushareETFProvider(Provider):
     """Tushare Pro pure-HTTP provider for ETF orthogonal & macro datasets."""
 
@@ -554,12 +558,16 @@ class TushareETFProvider(Provider):
         quotes["_asof"] = parse_date_series(quotes.trade_date, errors="raise").astype("datetime64[ns]")
         for side in (quotes, dated):
             side["ts_code"] = side.ts_code.astype("string[python]")
+        dated["_matched_terms"] = True
         merged = pd.merge_asof(
             quotes.sort_values("_asof"), dated.sort_values("_asof"), by="ts_code", on="_asof",
             direction="backward", tolerance=pd.Timedelta(0) if bulletin else None,
         )
-        if not merged.call_put.isin(["C", "P"]).all() or merged.underlying_code.isna().any():
+        matched = merged["_matched_terms"].notna()
+        if (matched & (~merged.call_put.isin(["C", "P"]) | merged.underlying_code.isna())).any():
             raise ValueError("Unresolved option contract")
+        if not matched.all():
+            raise MissingDatedTerms("Unresolved option contract without dated terms")
         merged["trade_dt"] = parse_date_series(merged["trade_date"])
         merged["mat_dt"] = parse_date_series(merged["maturity_date"])
         merged["ttm"] = (merged["mat_dt"] - merged["trade_dt"]).dt.days / 365.0

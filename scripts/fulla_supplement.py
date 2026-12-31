@@ -1065,6 +1065,8 @@ def update(
             report = append(source, name, frame, origin)
             if name == "performance_express" and frame.empty and frame.attrs.get("verified_prior"):
                 report.update(state="checked", verified_prior=frame.attrs["verified_prior"], window_rows=0)
+            if name == "etf_option_iv_surface" and frame.attrs.get("evidence_sha256"):
+                report["evidence_sha256"] = frame.attrs["evidence_sha256"]
             if frame.attrs.get("sealed_rows"):
                 report["sealed_rows"] = int(frame.attrs["sealed_rows"])
                 if report["state"] == "empty":

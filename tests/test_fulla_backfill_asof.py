@@ -61,3 +61,25 @@ def test_dated_iv_sample_selects_the_whole_validation_set():
     paths = [f"daily/{name}/data.parquet" for name in dependencies]
     groups = fulla_backfill_sample.plan(["option_iv_evidence"], date(2025, 3, 31), date(2025, 4, 1), paths)
     assert set(groups["option_iv_evidence"]) == set(paths)
+
+
+def test_holder_and_pledge_requests_respect_both_boundaries(tmp_path):
+    import pytest
+
+    requests = []
+
+    def stop_after_request(api, **params):
+        requests.append((api, params["start_date"], params["end_date"]))
+        raise RuntimeError("Stop at provider")
+
+    client = SimpleNamespace(pages=stop_after_request)
+    kw = {"start_year": 2026, "end_year": 2026, "observed": date(2026, 12, 30),
+          "start_date": date(2026, 12, 11)}
+    with pytest.raises(RuntimeError, match="Stop at provider"):
+        fulla_backfill.backfill_pledge(tmp_path, client, targets=("equity_pledge",), **kw)
+    with pytest.raises(RuntimeError, match="Stop at provider"):
+        fulla_backfill.backfill_shareholder_changes(tmp_path, client, **kw)
+    assert requests == [
+        ("pledge_detail", "20261211", "20261230"),
+        ("stk_holdertrade", "20261211", "20261230"),
+    ]

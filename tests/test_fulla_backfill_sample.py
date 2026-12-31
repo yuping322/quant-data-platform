@@ -25,13 +25,15 @@ def test_no_publication_or_cross_group_contamination(tmp_path, monkeypatch):
         if tables == ["fund_nav"]:
             path.write_bytes(b"broken")
             raise ValueError("private source error")
-        return {"publishable": True, "results": [{"table": tables[0], "status": "ok"}]}
+        audit = {"held": 0, "changed_fields": {}, "review_file": "private filename"}
+        return {"publishable": True, "results": [{"table": tables[0], "status": "ok", "audit": audit}]}
 
     monkeypatch.setattr(probe.bf, "run_backfill", run)
     result = probe.replay(tmp_path, doc, groups, DAY, DAY, DAY, SimpleNamespace())
     assert not result["publishable"] and not result["groups"]["fund_nav"]["complete"]
     assert result["groups"]["option_stats"]["complete"] and result["groups"]["etf_share_flow"]["complete"]
     assert "private" not in str(result)
+    assert result["groups"]["etf_share_flow"]["tables"][0]["held"] == 0
     assert fulla_snapshot.inventory(source)[1] == files
     assert not (tmp_path / "snapshots").exists()
 

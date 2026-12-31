@@ -28,18 +28,19 @@ def domestic_yields(start, end):
     frames = []
     previous = None
     for page in range(1, 51):
+        params: dict[str, str | int] = {
+            "type": "RPTA_WEB_TREASURYYIELD",
+            "sty": "ALL",
+            "st": "SOLAR_DATE",
+            "sr": "-1",
+            "p": page,
+            "ps": 500,
+            "pageNo": page,
+            "pageNum": page,
+        }
         response = requests.get(
             "https://datacenter.eastmoney.com/api/data/get",
-            params={
-                "type": "RPTA_WEB_TREASURYYIELD",
-                "sty": "ALL",
-                "st": "SOLAR_DATE",
-                "sr": "-1",
-                "p": page,
-                "ps": 500,
-                "pageNo": page,
-                "pageNum": page,
-            },
+            params=params,
             timeout=(5, 15),
         )
         response.raise_for_status()
@@ -117,66 +118,126 @@ def _fx(start, end):
 _NAV_REFERENCES = ("accum_nav", "adj_nav", "accum_div", "net_asset", "total_netasset")
 
 
-def _confirm_nav(refresh, key, original):
-    """Re-query one fund by its code. A second output of the same projection is not evidence."""
-    market, code, day, ann = key[:4]
+_NAV_DIAGNOSTICS = (
+    "invalid",
+    "missing_announcement",
+    "duplicate_key",
+    "duplicate_fund_day",
+    "missing_nav",
+    "nonpositive_nav",
+    "nonfinite_nav",
+    "no_other_fields",
+    "positive_same_key",
+    "positive_same_fund_day",
+    "rechecked",
+    "recovered",
+    "source_unpriced",
+    "empty_response",
+    "ambiguous_response",
+    "identity_mismatch",
+    "unverified_announcement",
+    "field_mismatch",
+    "request_failed",
+)
+
+
+def _confirm_nav(refresh, market, code, day, ann, original):
+    """Independently re-query by full code, market and day. Only the response may supply an announcement."""
     stamp = day.strftime("%Y%m%d")
     check = refresh.pages("fund_nav", ts_code=code, market=market, start_date=stamp, end_date=stamp)
-    required = {"ts_code", "nav_date", "ann_date", "unit_nav"}
-    if len(check) != 1 or not required <= set(check):
-        return None
+    if check.empty:
+        return "empty_response", None
+    if len(check) != 1:
+        return "ambiguous_response", None
     row = check.iloc[0]
     if (
-        str(row.ts_code) != code
+        not {"ts_code", "nav_date", "unit_nav"} <= set(check)
+        or str(row.ts_code) != code
         or str(row.get("market", market)) != market
         or parse_date_series(check.nav_date).iloc[0] != day
-        or parse_date_series(check.ann_date).iloc[0] != ann
     ):
-        return None
+        return "identity_mismatch", None
+    value = pd.to_numeric(check.unit_nav, errors="coerce").iloc[0]
+    if pd.isna(value) or not np.isfinite(value) or value <= 0:
+        return "source_unpriced", None
+    publication = parse_date_series(check.reindex(columns=["ann_date"]).ann_date).iloc[0]
+    if (
+        pd.isna(publication)
+        or not day <= publication <= pd.Timestamp(refresh.observed)
+        or (pd.notna(ann) and publication != ann)
+    ):
+        return "unverified_announcement", None
+    corroborated = False
     for field in _NAV_REFERENCES:
         reference = original.get(field)
-        if pd.notna(reference) and (pd.isna(row.get(field)) or float(row[field]) != float(reference)):
-            return None
-    value = float(row.unit_nav)
-    return value if np.isfinite(value) and value > 0 else None
+        if pd.isna(reference):
+            continue
+        if (
+            pd.isna(row.get(field))
+            or not np.isfinite(float(reference))
+            or float(row[field]) != float(reference)
+        ):
+            return "field_mismatch", None
+        corroborated = True
+    # With neither an announcement nor another source field, the initial
+    # placeholder cannot be associated with a particular published revision.
+    if pd.isna(ann) and not corroborated:
+        return "field_mismatch", None
+    return "recovered", (float(value), publication)
 
 
-def _recheck_nav(refresh, raw, market, checks):
-    if raw.empty or "unit_nav" not in raw:
+def _recheck_nav(refresh, raw, market, counts):
+    if raw.empty:
         return raw
-    values = pd.to_numeric(raw.unit_nav, errors="coerce").astype(float)
+    result = raw.reset_index(drop=True).copy()
+    fields = result.reindex(columns=["ts_code", "nav_date", "ann_date", "unit_nav", *_NAV_REFERENCES])
+    values = pd.to_numeric(fields.unit_nav, errors="coerce").astype(float)
     invalid = ~np.isfinite(values) | values.le(0)
     if not invalid.any():
         return raw
-    result = raw.reset_index(drop=True).copy()
-    result["unit_nav"] = values.to_numpy()
-    required = ["ts_code", "nav_date", "ann_date"]
-    if not set(required) <= set(result):
-        return result
-    days = parse_date_series(result.nav_date)
-    announced = parse_date_series(result.ann_date)
-    codes = result.ts_code.astype("string").str.strip()
-    duplicate = pd.DataFrame({"code": codes, "day": days, "announcement": announced}).duplicated(keep=False)
+    result["unit_nav"] = values
+    days = parse_date_series(fields.nav_date)
+    announced = parse_date_series(fields.ann_date)
+    unknown = fields.ann_date.isna() | fields.ann_date.astype("string").str.strip().eq("")
+    codes = fields.ts_code.astype("string").str.strip()
+    keys = pd.DataFrame({"code": codes, "day": days, "announcement": announced})
+    duplicate = keys.duplicated(keep=False)
+    same_day = keys.duplicated(["code", "day"], keep=False)
+    positive = ~invalid
+    observations = {
+        "invalid": invalid,
+        "missing_announcement": unknown,
+        "duplicate_key": duplicate,
+        "duplicate_fund_day": same_day,
+        "missing_nav": values.isna(),
+        "nonpositive_nav": np.isfinite(values) & values.le(0),
+        "nonfinite_nav": np.isinf(values),
+        "no_other_fields": fields[list(_NAV_REFERENCES)].isna().all(axis=1),
+        "positive_same_key": positive.groupby([codes, days, announced], dropna=False).transform("any"),
+        "positive_same_fund_day": positive.groupby([codes, days], dropna=False).transform("any"),
+    }
+    for name, mask in observations.items():
+        counts[name] += int((invalid & mask).sum())
+    # Missing announcement is distinct from a malformed or out-of-window
+    # date. Do not infer which revision a duplicate undated row belongs to.
     candidates = (
-        invalid.reset_index(drop=True)
+        invalid
         & ~duplicate
-        & announced.between(days, pd.Timestamp(refresh.observed))
+        & days.notna()
         & codes.notna()
         & codes.ne("")
+        & ((unknown & ~same_day) | announced.between(days, pd.Timestamp(refresh.observed)))
     )
+    result["ann_date"] = announced
     for i in result.index[candidates]:
-        original = result.loc[i]
-        context = tuple(str(original.get(field)) for field in _NAV_REFERENCES)
-        key = (market, codes[i], days[i], announced[i], context)
-        # Both the ETF premium and fund NAV use the same E-market records.
-        # Cache the result, including failures, across both calls in this batch.
-        if key not in checks:
-            try:
-                checks[key] = _confirm_nav(refresh, key, original)
-            except (ValueError, TypeError, RuntimeError, requests.RequestException, TimeoutError):
-                checks[key] = None
-        if checks[key] is not None:
-            result.at[i, "unit_nav"] = checks[key]
+        counts["rechecked"] += 1
+        try:
+            state, verified = _confirm_nav(refresh, market, codes[i], days[i], announced[i], fields.loc[i])
+        except (ValueError, TypeError, RuntimeError, requests.RequestException, TimeoutError):
+            state, verified = "request_failed", None
+        counts[state] += 1
+        if verified is not None:
+            result.at[i, "unit_nav"], result.at[i, "ann_date"] = verified
     return result
 
 
@@ -192,23 +253,39 @@ def backfill_external(source, client, start, stop, observed, tables):
     selected = sorted(set(tables) & {"etf_nav_premium", "etf_share_flow", "fund_nav", "bond_yield"})
     if not selected:
         return results
-    chunks = {name: [] for name in selected}
-    origins = {name: set() for name in selected}
+    chunks: dict[str, list[pd.DataFrame]] = {name: [] for name in selected}
+    origins: dict[str, set[str]] = {name: set() for name in selected}
     invalid = dict.fromkeys(selected, 0)
-    checks: dict[tuple, float | None] = {}
+    diagnostics = {market: dict.fromkeys(_NAV_DIAGNOSTICS, 0) for market in ("E", "O")}
 
     class HistoricalRefresh(Refresh):
-        def batches(self, api, field="trade_date", **kwargs):
-            raw = super().batches(api, field, **kwargs)
-            if api == "fund_nav":
-                return _recheck_nav(self, raw, kwargs["market"], checks)
-            return raw
+        def __init__(self, *args):
+            super().__init__(*args)
+            self._nav_batches = {}
 
+        def batches(self, api, field="trade_date", **kwargs):
+            if api == "fund_share" and getattr(client, "parallel_pages", False) is True:
+                from scripts.fulla_share_history import dated_shares
+
+                return dated_shares(client, self.days)
+            if api != "fund_nav":
+                return super().batches(api, field, **kwargs)
+            # Both derived views must use the same verified exchange-market
+            # batch. Count each recheck once, including failures.
+            market = kwargs["market"]
+            if market not in self._nav_batches:
+                raw = super().batches(api, field, **kwargs)
+                self._nav_batches[market] = _recheck_nav(self, raw, market, diagnostics[market])
+            return self._nav_batches[market].copy()
+
+    share_days: set[str] = set()
     cn = domestic_yields(start, stop) if "bond_yield" in selected else None
     first = start
     while first <= stop:
         last = min(first + timedelta(days=30), stop)
         refresh = HistoricalRefresh(source, last, observed, (last - first).days, client.call)
+        if "etf_share_flow" in selected:
+            share_days.update(refresh.days)
         for name in selected:
             if name == "bond_yield":
                 raw = refresh.pages("us_tycr", **refresh.window)
@@ -256,12 +333,22 @@ def backfill_external(source, client, start, stop, observed, tables):
                 result = _append(source, name, data, "+".join(sorted(origins[name])))
                 if missing:
                     result.update(observation_only=missing, observation_day=str(observed))
-        if name in ("etf_nav_premium", "fund_nav"):
-            attempts = [v for k, v in checks.items() if k[0] == "E" or name == "fund_nav"]
+        if name == "etf_share_flow":
+            covered = {day for part in chunks[name] for day in part.date.dt.strftime("%Y%m%d").unique()}
+            missing_days = sorted(share_days - covered)
             result.update(
-                nav_rechecked=len(attempts),
-                nav_recovered=sum(v is not None for v in attempts),
-                nav_recheck_failed=sum(v is None for v in attempts),
+                observed_sessions=len(covered), missing_days=missing_days,
+                complete=result["status"] == "ok" and bool(covered) and not missing_days,
+            )
+        if name in ("etf_nav_premium", "fund_nav"):
+            markets = ("E", "O") if name == "fund_nav" else ("E",)
+            attempts = sum(diagnostics[market]["rechecked"] for market in markets)
+            recovered = sum(diagnostics[market]["recovered"] for market in markets)
+            result.update(
+                nav_rechecked=attempts,
+                nav_recovered=recovered,
+                nav_recheck_failed=attempts - recovered,
+                nav_diagnostics={market: diagnostics[market] for market in markets},
             )
         results.append(result)
     return results

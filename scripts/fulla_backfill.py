@@ -788,18 +788,20 @@ def backfill_shareholder_changes(
     start_year: int,
     end_year: int,
     observed: date,
+    start_date: date | None = None,
 ) -> dict[str, Any]:
     existing = read(source, "shareholder_changes")
     rows_before = len(existing)
     schema = _table_schema("shareholder_changes")
     end_day = min(date(end_year, 12, 31), observed)
     parts: list[pd.DataFrame] = []
-    for s_str, e_str in date_chunks(date(start_year, 1, 1), end_day, 90):
+    first = start_date or date(start_year, 1, 1)
+    for s_str, e_str in date_chunks(first, end_day, 90):
         raw = client.pages("stk_holdertrade", start_date=s_str, end_date=e_str, limit=3000)
         if not raw.empty:
             parts.append(raw)
     if parts:
-        raw_all = _event_rows(parts, date(start_year, 1, 1), end_day)
+        raw_all = _event_rows(parts, first, end_day)
         frame = raw_all.rename(
             columns={
                 "ts_code": "symbol",
@@ -863,15 +865,17 @@ def backfill_pledge(
     start_year: int,
     end_year: int,
     observed: date,
+    start_date: date | None = None,
 ) -> list[dict[str, Any]]:
     end_day = min(date(end_year, 12, 31), observed)
     parts: list[pd.DataFrame] = []
-    for s_str, e_str in date_chunks(date(start_year, 1, 1), end_day, 60):
+    first = start_date or date(start_year, 1, 1)
+    for s_str, e_str in date_chunks(first, end_day, 60):
         raw = client.pages("pledge_detail", start_date=s_str, end_date=e_str, limit=1000)
         if not raw.empty:
             parts.append(raw)
     if parts:
-        raw_all = _event_rows(parts, date(start_year, 1, 1), end_day)
+        raw_all = _event_rows(parts, first, end_day)
         from scripts.fulla_optional import normalize_pledge
 
         norm = normalize_pledge(raw_all)
@@ -1306,7 +1310,7 @@ def run_backfill(
     if "shareholder_changes" in tables:
         results.append(
             backfill_shareholder_changes(
-                source, client, start_year=start_year, end_year=end_year, observed=observed
+                source, client, start_year=start_year, end_year=end_year, observed=stop, start_date=start
             )
         )
     pledge_targets = tuple(t for t in ("equity_pledge", "stock_pledge_detail") if t in tables)
@@ -1318,7 +1322,8 @@ def run_backfill(
                 targets=pledge_targets,
                 start_year=start_year,
                 end_year=end_year,
-                observed=observed,
+                observed=stop,
+                start_date=start,
             )
         )
     if "stock_suspend" in tables:

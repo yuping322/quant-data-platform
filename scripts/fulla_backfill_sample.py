@@ -123,7 +123,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                     "tables": [
                         {
                             k: v
-                            for k, v in {**item.get("coverage", {}), **item}.items()
+                            for k, v in {**item.get("coverage", {}), **item.get("audit", {}), **item}.items()
                             if k
                             in {
                                 "table",
@@ -166,6 +166,11 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "first_observation",
                                 "last_observation",
                                 "observed_sessions",
+                                "existing_key_changes",
+                                "changed_fields",
+                                "held_disclosure_dates",
+                                "held",
+                                "nav_diagnostics",
                                 "invalid_nav",
                                 "nav_rechecked",
                                 "nav_recovered",

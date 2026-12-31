@@ -230,7 +230,7 @@ def _daily_groups(source, name, start, stop):
 
 
 def run(source, start, stop, client=None):
-    """Only explicit historical jobs contact the exchanges. Never edit existing sessions."""
+    """Historical jobs may fill complete missing sessions independently."""
     if start > stop:
         raise ValueError("Invalid IV evidence interval")
     deadline = time.monotonic() + 70 * 60
@@ -313,3 +313,27 @@ def run(source, start, stop, client=None):
         evidence_sha256=evidence,
     )
     return [result]
+
+
+def dated_surfaces(source, days):
+    """Recover a late master in a rolling update, without writing a partial group."""
+    first, last = days[0], days[-1]
+    if len(days) > 7 or calendar(source, first, last) != [str(day) for day in days]:
+        raise Pending("Use a historical job for non-contiguous or longer intervals")
+    check_reference(source, first, last)
+    master = _contracts(source)
+    stats = _daily_groups(source, "option_stats", first, last)
+    bars = _daily_groups(source, "option_daily", first, last)
+    frames, hashes = [], {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for day in days:
+            stamp, key = pd.Timestamp(day), str(day)
+            active = master.loc[(master.list_date <= stamp) & (master.expiry >= stamp)]
+            if key not in bars or key not in stats:
+                raise Pending("missing_history")
+            data, digest = _surface(key, active, bars[key], stats[key], pool)
+            frames.append(data)
+            hashes[key] = digest
+    result = pd.concat(frames, ignore_index=True)
+    result["date"] = parse_date_series(result.date, errors="raise")
+    return result, hashes

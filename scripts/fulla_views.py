@@ -352,8 +352,23 @@ def new_surfaces(source, start, end):
             pending = []
     if pending:
         groups.append(pending)
-    parts = [_reconciled_stats(source, group[0], group[-1], surface=True) for group in groups]
+    from qdata.providers.tushare_etf import MissingDatedTerms
+
+    parts, evidence = [], {}
+    for group in groups:
+        try:
+            part = _reconciled_stats(source, group[0], group[-1], surface=True)
+        except MissingDatedTerms:
+            # The first master snapshot may be collected after midnight.
+            # Use only dated exchange records matching every sealed quote.
+            from scripts.fulla_option_evidence import dated_surfaces
+
+            part, hashes = dated_surfaces(source, group)
+            evidence.update(hashes)
+        parts.append(part)
     result = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    if evidence:
+        result.attrs["evidence_sha256"] = evidence
     result.attrs["sealed_rows"] = int(sealed.isin(days).sum())
     return result
 

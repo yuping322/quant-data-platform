@@ -194,6 +194,13 @@ jobs:
           cp manifest.json "$RUNNER_TEMP/base-manifest.json"
 
           python "$GITHUB_WORKSPACE/scripts/fulla_snapshot.py" verify "$LOCAL_LAKE_DIR"
+          if [[ "${TABLES// /}" =~ (^|[\;])etf_evidence([@]|$) ]]; then
+            # The earliest committed manifest with the identical shard may
+            # predate CURRENT. No data or receipts are downloaded by this filter.
+            rclone copy "$GDRIVE_LAKE_PATH/snapshots" snapshots --include '/snap_*.json' \
+              --max-depth 1 --ignore-existing --transfers 3 --tpslimit 3 --retries 3
+            cmp snapshots/CURRENT "$RUNNER_TEMP/base-pointer"
+          fi
           suspend_pattern='(^|[,;])stock_suspend([,@]|$)'
           if [[ "${TABLES// /}" =~ $suspend_pattern ]]; then
             staged=_staging/backfill_20261229/stock_suspend.parquet

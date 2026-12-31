@@ -201,3 +201,115 @@ def test_legacy_same_day_visibility_can_only_move_later(tmp_path):
     (report,) = evidence.run(tmp_path / "market_data", DAY, STOP)
     assert report["delayed_rows"] == 1 and not report["filled_rows"]
     assert pd.read_parquet(path).available_at.tolist() == [date(2025, 2, 11), STOP]
+
+
+def _missing_nav_case(tmp_path, batch, answer):
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [DAY], "is_trading_day": True}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    calls = []
+
+    def query(api, **params):
+        assert api == "fund_nav"
+        market = params["market"]
+        if "ts_code" not in params:
+            return batch.get(market, pd.DataFrame())
+        assert params["start_date"] == params["end_date"] == "20250210"
+        calls.append((market, params["ts_code"]))
+        return answer(market, params["ts_code"])
+
+    (report,) = backfill_external(tmp_path, SimpleNamespace(call=query), DAY, DAY, STOP, ["fund_nav"])
+    json.dumps(report, allow_nan=False)
+    return report, calls
+
+
+@pytest.mark.parametrize("announcement", [None, "", pd.NaT])
+def test_nav_recovers_real_missing_disclosure_from_matching_issuer(tmp_path, announcement):
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["510300.SH"],
+            "nav_date": ["20250210"],
+            "ann_date": [announcement],
+            "unit_nav": [None],
+            "accum_nav": [1.75],
+        }
+    )
+
+    def recheck(market, code):
+        return raw.assign(ann_date="20250212", unit_nav=1.5)
+
+    report, calls = _missing_nav_case(tmp_path, {"E": raw}, recheck)
+    assert calls == [("E", "510300.SH")]
+    assert report["added_rows"] == report["nav_recovered"] == 1
+    counters = report["nav_diagnostics"]["E"]
+    assert counters["missing_announcement"] == counters["missing_nav"] == counters["recovered"] == 1
+    data = read(tmp_path, "fund_nav")
+    assert data.ann_date.item() == date(2025, 2, 12) and data.nav.item() == 1.5
+
+
+def test_nav_diagnostics_classify_unpriced_duplicate_and_conflicting_source_rows(tmp_path):
+    exchange = pd.DataFrame(
+        {
+            "ts_code": ["A", "B", "C", "C", "D", "D", "E", "F"],
+            "nav_date": "20250210",
+            "unit_nav": [0, None, None, 1, None, 1, -2, float("inf")],
+            "ann_date": [None, None, None, None, None, "20250212", None, None],
+            "accum_nav": [None, 1, 1, 1, 1, 1, 1, 1],
+        }
+    )
+    otc = pd.DataFrame({"ts_code": ["Z"], "nav_date": ["20250210"], "unit_nav": [None], "accum_nav": [1]})
+
+    def recheck(market, code):
+        row = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "nav_date": "20250210",
+                "unit_nav": 1.3,
+                "ann_date": "20250212",
+                "accum_nav": 1,
+            }
+        )
+        if code == "B":
+            return row.assign(unit_nav=None, ann_date=None)
+        if code == "E":
+            return row.assign(ann_date="20250301")
+        if code == "F":
+            return row.assign(market="O")
+        return row
+
+    report, calls = _missing_nav_case(tmp_path, {"E": exchange, "O": otc}, recheck)
+    assert calls == [("E", "A"), ("E", "B"), ("E", "E"), ("E", "F"), ("O", "Z")]
+    counts = report["nav_diagnostics"]["E"]
+    assert counts["invalid"] == counts["missing_announcement"] == 6
+    assert counts["missing_nav"] == 3 and counts["nonpositive_nav"] == 2 and counts["nonfinite_nav"] == 1
+    assert counts["duplicate_key"] == counts["positive_same_key"] == 1
+    assert counts["duplicate_fund_day"] == counts["positive_same_fund_day"] == 2
+    assert counts["no_other_fields"] == counts["field_mismatch"] == 1
+    assert counts["source_unpriced"] == counts["unverified_announcement"] == counts["identity_mismatch"] == 1
+    assert report["nav_diagnostics"]["O"]["recovered"] == 1
+    assert report["nav_recheck_failed"] == 4 and report["invalid_nav"] == 6
+    assert report["status"] == "invalid_nav" and not report["added_rows"]
+    assert not (tmp_path / "daily" / "fund_nav").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ann_date": None},
+        {"ann_date": "20250209"},
+        {"nav_date": "20250209"},
+        {"accum_nav": 4.5},
+        {"ts_code": "OTHER"},
+        {"market": "O"},
+    ],
+)
+def test_matching_day_alone_cannot_repair_missing_nav(tmp_path, change):
+    raw = pd.DataFrame({"ts_code": ["ABC"], "nav_date": "20250210", "unit_nav": [None], "accum_nav": 1.0})
+
+    def recheck(market, code):
+        return raw.assign(ann_date="20250211", unit_nav=0.9).assign(**change)
+
+    report, calls = _missing_nav_case(tmp_path, {"E": raw}, recheck)
+    assert len(calls) == 1 and report["invalid_nav"] == report["nav_recheck_failed"] == 1
+    assert report["added_rows"] == 0
