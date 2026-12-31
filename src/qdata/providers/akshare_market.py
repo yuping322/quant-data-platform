@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 
 import pandas as pd
 import requests
 
 from ._free_utils import normalize_cn_symbol, normalize_iso_date, resolve_instruments
-from ._kline import KlineCooldown
+from ._kline import KlineCooldown, retryable
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
 
 
@@ -52,12 +53,15 @@ class AkShareMarketProvider:
                 return ProviderResponse(error="stock_zh_a_hist requires instruments")
             self.cooldown.check()
             prices = getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist
+            # Older SDKs have no default timeout. Newer ones own the HTTP client.
+            options = {"timeout": 15.0} if "timeout" in inspect.signature(prices).parameters else {}
             frames = []
             for symbol in symbols:
                 code, full, _ = normalize_cn_symbol(symbol)
                 for attempt in range(3):
                     try:
                         raw = prices(
+                            **options,
                             symbol=code,
                             period="daily",
                             adjust="",
@@ -66,7 +70,7 @@ class AkShareMarketProvider:
                         )
                         break
                     except requests.RequestException as exc:
-                        if self.cooldown.rejected(exc) or isinstance(exc, requests.HTTPError) or attempt == 2:
+                        if self.cooldown.rejected(exc) or not retryable(exc) or attempt == 2:
                             raise
                         time.sleep(2**attempt)
                 if raw.empty:

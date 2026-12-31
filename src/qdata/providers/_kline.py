@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from http.client import RemoteDisconnected
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,38 @@ ROUTES = {
 }
 
 
+def _remote_close(exc: BaseException) -> bool:
+    """A wrapped reset may lack the usual RemoteDisconnected text."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        cause = pending.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        if isinstance(cause, (RemoteDisconnected, ConnectionResetError)):
+            return True
+        for child in (
+            *cause.args,
+            cause.__cause__,
+            cause.__context__,
+            getattr(cause, "reason", None),
+            getattr(cause, "original_error", None),
+        ):
+            if isinstance(child, BaseException):
+                pending.append(child)
+    return False
+
+
+def retryable(exc: requests.RequestException) -> bool:
+    """Apply only after ruling out a provider cooldown."""
+    if isinstance(exc, requests.exceptions.SSLError):
+        return False
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code in (502, 503, 504)
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+
+
 class KlineCooldown:
     """The direct and SDK adapters use the same host. Avoid prolonging a rejection."""
 
@@ -38,6 +71,7 @@ class KlineCooldown:
         if not (
             type(exc).__name__ == "Push2RateLimitError"
             or getattr(response, "status_code", None) == 429
+            or _remote_close(exc)
             or "RemoteDisconnected" in str(exc)
             or "Remote end closed connection without response" in str(exc)
         ):

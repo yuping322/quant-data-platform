@@ -29,7 +29,7 @@ from ._free_utils import (
     resolve_instruments,
     statutory_pub_date,
 )
-from ._kline import KlineCooldown
+from ._kline import KlineCooldown, retryable
 from .spi import Provider, ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -517,7 +517,12 @@ class EastMoneyMarketProvider(Provider):
         if url == EM_KLINE_URL:
             self.cooldown.check()
         if self._http_get is not None:
-            return self._http_get(url, params)
+            try:
+                return self._http_get(url, params)
+            except requests.RequestException as exc:
+                if url == EM_KLINE_URL:
+                    self.cooldown.rejected(exc)
+                raise
         headers = {"User-Agent": self.user_agent}
         if referer:
             headers["Referer"] = referer
@@ -529,7 +534,7 @@ class EastMoneyMarketProvider(Provider):
             except requests.RequestException as exc:
                 if url == EM_KLINE_URL and self.cooldown.rejected(exc):
                     raise
-                if isinstance(exc, requests.HTTPError) or attempt == 2:
+                if not retryable(exc) or attempt == 2:
                     raise
                 time.sleep(2**attempt)
         raise RuntimeError("EastMoney retry budget exhausted")

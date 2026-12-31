@@ -227,3 +227,75 @@ def test_market_rate_limit_shared_by_public_adapters(monkeypatch):
     assert "cooling down" in stock.fetch(stock_req).error and len(calls) == 1
     now[0] += 101
     assert stock.fetch(stock_req).error and len(calls) == 2
+
+
+def test_akshare_timeout_and_tls_errors_are_distinguished(monkeypatch):
+    import sys
+
+    from qdata.providers.akshare_market import AkShareMarketProvider
+
+    calls = []
+
+    def prices(timeout, **kwargs):
+        calls.append(timeout)
+        raise requests.exceptions.SSLError("private")
+
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_zh_a_hist=prices))
+    result = AkShareMarketProvider().fetch(ProviderRequest("stock_daily", ("600519.SH",), DAY, DAY))
+    assert result.error
+    assert calls == [15]
+
+
+def test_429_defers_remaining_instruments_without_a_second_request():
+    from qdata.providers.eastmoney import EastMoneyMarketProvider
+
+    calls = []
+
+    def reject(url, params):
+        calls.append(params["secid"])
+        response = requests.Response()
+        response.status_code = 429
+        response.raise_for_status()
+
+    request = ProviderRequest("index_daily", ("000300.SH", "000905.SH"), DAY, DAY)
+    result = EastMoneyMarketProvider(http_get=reject).fetch(request)
+    assert result.error and "cooling down" in result.metadata["failed_instruments"]["000905.SH"]
+    assert set(result.metadata["failed_instruments"]) == set(request.instruments)
+    assert calls == ["1.000300"]
+
+
+def test_wrapped_reset_stops_both_adapters_without_more_attempts(monkeypatch):
+    calls = []
+
+    def reset(*args, **kwargs):
+        calls.append(1)
+        raise requests.ConnectionError("wrapped") from ConnectionResetError("reset")
+
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+    monkeypatch.setattr(requests, "get", reset)
+    req = ProviderRequest("index_daily", ("000300.SH",), DAY, DAY)
+    adapter = registry.get("eastmoney.kline.index_daily")
+    assert adapter.fetch(req).error
+    assert "cooling down" in adapter.fetch(req).error
+    assert calls == [1]
+
+
+def test_gateway_retries_preserve_the_same_instrument_and_dates(monkeypatch):
+    calls, sleeps = [], []
+
+    def get(url, params, **kwargs):
+        calls.append((url, params.copy()))
+        response = requests.Response()
+        response.status_code = 502 if len(calls) == 1 else 200
+        response._content = b'{"data":{"klines":["2026-12-29,4,4,5,3,200,80000"]}}'
+        return response
+
+    registry = ProviderRegistry()
+    register_free_providers(registry)
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    req = ProviderRequest("index_daily", ("000300.SH",), DAY, DAY)
+    result = registry.get("eastmoney.kline.index_daily").fetch(req)
+    assert result.error is None and result.data.close.item() == 4.0
+    assert len(calls) == 2 and calls[0] == calls[1] and sleeps == [1]
