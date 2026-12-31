@@ -62,7 +62,12 @@ def _refresh(source, raw):
     pd.DataFrame({"date": [day], "is_trading_day": [True]}).to_parquet(
         source / "meta/trading_calendar.parquet"
     )
-    return Refresh(source, day, day, 10, lambda *a, **kw: raw)
+    def request(api, **params):
+        if api in {"top10_holders", "top10_floatholders"}:
+            return raw.loc[raw.ann_date.eq(params["ann_date"])].copy()
+        return raw
+
+    return Refresh(source, day, day, 10, request)
 
 
 @pytest.mark.parametrize("name", ["shareholder", "top_shareholders", "top10_float_shareholders"])

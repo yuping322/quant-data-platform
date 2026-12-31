@@ -284,8 +284,43 @@ _HOLDER_APIS = {
 _FILING = ["symbol", "report_date", "pub_date"]
 
 
+def holder_announcements(client, api, *, start_date, end_date, **common):
+    """Top-holder ranges filter report periods. Only ann_date selects a publication day."""
+    first, last = pd.Timestamp(start_date), pd.Timestamp(end_date)
+    if first > last:
+        raise ValueError("Invalid holder interval")
+    days = pd.date_range(first, last)
+    requests = [{"ann_date": day.strftime("%Y%m%d")} for day in days]
+    pages = ordered_pages(client, api, requests, **common)
+    parts = []
+    for day, raw in zip(days, pages, strict=True):
+        if raw.empty:
+            continue
+        pub = parse_date_series(raw.reindex(columns=["ann_date"]).ann_date)
+        if (pub.notna() & pub.ne(day)).any():
+            raise ValueError(f"{api}: ignored date {day:%Y%m%d}, announcement outside requested window")
+        # Never infer an undated member's publication from the query itself.
+        parts.append(raw)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def _holder_window(client, api, start, end, strict):
     """Bound peak filing-season pages and share the client's request clock."""
+    if api != "stk_holdernumber":
+        raw = holder_announcements(client, api, start_date=start, end_date=end, limit=1000)
+        # An empty day is normal. Measure coverage over the same 15-day
+        # intervals as the count feed, even when a window contains weekends.
+        windows = (end - start).days // 15 + 1
+        pub = parse_date_series(raw.reindex(columns=["ann_date"]).ann_date)
+        populated = ((pub - pd.Timestamp(start)).dt.days // 15).nunique()
+        return raw, {
+            "start": str(start),
+            "end": str(end),
+            "windows": windows,
+            "empty_windows": windows - populated,
+            "outside_rows": 0,
+            "source_rows": len(raw),
+        }
     windows = []
     first = start
     while first <= end:
@@ -309,7 +344,7 @@ def _holder_window(client, api, start, end, strict):
         if extra.any():
             # Retain the single-window count feed's historical echo handling.
             # For a paged history, a mis-scoped response can conceal a missing window.
-            if strict or api != "stk_holdernumber" or not inside.any():
+            if strict or not inside.any():
                 raise ValueError(f"{api}: announcement outside requested window {first}/{last}")
             outside += int(extra.sum())
         if not inside.any():

@@ -1,8 +1,7 @@
 """Whole-filing and publication gates over multiple years of paged shareholder data."""
 
 from datetime import date, timedelta
-from threading import Lock
-from time import sleep
+from threading import Barrier, Lock
 from types import SimpleNamespace
 
 import pandas as pd
@@ -45,44 +44,48 @@ def test_full_history_windows_bounded_and_shared(tmp_path):
     first, last = date(2015, 1, 1), date(2026, 11, 30)
     source = tmp_path / "lake" / "market_data"
     running = peak = 0
-    windows = []
+    days = []
+    first_workers = Barrier(3, timeout=10)
     lock = Lock()
     name = "top10_float_shareholders"
 
-    def fetch(api, start_date, end_date, limit):
+    def fetch(api, *, ann_date, limit):
         nonlocal running, peak
         assert api == "top10_floatholders" and limit == 1000
+        day = pd.Timestamp(ann_date).date()
         with lock:
-            windows.append((pd.Timestamp(start_date).date(), pd.Timestamp(end_date).date()))
+            days.append(day)
+            first_batch = len(days) <= 3
             running += 1
             peak = max(peak, running)
-        sleep(0.002)
+        if first_batch:
+            first_workers.wait()
         with lock:
             running -= 1
-        report = str(int(start_date[:4]) - 1) + "1231"
-        return _filing(start_date).assign(end_date=report)
+        if (day - date(day.year, 1, 1)).days % 15:
+            return pd.DataFrame()
+        report = str(day.year - 1) + "1231"
+        return _filing(ann_date).assign(end_date=report)
 
     result = _run(source, fetch, first, last, name=name, parallel=True)
     assert 1 < peak <= 3 and running == 0
-    assert len(result["holder_years"]) == 12 and result["holder_window_count"] == len(windows)
+    assert len(result["holder_years"]) == 12 and result["holder_window_count"] == 298
     assert result["complete"] and not result["holder_empty_windows"] and not result["holder_held_rows"]
-    cursor = first
-    for start, end in sorted(windows):
-        assert start == cursor and start.year == end.year and (end - start).days < 30
-        cursor = end + timedelta(days=1)
-    assert cursor == last + timedelta(days=1)
+    assert sorted(days) == [first + timedelta(days=i) for i in range((last - first).days + 1)]
     assert len(files_for(source, name)) == 12
-    assert len(read(source, name)) == result["added_rows"] == len(windows) * 2
+    assert len(read(source, name)) == result["added_rows"] == result["holder_window_count"] * 2
     assert not list(source.parent.glob(".holder-history-*"))
 
 
 def test_annual_evidence_with_late_undated_member_blocks_earlier_filing(tmp_path):
     source = tmp_path / "lake" / "market_data"
 
-    def fetch(api, start_date, **kw):
-        rows = _filing(start_date, "000002.SZ")
-        if start_date.startswith("2023"):
-            return pd.concat([rows, _filing(start_date)], ignore_index=True)
+    def fetch(api, ann_date, **kw):
+        if ann_date not in ("20231228", "20240101"):
+            return pd.DataFrame()
+        rows = _filing(ann_date, "000002.SZ")
+        if ann_date.startswith("2023"):
+            return pd.concat([rows, _filing(ann_date)], ignore_index=True)
         return pd.concat([rows, _filing(None).iloc[:1]], ignore_index=True)
 
     result = _run(source, fetch)
@@ -98,9 +101,9 @@ def test_annual_evidence_with_late_undated_member_blocks_earlier_filing(tmp_path
 
 
 def test_one_empty_window_is_not_a_full_coverage_claim(tmp_path):
-    def fetch(api, start_date, **kw):
-        if start_date == "20240101":
-            return _filing(start_date).assign(hold_change=["--", "-"], hold_ratio=["", None])
+    def fetch(api, ann_date, **kw):
+        if ann_date == "20240101":
+            return _filing(ann_date).assign(hold_change=["--", "-"], hold_ratio=["", None])
         return pd.DataFrame()
 
     source = tmp_path / "market_data"
@@ -113,8 +116,8 @@ def test_one_empty_window_is_not_a_full_coverage_claim(tmp_path):
 def test_empty_annual_source_aborts_the_other_year(tmp_path):
     source = tmp_path / "market_data"
 
-    def fetch(api, start_date, **kw):
-        return _filing(start_date) if start_date.startswith("2023") else pd.DataFrame()
+    def fetch(api, ann_date, **kw):
+        return _filing(ann_date) if ann_date.startswith("2023") else pd.DataFrame()
 
     report = _run(source, fetch)
     assert report["status"] == "empty" and not report["complete"] and report["added_rows"] == 0
@@ -126,13 +129,13 @@ def test_empty_annual_source_aborts_the_other_year(tmp_path):
 def test_mis_scoped_or_missing_pages_do_not_publish_an_earlier_year(tmp_path, cause):
     source = tmp_path / "market_data"
 
-    def fetch(api, start_date, **kw):
-        if start_date.startswith("2023"):
-            return _filing(start_date)
+    def fetch(api, ann_date, **kw):
+        if ann_date.startswith("2023"):
+            return _filing(ann_date)
         if cause == "outage":
             raise RuntimeError("offline")
         if cause == "mixed":
-            return pd.concat([_filing(start_date), _filing("20231231")], ignore_index=True)
+            return pd.concat([_filing(ann_date), _filing("20231231")], ignore_index=True)
         return _filing("20231231")
 
     with pytest.raises((RuntimeError, ValueError), match=r"offline|outside requested window"):
@@ -142,11 +145,11 @@ def test_mis_scoped_or_missing_pages_do_not_publish_an_earlier_year(tmp_path, ca
 
 def test_legacy_conflict_in_final_year_rejects_every_staged_addition(tmp_path):
     source = tmp_path / "market_data"
-    _run(source, lambda *a, **kw: _filing("20240101"), date(2024, 1, 1), LAST)
+    _run(source, lambda *a, **kw: _filing("20240101"), date(2024, 1, 1), date(2024, 1, 1))
     before = {p: p.read_bytes() for p in files_for(source, NAME)}
 
-    def fetch(api, start_date, **kw):
-        return _filing(start_date).assign(hold_amount=[21.0, 10.0])
+    def fetch(api, ann_date, **kw):
+        return _filing(ann_date).assign(hold_amount=[21.0, 10.0])
 
     report = _run(source, fetch)
     assert report["status"] == "conflict" and not report["added_rows"] and not report["complete"]
@@ -167,7 +170,9 @@ def test_one_disclosure_straddling_two_real_client_pages_is_ranked_together(tmp_
     )
     offsets = []
 
-    def top10_holders(*, limit, offset, **kwargs):
+    def top10_holders(*, ann_date, limit, offset):
+        if ann_date != "20240102":
+            return pd.DataFrame()
         offsets.append(offset)
         return frame.iloc[offset : offset + limit]
 
@@ -196,5 +201,43 @@ def test_installation_failure_undoes_only_this_batches_new_links(tmp_path, monke
 
     monkeypatch.setattr(panels.os, "link", interrupted)
     with pytest.raises(OSError, match="interrupted"):
-        _run(source, lambda api, start_date, **kw: _filing(start_date))
+        _run(source, lambda api, ann_date, **kw: _filing(ann_date))
     assert not files_for(source, NAME)
+
+
+@pytest.mark.parametrize("name", [NAME, "top10_float_shareholders"])
+def test_peak_quarter_uses_exact_publication_day_including_weekends(tmp_path, name):
+    calls = []
+
+    def fetch(api, *, ann_date, limit):
+        calls.append(ann_date)
+        if ann_date == "20250419":
+            return _filing(ann_date).assign(end_date="20250331")
+        return pd.DataFrame()
+
+    result = _run(tmp_path, fetch, date(2025, 4, 17), date(2025, 4, 30), name=name)
+    assert calls == [f"202504{i:02}" for i in range(17, 31)]
+    assert result["complete"] and result["holder_window_count"] == 1
+    assert set(read(tmp_path, name).pub_date) == {date(2025, 4, 19)}
+    assert set(read(tmp_path, name).report_date) == {date(2025, 3, 31)}
+
+
+def test_wrong_day_in_same_window_cannot_satisfy_an_announcement_request(tmp_path):
+    with pytest.raises(ValueError, match="ignored date 20250417"):
+        _run(tmp_path, lambda *a, **kw: _filing("20250418"), date(2025, 4, 17), date(2025, 4, 30))
+    assert not files_for(tmp_path, NAME)
+
+
+def test_shareholder_count_feed_still_uses_fifteen_day_announcement_windows(tmp_path):
+    seen = []
+
+    def fetch(api, *, start_date, end_date, limit):
+        assert api == "stk_holdernumber" and limit == 1000
+        seen.append((start_date, end_date))
+        return pd.DataFrame(
+            [{"ts_code": "000001.SZ", "ann_date": start_date, "end_date": "20231231", "holder_num": 10}]
+        )
+
+    result = _run(tmp_path, fetch, date(2024, 1, 1), date(2024, 1, 25), name="shareholder")
+    assert result["complete"] and result["added_rows"] == 2
+    assert seen == [("20240101", "20240115"), ("20240116", "20240125")]

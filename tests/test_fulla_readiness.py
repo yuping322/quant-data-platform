@@ -63,3 +63,26 @@ def test_disputed_window_checks_both_sides_and_excludes_other_symbols():
     assert len(events) == 8
     assert events[0][1:] == ([], ["S"])
     assert events[-1] == (DAY, ["R"], ["S"])
+
+
+def test_factor_probe_cannot_pass_on_counts_alone(capsys):
+    codes = ["000001.SZ", "600000.SH"]
+    bars = pd.DataFrame({"ts_code": codes, "close": [12.5, 3.0]})
+    factors = pd.DataFrame({"ts_code": [codes[0], "600001.SH"], "adj_factor": [1.0, 2.0]})
+
+    def direct(ts_code, start_date, end_date):
+        assert ts_code == codes[1] and start_date == end_date == "20261230"
+        return pd.DataFrame({"ts_code": ts_code, "adj_factor": [1.3], "trade_date": end_date, "close": 3.0})
+
+    def failure(**kwargs):
+        raise ValueError("private message")
+
+    pro = SimpleNamespace(adj_factor=direct, stk_factor_pro=direct, stk_factor=failure)
+    assert check.check_adjustments(pro, DAY, bars, factors) == "unverified_adjustment"
+    output = capsys.readouterr().out
+    assert "missing 1" in output and "stk_factor_pro.valid" in output
+    assert codes[1] not in output and "private message" not in output
+    assert check.check_adjustments(pro, DAY, bars, factors.assign(ts_code=codes)) == "received"
+    invalid = factors.assign(ts_code=codes, adj_factor=[1.0, float("inf")])
+    assert check.check_adjustments(pro, DAY, bars, invalid) == "unverified_adjustment"
+    assert check.check_adjustments(pro, DAY, bars, factors.assign(ts_code=codes[0])) == "invalid_keys"

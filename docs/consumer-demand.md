@@ -142,14 +142,14 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ### 隔离争议并验证其余公告
 
-历史回补和隔离试采均默认关闭 `confirmed_only`。此选项限于 `fund_nav`、`etf_nav_premium`、`shareholder`、`top_shareholders` 和 `top10_float_shareholders`。启用后，净值仅可隔离两次查询都明确无价格和公告、同一市场基金日唯一且其他指标一致的记录。股东披露按整份公告核验，单行存疑会保留整份原件。已有公告的存量键冲突仍会阻断本批发布。
+历史回补和隔离试采均默认关闭 `confirmed_only`。此选项限于 `fund_nav`、`etf_nav_premium`、`shareholder`、`top_shareholders` 和 `top10_float_shareholders`。启用后，净值仅可隔离两次查询都明确无价格和公告、同一市场基金日唯一且其他指标一致的记录。正净值缺公告时，只有同一基金日、同价且原始指标一致的独立回执才可补入真实公告日。两次一致且都没有公告时单独隔离，无法复核的冲突仍阻断。股东披露按整份公告核验，单行存疑会保留整份原件。已有公告的存量键冲突仍会阻断本批发布。
 
 试采显示 `scope_accepted=true` 表示限定范围通过。只要有隔离行，`complete` 仍为假。正式任务记录确认范围和隔离数量，私有原件保存在 `disclosure_review/`。检索历史结果可在 `manifest.json` 的 `routine.historical_scopes` 下按表和区间定位。不得把隔离数计作恢复数。
 
 长区间按来源拆分，避免一笔披露争议导致无关的历史批次重跑。
 
-- [股东公告](../scripts/fulla_filing_resolution.py)按公告日期分年、分窗口拉取。检查 `holder_window_count`、`holder_empty_windows`、`holder_years` 和 `holder_reasons`。按报告期分区的正式行数与按公告期计数可能跨年错位。
-- [净值回补](../scripts/fulla_nav_history.py)逐市场和净值日分页。对异常值按基金代码再查日期段，必须逐日唯一匹配。查看 `nav_missing_sessions` 和 `nav_unpriced_held`。场内和场外分开计数，不能将相同的场内异常在溢价表再计一次。
+- [股东公告](../scripts/fulla_filing_resolution.py)按公告日期分年、分窗口拉取。[股东户数](https://tushare.pro/document/2?doc_id=166)接口的起止日表示公告范围。[前十大股东](https://tushare.pro/document/2?doc_id=61)和[前十大流通股东](https://tushare.pro/document/2?doc_id=62)的起止日表示报告期，按 `ann_date` 逐自然日查询，包含周末。检查 `holder_window_count`、`holder_empty_windows`、`holder_years` 和 `holder_reasons`。按报告期分区的正式行数与按公告期计数可能跨年错位。
+- [净值回补](../scripts/fulla_nav_history.py)逐市场和净值日分页。对异常值按基金代码再查日期段，必须逐日唯一匹配。查看 `nav_missing_sessions` 、`nav_unpriced_held`、`nav_unannounced_held` 和 `nav_announcement_recovered`。场内和场外分开计数，不能将相同的场内异常在溢价表再计一次。
 - [发布校验](../scripts/fulla_backfill.py)逐年读取有年度分区的行情、份额、净值和股东数据。与物理总行数对比，年度结果为 `annual_rows_read`。日频数据还核对每年最后一个实际日期的接口返回数。无日期分区沿用完整读回。该检查只验证已收录的版本，缺失交易日和缺失证券须另行对照日历与参考行情。
 
 ### 估值与财务口径

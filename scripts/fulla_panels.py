@@ -173,7 +173,11 @@ def backfill_shareholder(source, client, start, end, *, name="shareholder", conf
             )
         else:
             # Rank only after fetching all pages for a filing, using the routine's tie policy.
-            refresh = SimpleNamespace(window={**window, "limit": 1000}, pages=client.pages)
+            refresh = SimpleNamespace(
+                window={**window, "limit": 1000},
+                pages=client.pages,
+                parallel_pages=getattr(client, "parallel_pages", False),
+            )
             raw, api = optional(refresh, name)
         if not raw.empty:
             raw = verify_holder_dates(source, name, api, raw, client.pages, first, last)

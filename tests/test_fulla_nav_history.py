@@ -245,3 +245,98 @@ def test_day_pages_cannot_overlap_or_ignore_market_and_day(tmp_path, overlap):
     with pytest.raises((RuntimeError, ValueError), match=r"pagination|Overlapping|Unexpected"):
         backfill(root, Bad(), [DAY], ["fund_nav"])
     assert not files_for(root, "fund_nav")
+
+
+class Undated(Feed):
+    def __init__(self, reply=lambda frame: frame, priced_days=None):
+        super().__init__()
+        self.reply = reply
+        self.priced_days = priced_days or WEEK
+
+    def fund_nav(self, **params):
+        params.setdefault("limit", 1000)
+        params.setdefault("offset", 0)
+        frame = super().fund_nav(**params).copy()
+        if params["market"] == "E":
+            return frame.iloc[:1]
+        priced = frame.nav_date.isin(self.priced_days) & frame.ts_code.eq("O.A")
+        frame.loc[priced, "unit_nav"] = 1.015
+        return self.reply(frame) if params.get("ts_code") else frame
+
+
+def test_verified_announcement_never_changes_nav_and_shares_range_with_unpriced(tmp_path):
+    root = source(tmp_path, WEEK)
+
+    def response(frame):
+        frame.loc[1, "ann_date"] = WEEK[3]
+        return frame.iloc[::-1]
+
+    pro = Undated(response, priced_days=WEEK[1:3])
+    premium, nav = backfill(root, pro, WEEK)
+    assert [call[1] for call in pro.calls if call[1]] == ["O.A"]
+    assert premium["complete"] and not premium["nav_rechecked"]
+    assert nav["status"] == "ok" and not nav["complete"] and nav["nav_rechecked"] == 5
+    assert nav["nav_diagnostics"]["O"]["positive_missing_announcement"] == 2
+    assert nav["nav_announcement_recovered"] == nav["nav_recovered"] == 1
+    assert nav["nav_unannounced_held"] == 1 and nav["nav_unpriced_held"] == 3
+    first, second = nav["review_files"]
+    assert "/nav_unpriced/" in first and "/nav_unannounced/" in second
+    evidence = pd.read_parquet(tmp_path / second)
+    assert evidence.reason.item() == "missing_announcement"
+    assert evidence.by_day_unit_nav.item() == evidence.by_code_unit_nav.item() == 1.015
+    assert evidence.by_day_nav_date.item() == evidence.by_code_nav_date.item() == WEEK[2]
+    assert evidence.by_day_ann_date.isna().all() and evidence.by_code_ann_date.isna().all()
+    visible = read(root, "fund_nav").query("fund_code == 'O.A'")
+    assert visible.nav.item() == 1.015 and visible.date.item() == date(2025, 12, 23)
+    assert visible.ann_date.item() == date(2025, 12, 25)
+    replay = backfill(root, Undated(response, priced_days=WEEK[1:3]), WEEK)[1]
+    assert not replay["added_rows"] and replay["review_files"] == nav["review_files"]
+
+
+@pytest.mark.parametrize("announcement", [DAY, "20261231"])
+def test_verified_publication_inclusive_bounds(tmp_path, announcement):
+    root = source(tmp_path, [DAY])
+    pro = Undated(lambda frame: frame.assign(ann_date=announcement))
+    _, nav = backfill(root, pro, [DAY])
+    assert nav["complete"] and nav["nav_announcement_recovered"] == 1 and not nav["review_files"]
+    visible = read(root, "fund_nav").query("fund_code == 'O.A'")
+    assert visible.ann_date.item() == pd.Timestamp(announcement).date()
+
+
+@pytest.mark.parametrize(
+    "reply,reason",
+    [
+        (lambda df: df.iloc[:0], "empty_response"),
+        (lambda df: pd.concat([df, df]), "ambiguous_response"),
+        (lambda df: df.assign(market="E"), "identity_mismatch"),
+        (lambda df: df.assign(ts_code="OTHER"), "identity_mismatch"),
+        (lambda df: df.assign(nav_date="20251221"), "identity_mismatch"),
+        (lambda df: df.assign(unit_nav=1.0151, ann_date=DAY), "price_mismatch"),
+        (lambda df: df.assign(unit_nav=1.0), "price_mismatch"),
+        (lambda df: df.assign(unit_nav=None), "price_mismatch"),
+        (lambda df: df.assign(net_asset=99, ann_date=DAY), "field_mismatch"),
+        (lambda df: df.drop(columns=["net_asset"]), "field_mismatch"),
+        (lambda df: df.assign(accum_nav=None), "field_mismatch"),
+        (lambda df: df.assign(ann_date="20251221"), "unverified_announcement"),
+        (lambda df: df.assign(ann_date="20270101"), "unverified_announcement"),
+        (lambda df: df.assign(ann_date="not-a-date"), "unverified_announcement"),
+        (lambda df: df.drop(columns=["ann_date"]), "unverified_announcement"),
+    ],
+)
+def test_bad_priced_recheck_remains_blocking(tmp_path, reply, reason):
+    root = source(tmp_path, [DAY])
+    premium, nav = backfill(root, Undated(reply), [DAY])
+    assert nav["status"] == "missing_publication" and nav["missing_publication"] == 1
+    assert nav["nav_diagnostics"]["O"][reason] == 1 and not nav["review_files"]
+    assert not nav["nav_announcement_recovered"] and not nav["nav_unannounced_held"]
+    assert premium["status"] == "blocked" and not any(files_for(root, name) for name in TABLES)
+
+
+def test_default_scope_never_rechecks_or_exempts_positive_missing_announcement(tmp_path):
+    root = source(tmp_path, [DAY])
+    pro = Undated()
+    client = TushareBackfillClient(pro=pro, min_interval_sec=0, max_retries=1)
+    d = date(2025, 12, 22)
+    (nav,) = backfill_external(root, client, d, d, d, ["fund_nav"])
+    assert nav["status"] == "missing_publication" and not nav["nav_rechecked"]
+    assert not any(call[1] for call in pro.calls) and not files_for(root, "fund_nav")

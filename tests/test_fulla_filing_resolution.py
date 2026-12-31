@@ -125,10 +125,16 @@ def test_bad_holder_date_requires_exact_complete_group(tmp_path, name):
     )
     if name == "shareholder":
         raw = raw.iloc[:1].assign(holder_num=5)
+    else:
+        raw = raw.assign(end_date="20250402", ann_date="20250401")
     direct = raw.assign(ann_date="20250402")
 
     def pages(api, **kwargs):
-        return direct if "ts_code" in kwargs else raw
+        if "ts_code" in kwargs:
+            return direct
+        if name != "shareholder" and kwargs["ann_date"] != "20250401":
+            return pd.DataFrame()
+        return raw
 
     source = tmp_path / "market_data"
     client = SimpleNamespace(pages=pages)

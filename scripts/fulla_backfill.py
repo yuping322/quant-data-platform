@@ -61,6 +61,8 @@ SH_TZ = ZoneInfo("Asia/Shanghai")
 CONFIRMED_TABLES = frozenset({"fund_nav", "etf_nav_premium", *SHAREHOLDER_DISCLOSURES})
 CONFIRMED_COUNTS = (
     "nav_unpriced_held",
+    "nav_unannounced_held",
+    "nav_announcement_recovered",
     "nav_missing_sessions",
     "holder_held_rows",
     "holder_held_filings",

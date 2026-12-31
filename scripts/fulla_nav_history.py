@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -15,6 +16,42 @@ from scripts.fulla_panels import _metadata
 from scripts.fulla_prefetch import ordered_pages
 
 NAV_TABLES = {"etf_nav_premium", "fund_nav"}
+
+
+def verify_announcement(original, check, market, day, observed, references):
+    """A priced record needs the identical NAV and all its original source fields."""
+    row = check.iloc[0]
+    if str(original.get("market", market)) != market:
+        return "identity_mismatch", None
+    value = pd.to_numeric(check.unit_nav, errors="coerce").iloc[0]
+    if pd.isna(value) or not np.isfinite(value) or value <= 0 or float(value) != float(original.unit_nav):
+        return "price_mismatch", None
+    if "ann_date" not in check:
+        return "unverified_announcement", None
+    blank = pd.isna(row.ann_date) or not str(row.ann_date).strip()
+    for field in set(original.index) | set(row.index):
+        if field in {"ts_code", "nav_date", "ann_date", "market", "unit_nav"}:
+            continue
+        before, after = original.get(field), row.get(field)
+        if pd.isna(before):
+            if blank and pd.notna(after):
+                return "field_mismatch", None
+            continue
+        if pd.isna(after):
+            return "field_mismatch", None
+        if field in references:
+            if not np.isfinite(float(before)) or float(before) != float(after):
+                return "field_mismatch", None
+        elif str(before) != str(after):
+            return "field_mismatch", None
+    if blank:
+        if "ann_date" not in original.index:
+            return "unverified_announcement", None
+        return "source_unannounced", row
+    publication = parse_date_series(check.ann_date).iloc[0]
+    if pd.isna(publication) or not day <= publication <= pd.Timestamp(observed):
+        return "unverified_announcement", None
+    return "recovered", (float(value), publication)
 
 
 def _pages(client, queries):

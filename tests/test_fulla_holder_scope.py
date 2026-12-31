@@ -29,7 +29,14 @@ def _rows(code="000001.SZ", pub="20251223", **changes):
 
 
 def _run(source, name, raw, *, confirmed=True):
-    client = SimpleNamespace(pages=lambda *args, **kwargs: raw.copy())
+    def pages(api, **params):
+        if name not in RANKED or raw.empty:
+            return raw.copy()
+        # The announcement endpoint can return an undated holder inside a dated response.
+        day = params["ann_date"]
+        return raw.loc[raw.ann_date.fillna("20251223").eq(day)].copy()
+
+    client = SimpleNamespace(pages=pages)
     return backfill_shareholder(source, client, FIRST, LAST, name=name, confirmed_only=confirmed)
 
 
@@ -181,3 +188,35 @@ def test_confirmed_scope_survives_backfill_snapshot_and_manifest(tmp_path):
     assert scope["scope"] == "confirmed_holder_filings" and scope["complete"] is False
     assert scope["holder_held_rows"] == scope["holder_held_filings"] == 1
     assert scope["holder_reasons"] == {"before_report": 1}
+
+
+@pytest.mark.parametrize("name", RANKED)
+def test_routine_uses_announcement_days_including_weekends(tmp_path, name):
+    from scripts.fulla_supplement import Refresh
+
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [LAST], "is_trading_day": [True]}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    calls = []
+
+    def call(api, *, ann_date, offset, limit):
+        calls.append((ann_date, offset, limit))
+        return _rows(pub=ann_date) if ann_date == "20251227" else pd.DataFrame()
+
+    refresh = Refresh(tmp_path, date(2025, 12, 28), date(2025, 12, 28), 2, call)
+    result, _ = refresh.inputs(name)
+    assert calls == [(day, 0, 1000) for day in ["20251226", "20251227", "20251228"]]
+    assert result.pub_date.unique().tolist() == ["20251227"]
+    assert result.report_date.unique().tolist() == ["20250930"]
+    assert result["rank"].tolist() == [1, 2, 3]
+
+
+def test_wrong_announcement_day_blocks_routine():
+    from scripts.fulla_optional import optional
+
+    refresh = SimpleNamespace(
+        window={"start_date": "20251222", "end_date": "20251226"}, pages=lambda *a, **kw: _rows()
+    )
+    with pytest.raises(ValueError, match="ignored date"):
+        optional(refresh, RANKED[0])

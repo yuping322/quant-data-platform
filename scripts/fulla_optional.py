@@ -204,7 +204,16 @@ def optional(refresh, name):
         return raw.rename(columns={"trade_date": "date", "close": "gold_price_cny"}), "sge_daily"
     if name in ("top_shareholders", "top10_float_shareholders"):
         api = "top10_holders" if name == "top_shareholders" else "top10_floatholders"
-        raw = refresh.pages(api, **refresh.window)
+        window = dict(refresh.window)
+        if "start_date" in window or "end_date" in window:
+            # For these two endpoints ranges describe report periods. Disclosure
+            # scans require each calendar day, including weekend announcements.
+            from scripts.fulla_filing_resolution import holder_announcements
+
+            raw = holder_announcements(refresh, api, **window)
+        else:
+            # A per-company witness is requested by stock and report period.
+            raw = refresh.pages(api, **window)
         if raw.empty:
             return raw, api
         # An amended filing may repeat every holder. Rank each actual filing separately.

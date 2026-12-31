@@ -143,6 +143,10 @@ _NAV_DIAGNOSTICS = (
     "recovered",
     "source_unpriced",
     "positive_missing_announcement",
+    "announcement_recovered",
+    "source_unannounced",
+    "unannounced_held",
+    "price_mismatch",
     "unpriced_held",
     "empty_response",
     "ambiguous_response",
@@ -179,7 +183,7 @@ def _unpriced_pair(original, checked, market):
     return matched
 
 
-def _hold_unpriced(source, held):
+def _hold_nav(source, held, label):
     from scripts.fulla_coverage import _quarantine
 
     files = {}
@@ -188,8 +192,8 @@ def _hold_unpriced(source, held):
             continue
         evidence = pd.DataFrame(rows).sort_values(["ts_code", "nav_date"]).reset_index(drop=True)
         if evidence.duplicated(["ts_code", "nav_date"]).any():
-            raise ValueError("Duplicate unpriced NAV evidence")
-        rel = _quarantine(source, "fund_nav", "nav_unpriced", evidence)
+            raise ValueError("Duplicate NAV evidence")
+        rel = _quarantine(source, "fund_nav", label, evidence)
         saved = pd.read_parquet(source.parent / rel)
         # Arrow writes an all-null object column as a nullable string.
         # Compare exact values after reconciling only physical null sentinels.
@@ -203,7 +207,7 @@ def _hold_unpriced(source, held):
     return files
 
 
-def _confirm_nav(refresh, market, code, day, ann, original, *, check=None):
+def _confirm_nav(refresh, market, code, day, ann, original, *, check=None, priced=False):
     """Independently re-query by full code, market and day. Only the response may supply an announcement."""
     if check is None:
         stamp = day.strftime("%Y%m%d")
@@ -220,6 +224,10 @@ def _confirm_nav(refresh, market, code, day, ann, original, *, check=None):
         or parse_date_series(check.nav_date).iloc[0] != day
     ):
         return "identity_mismatch", None
+    if priced:
+        from scripts.fulla_nav_history import verify_announcement
+
+        return verify_announcement(original, check, market, day, refresh.observed, _NAV_REFERENCES)
     value = pd.to_numeric(check.unit_nav, errors="coerce").iloc[0]
     if pd.isna(value) or not np.isfinite(value) or value <= 0:
         return "source_unpriced", row if _unpriced_pair(original, row, market) else None
@@ -249,7 +257,7 @@ def _confirm_nav(refresh, market, code, day, ann, original, *, check=None):
     return "recovered", (float(value), publication)
 
 
-def _recheck_nav(refresh, raw, market, counts, *, held=None, client=None):
+def _recheck_nav(refresh, raw, market, counts, *, held=None, undated=None, client=None):
     if raw.empty:
         return raw
     result = raw.reset_index(drop=True).copy()
@@ -257,8 +265,9 @@ def _recheck_nav(refresh, raw, market, counts, *, held=None, client=None):
     values = pd.to_numeric(fields.unit_nav, errors="coerce").astype(float)
     invalid = ~np.isfinite(values) | values.le(0)
     announced = parse_date_series(fields.ann_date)
-    counts["positive_missing_announcement"] += int((~invalid & announced.isna()).sum())
-    if not invalid.any():
+    missing_publication = ~invalid & announced.isna()
+    counts["positive_missing_announcement"] += int(missing_publication.sum())
+    if not invalid.any() and (undated is None or not missing_publication.any()):
         return raw
     result["unit_nav"] = values
     days = parse_date_series(fields.nav_date)
@@ -284,8 +293,9 @@ def _recheck_nav(refresh, raw, market, counts, *, held=None, client=None):
         counts[name] += int((invalid & mask).sum())
     # Missing announcement is distinct from a malformed or out-of-window
     # date. Do not infer which revision a duplicate undated row belongs to.
+    retry = invalid if undated is None else invalid | (missing_publication & unknown)
     candidates = (
-        invalid
+        retry
         & ~duplicate
         & days.notna()
         & codes.notna()
@@ -307,28 +317,37 @@ def _recheck_nav(refresh, raw, market, counts, *, held=None, client=None):
             continue
         try:
             state, verified = _confirm_nav(
-                refresh, market, codes[i], days[i], announced[i], raw.iloc[i], check=check
+                refresh, market, codes[i], days[i], announced[i], raw.iloc[i], check=check, priced=positive[i]
             )
         except (ValueError, TypeError, RuntimeError, requests.RequestException, TimeoutError):
             state, verified = "request_failed", None
         counts[state] += 1
         if state == "recovered":
             result.at[i, "unit_nav"], result.at[i, "ann_date"] = verified
-        elif state == "source_unpriced" and verified is not None and held is not None and not same_day[i]:
+            if positive[i]:
+                counts["announcement_recovered"] += 1
+            continue
+        archive = undated if positive[i] else held
+        if (
+            state in {"source_unpriced", "source_unannounced"}
+            and verified is not None
+            and archive is not None
+            and not same_day[i]
+        ):
             # Two raw, independently addressed responses. Retain both payloads
             # outside the market tree and never synthesize NAV or ann_date.
-            held.append(
+            archive.append(
                 {
                     "market": market,
                     "ts_code": codes[i],
                     "nav_date": days[i].date(),
                     "observed_on": refresh.observed,
-                    "reason": "missing_nav_and_announcement",
+                    "reason": "missing_announcement" if positive[i] else "missing_nav_and_announcement",
                     **{f"by_day_{field}": value for field, value in raw.iloc[i].items()},
                     **{f"by_code_{field}": value for field, value in verified.items()},
                 }
             )
-            counts["unpriced_held"] += 1
+            counts["unannounced_held" if positive[i] else "unpriced_held"] += 1
             excluded.append(i)
     return result.drop(index=excluded).reset_index(drop=True)
 
@@ -370,6 +389,7 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
     invalid = dict.fromkeys(selected, 0)
     diagnostics = {market: dict.fromkeys(_NAV_DIAGNOSTICS, 0) for market in ("E", "O")}
     held: dict[str, list[dict]] = {"E": [], "O": []}
+    undated: dict[str, list[dict]] = {"E": [], "O": []}
     review_files: dict[str, list[str]] = {"E": [], "O": []}
     missing_sessions: dict[str, list[str]] = {"E": [], "O": []}
 
@@ -401,6 +421,7 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
                     market,
                     diagnostics[market],
                     held=held[market] if confirmed_only is True else None,
+                    undated=undated[market] if confirmed_only is True else None,
                     client=client if stage is not None else None,
                 )
             return self._nav_batches[market].copy()
@@ -445,14 +466,19 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
                 chunks[name].append(frame)
                 origins[name].add(origin)
         if stage is not None or last == stop:
-            for market, rel in _hold_unpriced(source, held).items():
-                review_files[market].append(rel)
-                held[market].clear()
+            for label, archive in (("nav_unpriced", held), ("nav_unannounced", undated)):
+                for market, rel in _hold_nav(source, archive, label).items():
+                    review_files[market].append(rel)
+                    archive[market].clear()
         first = last + timedelta(days=1)
     for name in selected:
         result = _metadata(source, name)
         markets = {"etf_nav_premium": ("E",), "fund_nav": ("E", "O")}.get(name, ())
-        unannounced = sum(diagnostics[x]["positive_missing_announcement"] for x in markets)
+        restored = sum(diagnostics[x]["announcement_recovered"] for x in markets)
+        invisible = sum(diagnostics[x]["unannounced_held"] for x in markets)
+        unannounced = (
+            sum(diagnostics[x]["positive_missing_announcement"] for x in markets) - restored - invisible
+        )
         if invalid[name]:
             result.update(status="invalid_nav", invalid_nav=invalid[name])
         elif unannounced:
@@ -496,7 +522,9 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
                 gaps = {m: missing_sessions[m] for m in markets if missing_sessions[m]}
                 result.update(
                     scope="confirmed_priced_nav",
-                    complete=result["status"] == "ok" and not excluded and not gaps,
+                    nav_unannounced_held=invisible,
+                    nav_announcement_recovered=restored,
+                    complete=result["status"] == "ok" and not excluded and not invisible and not gaps,
                     review_files=[file for m in markets for file in review_files[m]],
                 )
                 if stage is not None:
