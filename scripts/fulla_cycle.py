@@ -58,6 +58,8 @@ REVIEW_LOOKBACK_DAYS = 30
 
 def split_disclosure(provider, name, day, source, prefix):
     """Fallback for ignored offsets. Require a dated universe and reproduce the whole prefix."""
+    from scripts.fulla_event_resolution import qualified_listings
+
     directory = fulla_coverage.read(source, "stock_info")
     if not {"symbol", "fetch_date", "delist_date", "_source"} <= set(directory):
         raise ValueError("Missing historical security directory")
@@ -71,7 +73,7 @@ def split_disclosure(provider, name, day, source, prefix):
         or not current.symbol.astype("string").str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False).all()
         or not current._source.eq("stock_basic").fillna(False).all()
         or not current.delist_date.notna().any()
-        or not set(directory.symbol.dropna()).issubset(codes)
+        or not set(qualified_listings(directory, current).symbol.dropna()).issubset(codes)
         or not set(prefix.symbol).issubset(codes)
     ):
         raise ValueError("Unverified security directory")
@@ -229,17 +231,34 @@ def weekly(
             if evidence:
                 report[name]["balance_checks"] = evidence
                 resolved += sum(bool(item.get("confirmed")) for item in evidence)
+        if not pending.empty and isinstance(provider, TushareProvider):
+            from scripts.fulla_filing_resolution import confirm_filings
+
+            confirmed, remaining = confirm_filings(
+                name, pending, keys, provider._pages, through, report[name]
+            )
+            if not confirmed.empty:
+                report[name]["confirmed_evidence"] = fulla_coverage._quarantine(
+                    root, name, "confirmed", pending.loc[~pending.index.isin(remaining.index)]
+                )
+                candidates = pd.concat([candidates, confirmed], ignore_index=True)
+                resolved += len(confirmed)
+            pending = remaining
         fresh = (
             new_disclosures(name, folder, candidates, audit=report[name])
             if not candidates.empty
             else candidates
         )
+        if report[name].get("existing_key_changes") and isinstance(provider, TushareProvider):
+            from scripts.fulla_filing_resolution import check_existing_changes
+
+            check_existing_changes(root, name, keys, provider._pages, through, report[name])
         held = len(pending)
         if held:
             print(f"::warning::{name} held {held} conflicting disclosure rows for review")
             review.mkdir(parents=True, exist_ok=True)
-            stamp = hashlib.sha256(pd.util.hash_pandas_object(pending, index=False).values.tobytes())
-            target = review / f"{stamp.hexdigest()}.parquet"
+            evidence_hash = hashlib.sha256(pd.util.hash_pandas_object(pending, index=False).values.tobytes())
+            target = review / f"{evidence_hash.hexdigest()}.parquet"
             if not target.exists():
                 write_atomic_parquet(pending, target)
         if not fresh.empty:
@@ -279,6 +298,8 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         # Never promote a stale staging run, even if an independent writer has
         # changed a single input since the candidate was generated.
         fulla_snapshot.verify(root, source)
+    targets = ("stock_valuation", "fina_indicator", "stock_suspend")
+    original = {p for name in targets for p in fulla_coverage.files_for(source, name)}
     feed = fulla_sessions.update(source, mode, requested, 5)
     for name, info in feed["tables"].items():
         for day in info["appended"]:
@@ -314,6 +335,21 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
             cached_coverage=prior.get("coverage") if prior.get("through") == str(end) else None,
             retry_only=retry_only,
         )
+    repaired = []
+    if not promote:
+        from scripts.fulla_field_repair import run as enrich
+
+        created = {p for name in targets for p in fulla_coverage.files_for(source, name)} - original
+        if any(p.parent.name == "stock_suspend" for p in created):
+            from scripts.fulla_halts import run as halt_evidence
+
+            repaired.extend(halt_evidence(source, end - timedelta(days=370), end, new_files=created))
+        fields = {name for name in targets[:2] if any(p.parent.name == name for p in created)}
+        if fields:
+            repaired.extend(enrich(
+                source, date(2015, 1, 1), end, incremental=True, new_files=created,
+                tables=fields,
+            ))
     current = fulla_snapshot.build(root, source)
     if current != fulla_snapshot.build(root, source):
         raise ValueError("Repeat import produced another version")
@@ -364,6 +400,7 @@ def run(root: Path, mode: str, requested: str | None, promote: bool) -> dict[str
         "snapshot": current,
         "daily": feed,
         "weekly": extra,
+        "derived_fields": repaired,
         "coverage": audit,
         "health": health,
         "gate": verification,

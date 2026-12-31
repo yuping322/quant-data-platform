@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from scripts import fulla_backfill as bf
 from scripts import fulla_baseline, fulla_release, fulla_snapshot
+from scripts.fulla_index_resolution import BenchmarkError
 
 OPTIONS = {"option_stats", "option_daily", "option_list"}
 SUPPORTED = (
@@ -126,6 +127,7 @@ def replay(root, doc, groups, start, stop, observed, client):
                                 "rows_after",
                                 "added_rows",
                                 "missing_periods",
+                                "benchmarks",
                                 "missing_org_rows",
                                 "missing_publication",
                                 "missing_bj_rows",
@@ -165,6 +167,8 @@ def replay(root, doc, groups, start, stop, observed, client):
                 "failure": type(exc).__name__,
                 "location": f"{frame.name}@{frame.lineno}",
             }
+            if isinstance(exc, BenchmarkError):
+                group["benchmarks"] = exc.benchmarks
         print(name, group, flush=True)
         report["groups"][name] = group
     return report

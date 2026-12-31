@@ -12,11 +12,14 @@ import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from scripts.fulla_demand import _index, _inspect
+from scripts.fulla_event_resolution import qualified_listings
 from scripts.fulla_release import POINTER, read_receipt, remote, sid, snapshot
 from scripts.fulla_snapshot import digest
 
 # These small projections can be checked against every published version of each key.
 SCOPE = {
+    "analyst_report",
+    "audit_opinion",
     "option_stats",
     "broker_recommend",
     "stock_info",
@@ -39,6 +42,13 @@ def reconciled(name, candidate, published):
     keys = list(contract.storage_key)
     if not set(keys) <= set(candidate) & set(published):
         return False
+    if name == "stock_info":
+        # Only the verified snapshot can supply an exchange for a bare code.
+        try:
+            candidate = qualified_listings(candidate, published)
+            published = qualified_listings(published, published)
+        except ValueError:
+            return False
     if candidate[keys].isna().any().any() or candidate.duplicated(keys).any():
         return False
     ignored = {"_source"}

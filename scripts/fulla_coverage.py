@@ -15,6 +15,13 @@ from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.contracts.overlay import SHAREHOLDER_DISCLOSURES
 from qdata.storage._parquet import write_atomic_parquet
 from qdata.time_utils import parse_date_series
+from scripts.fulla_event_resolution import (
+    REPLAY_GROUPS,
+    complete_observations,
+    qualified_listings,
+    replay_metrics,
+    verified_replays,
+)
 from scripts.fulla_sessions import APIS
 from scripts.routine_update import WEEKLY_EXTRA_DATASETS
 
@@ -46,7 +53,13 @@ def keys_for(frame, keys):
 
 
 _PLEDGE_ORDER = (
-    "pledgee", "start_date", "end_date", "is_release", "release_date", "pledge_shares", "is_buyback"
+    "pledgee",
+    "start_date",
+    "end_date",
+    "is_release",
+    "release_date",
+    "pledge_shares",
+    "is_buyback",
 )
 _RANK_ORDER = {
     "dragon_tiger_detail": ("buy_amount", "sell_amount", "net_amount"),
@@ -123,6 +136,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     incoming = keys_for(data, identity)
     taken = np.zeros(len(data), dtype=bool)
     changes = {}
+    legacy_matches = set()
+    repeated_hits = np.zeros(len(data), dtype=bool)
     reposts = set()
     replays = set()
     date_key = next((c for c in ("pub_date", "date", "fetch_date") if c in identity), None)
@@ -157,10 +172,15 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                     for c in ("ann_date", "fetch_date", "available_at")
                     if c in schema.names and c not in columns
                 )
+        if name in REPLAY_GROUPS:
+            columns.extend(c for c in replay_metrics(name) if c in schema.names and c not in columns)
         old = pd.read_parquet(path, columns=columns, filters=filters)
         if old.empty:
             continue
+        if name == "stock_info":
+            old = qualified_listings(old, data)
         if name in _EVENT_KEYS:
+            original = old
             old = event_identity(name, old)
             # Some old shards omitted part of the natural key. A coarse hit
             # is not evidence of equality or a new observation. Hold it.
@@ -171,7 +191,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             if legacy.any():
                 # Each historical row can rule out different incoming events.
                 # Taking a shard-wide intersection loses those distinctions.
-                partial = old.loc[legacy].reset_index(drop=True)
+                partial = original.loc[legacy].reset_index(drop=True)
                 available = [k for k in identity if k != "rank" and k in partial]
                 if not available:
                     raise ValueError("missing legacy event identity")
@@ -181,8 +201,13 @@ def unseen(source, name, data, paths, identity, metrics, audit):
                     common = present.index[present].tolist()
                     if not common:
                         raise ValueError("missing legacy event identity")
-                    overlap = keys_for(data, common).isin(keys_for(partial.iloc[positions], common))
+                    current_keys = keys_for(data, common)
+                    rows = partial.iloc[positions]
+                    old_keys = keys_for(rows, common)
+                    overlap = current_keys.isin(old_keys)
                     if overlap.any():
+                        legacy_matches.update(verified_replays(name, data, rows, current_keys, old_keys))
+                        repeated_hits |= taken & overlap
                         taken |= overlap
                         changes.setdefault("legacy_identity", set()).update(np.flatnonzero(overlap))
                 old = old.loc[~legacy].copy()
@@ -217,6 +242,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             old = old.loc[parse_date_series(old.pub_date).ge(parse_date_series(old.report_date))]
         old.index = keys_for(old, identity)
         hit = incoming.isin(old.index)
+        repeated_hits |= taken & hit
         taken |= hit
         if not cols or not hit.any():
             continue
@@ -273,6 +299,18 @@ def unseen(source, name, data, paths, identity, metrics, audit):
         audit["verified_opening_replays"] = len(replays)
     if reposts:
         audit["repeat_publications"] = len(reposts)
+    # A second hit, even from a different shard or a fully keyed record,
+    # invalidates a provisional one-to-one match. Keep the original rows
+    # immutable and save the complete replay for a future identity backfill.
+    verified = legacy_matches - set(np.flatnonzero(repeated_hits))
+    if verified:
+        changes["legacy_identity"] -= verified
+        if not changes["legacy_identity"]:
+            del changes["legacy_identity"]
+        audit["verified_legacy_replays"] = len(verified)
+        audit["verified_replay_file"] = _quarantine(
+            source, name, "verified_replays", data.loc[sorted(verified)]
+        )
     if changes:
         if name in _RANK_ORDER:
             # Adding a newly reported event can shift earlier ranks. Never
@@ -398,7 +436,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
             raise ValueError("missing observation")
     if "_source" in schema:
         data["_source"] = origin
-    data = data.drop_duplicates()
+    data = complete_observations(name, data.drop_duplicates(), keys, metrics)
     previous = files_for(source, name)
     audit = {}
     if previous:
@@ -433,7 +471,12 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     report = {"state": "conflict" if rejected else "ok", "added": len(data), "held": rejected}
     if audit:
         report.update(audit)
-        if audit.keys() - {"repeat_publications", "verified_opening_replays"}:
+        if audit.keys() - {
+            "repeat_publications",
+            "verified_opening_replays",
+            "verified_legacy_replays",
+            "verified_replay_file",
+        }:
             report["state"] = "conflict"
     if date_issues:
         report["held_disclosure_dates"] = date_issues
@@ -441,6 +484,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
 
 
 # Age limits are conservative warnings, not proof that a source published new records.
+MONTHLY_MAX_AGE = 55
 MONTHLY = {
     "cpi_data",
     "m2_supply",
@@ -526,7 +570,7 @@ def coverage(source: Path, feed, weekly, extra, rows):
                 item["state"] = "no_connect_observation"
             continue
         column = EVENT.get(name, "fetch_date" if name in META else "date")
-        age = 55 if name in MONTHLY else 14
+        age = MONTHLY_MAX_AGE if name in MONTHLY else 14
         if name in WEEKLY_EXTRA_DATASETS:
             column = "pub_date"
             age = 120

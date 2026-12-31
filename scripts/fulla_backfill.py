@@ -421,6 +421,7 @@ def _enrich_quarterly(
     observed: date,
     name: str = "",
     review_root: Path | None = None,
+    client: Any = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fill null values on existing rows by key without overwriting non-null values or dropping revisions."""
     stats: dict[str, Any] = {"revisions_resolved": 0, "conflicting_rows_held": 0}
@@ -448,9 +449,24 @@ def _enrich_quarterly(
     if inc.empty:
         return old, stats
 
-    from scripts.fulla_cycle import resolve_revisions
+    from qdata.providers._disclosures import resolve_revisions
+    from scripts.fulla_filing_resolution import confirm_filings
 
     inc, pending, resolved = resolve_revisions(inc, list(keys))
+    confirmed = inc.iloc[:0]
+    if client is not None and not pending.empty:
+        confirmed, remaining = confirm_filings(
+            name, pending, list(keys), client.pages, observed, stats,
+            parallel=getattr(client, "parallel_pages", False) is True,
+        )
+        if not confirmed.empty:
+            if review_root is not None:
+                stats["confirmed_evidence"] = _quarantine_conflicts(
+                    review_root / "confirmed" / name, pending.loc[~pending.index.isin(remaining.index)]
+                )
+            inc = pd.concat([inc, confirmed], ignore_index=True)
+            resolved += len(confirmed)
+        pending = remaining
     stats["revisions_resolved"] = int(resolved)
     stats["accepted_rows"] = len(inc)
     if not pending.empty:
@@ -479,6 +495,23 @@ def _enrich_quarterly(
     if new_keys.has_duplicates or old_keys.has_duplicates:
         raise ValueError(f"{name}: ambiguous financial identity after normalization")
     lookup = inc.set_axis(new_keys).reindex(old_keys).reset_index(drop=True)
+    if not confirmed.empty:
+        # A company lookup can disambiguate bulk rows but cannot rewrite an
+        # incompatible, previously published revision under the same PIT key.
+        affected = old_keys.isin(identity(confirmed))
+        changes = pd.Series(False, index=old.index)
+        for col in enrich_cols:
+            if col in old and col in lookup:
+                changes |= old[col].notna() & lookup[col].notna() & old[col].ne(lookup[col])
+        changes &= affected
+        if changes.any():
+            stats["existing_key_conflicts"] = int(changes.sum())
+            stats["accepted_rows"] -= int(changes.sum())
+            if review_root is not None:
+                stats["existing_review_file"] = _quarantine_conflicts(
+                    review_root / "existing_keys" / name, lookup.loc[changes]
+                )
+            lookup.loc[changes, [c for c in enrich_cols if c in lookup]] = np.nan
     for col in enrich_cols:
         if col in lookup:
             old[col] = old[col].fillna(lookup[col]) if col in old else lookup[col]
@@ -524,6 +557,7 @@ def backfill_fina_indicator(
         observed=observed,
         name="fina_indicator",
         review_root=source.parent / "disclosure_review",
+        client=client,
     )
     if len(combined) < rows_before:
         raise ValueError(f"fina_indicator shrank: {len(combined)} < {rows_before}")
@@ -589,6 +623,7 @@ def backfill_financial_balance(
         observed=observed,
         name=name,
         review_root=source.parent / "disclosure_review",
+        client=client,
     )
     if len(combined) < rows_before:
         raise ValueError(f"{name} shrank: {len(combined)} < {rows_before}")

@@ -73,6 +73,8 @@ def _sessions(source, start, end):
 
 def backfill_shareholder(source, client, start, end, *, name="shareholder"):
     """Keep each genuine disclosure date, including subsequent corrections."""
+    from scripts.fulla_filing_resolution import verify_holder_dates
+
     parts = []
     first = start
     while first <= end:
@@ -93,7 +95,8 @@ def backfill_shareholder(source, client, start, end, *, name="shareholder"):
             refresh = SimpleNamespace(window={**window, "limit": 1000}, pages=client.pages)
             raw, api = optional(refresh, name)
         if not raw.empty:
-            pub = pd.to_datetime(raw.pub_date.astype("string"), format="mixed").dt.date
+            raw = verify_holder_dates(source, name, api, raw, client.pages, first, last)
+            pub = pd.to_datetime(raw.pub_date.astype("string"), format="mixed", errors="coerce").dt.date
             parts.append(raw.loc[pub.between(first, last) | pub.isna()])
         first = last + timedelta(days=1)
     data = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()

@@ -5,9 +5,9 @@ from datetime import timedelta
 import pandas as pd
 
 from qdata.time_utils import parse_date_series
-from scripts.fulla_coverage import read
+from scripts.fulla_index_resolution import index_observations
 from scripts.fulla_panels import _append
-from scripts.fulla_supplement import Refresh, normalized
+from scripts.fulla_supplement import Refresh
 
 SUPPLEMENT_HISTORY = (
     "gold_price",
@@ -18,52 +18,29 @@ SUPPLEMENT_HISTORY = (
 )
 
 
-def _indices(refresh, codes):
-    parts = []
-    for code in codes:
-        raw = refresh.pages("index_weight", index_code=code, **refresh.window)
-        if raw.empty:
-            continue
-        if (
-            not raw.index_code.eq(code).all()
-            or raw.duplicated(["trade_date", "con_code"]).any()
-            or raw.weight.isna().any()
-            or raw.weight.lt(0).any()
-            or not raw.groupby("trade_date").weight.sum().between(98, 102).all()
-        ):
-            raise ValueError("Incomplete or invalid dated weights")
-        parts.append(normalized(raw, {"con_code": "symbol"}))
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-
-
 def backfill_supplements(source, client, start, stop, observed, tables):
     """Never project current membership into past dates or invent an announcement."""
     names = set(SUPPLEMENT_HISTORY).intersection(tables)
     if not names:
         return []
     indices = names.intersection({"index_components", "index_weight"})
-    codes = (
-        sorted(read(source, "index_weight", ["index_code"]).index_code.dropna().unique()) if indices else []
-    )
-    if indices and not codes:
-        raise ValueError("No published benchmark universe")
     chunks = {name: [] for name in sorted(names)}
     origins = {}
+    if indices:
+        refresh = Refresh(source, stop, observed, (stop - start).days, client.call)
+        weights = index_observations(refresh, start)
+        for name in indices:
+            frame = weights if name == "index_weight" else weights[["index_code", "symbol", "date"]]
+            chunks[name].append(frame)
+            origins[name] = "tushare.index_weight"
     missing_org_rows = 0
     review_files = []
     first = start
-    while first <= stop:
+    while first <= stop and names - indices:
         last = min(first + timedelta(days=30), stop)
         refresh = Refresh(source, last, observed, (last - first).days, client.call)
-        indices_data = _indices(refresh, codes) if indices else None
-        for name in chunks:
-            if name in indices:
-                data = indices_data
-                origins[name] = "tushare.index_weight"
-                if name == "index_components" and not data.empty:
-                    data = data[["index_code", "symbol", "date"]]
-            else:
-                data, origins[name] = refresh.inputs(name)
+        for name in sorted(names - indices):
+            data, origins[name] = refresh.inputs(name)
             if name == "institutional_research" and (count := data.attrs.get("missing_org_rows", 0)):
                 missing_org_rows += count
                 review_files.append(data.attrs["missing_org_file"])
@@ -82,9 +59,9 @@ def backfill_supplements(source, client, start, stop, observed, tables):
     results = []
     for name, parts in chunks.items():
         frame = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-        if name in indices and (frame.empty or set(frame.index_code) != set(codes)):
-            raise ValueError("No dated observations for one or more requested benchmarks")
         result = _append(source, name, frame, origins.get(name, ""))
+        if name in indices:
+            result["benchmarks"] = weights.attrs["benchmarks"]
         if name == "institutional_research" and missing_org_rows:
             # Only identified visits belong to this table. Never manufacture
             # an organization from a visitor's name or claim unknowns were filled.

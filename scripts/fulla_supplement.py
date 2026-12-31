@@ -12,6 +12,7 @@ from qdata.providers import TushareProvider
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import APIS, LEGACY, META, append, files_for, max_day, read
 from scripts.fulla_derived import derive, recent
+from scripts.fulla_index_resolution import BenchmarkError, index_observations
 from scripts.fulla_intraday import fallback
 from scripts.fulla_macro import fetch_macro
 from scripts.fulla_optional import OPTIONAL, euro_cross_rates, optional
@@ -340,6 +341,11 @@ class Refresh:
             return euro_cross_rates(self.start, self.end), "ecb.reference"
         if name in STATEMENTS or name in OTHER:
             return derive_more(self.source, name, self.start, self.end), "fulla.view"
+        if name in ("top_shareholders", "top10_float_shareholders"):
+            from scripts.fulla_filing_resolution import verify_holder_dates
+
+            data, api = optional(self, name)
+            return verify_holder_dates(self.source, name, api, data, self.pages, self.start, self.end), api
         if name in OPTIONAL:
             return optional(self, name)
         if name in VIEWS:
@@ -371,20 +377,8 @@ class Refresh:
                 raise ValueError("incomplete calendar")
             return f.assign(fetch_date=self.observed), "tushare.trade_cal"
         if name == "index_weight":
-            codes = read(self.source, name, ["index_code"]).index_code.unique()
-            start = (self.end - timedelta(days=62)).strftime("%Y%m%d")
-            frames = []
-            for code in codes:
-                raw = self.pages(
-                    "index_weight", index_code=code, start_date=start, end_date=self.window["end_date"]
-                )
-                if raw.empty or not raw.index_code.eq(code).all():
-                    raise ValueError("missing index")
-                sums = raw.groupby("trade_date").weight.sum()
-                if not sums.between(98, 102).all():
-                    raise ValueError("partial weights")
-                frames.append(raw)
-            return normalized(concat(frames), {"con_code": "symbol"}), "tushare.index_weight"
+            start = self.end - timedelta(days=max(62, self.period))
+            return index_observations(self, start, routine=True), "tushare.index_weight"
         if name in PERIODS:
             api, mapping = PERIODS[name]
             raw = self.call(api)
@@ -415,19 +409,36 @@ class Refresh:
             data = self.pages("index_member_all", is_new="Y")
             return normalize_current_industry(data, self.observed), "index_member_all"
         if name == "stock_info":
-            data = self.pages("stock_basic", list_status="L")
-            if len(data) < 4000:
-                raise ValueError("partial listing")
-            if data.ts_code.duplicated().any() or not data.ts_code.astype("string").str.fullmatch(
-                r"\d{6}\.(?:SH|SZ|BJ)", na=False
-            ).all():
-                raise ValueError("invalid active listings")
-            # stock_basic can also carry a bare six-digit "symbol".
-            self.active_listings = data[["ts_code"]].rename(columns={"ts_code": "symbol"})
-            data = concat(
-                [data, self.pages("stock_basic", list_status="D"), self.pages("stock_basic", list_status="P")]
-            )
-            return normalized(data, {}).assign(fetch_date=self.observed), "stock_basic"
+            # The default projection also has an unqualified symbol and may
+            # omit delist_date. The security directory needs both exchanges
+            # and explicit listing status for disclosure pagination.
+            listings = []
+            for status in ("L", "D", "P"):
+                part = self.pages(
+                    "stock_basic",
+                    list_status=status,
+                    fields="ts_code,symbol,name,industry,list_date,delist_date,list_status",
+                )
+                if status == "L" and len(part) < 4000:
+                    raise ValueError("partial listing")
+                if not part.empty:
+                    codes = part.ts_code.astype("string")
+                    if not codes.str.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", na=False).all():
+                        raise ValueError("invalid stock code")
+                    if (
+                        "symbol" in part
+                        and not part.symbol.astype("string").eq(codes.str[:6]).fillna(False).all()
+                    ):
+                        raise ValueError("inconsistent stock code")
+                    if "list_status" in part and not part.list_status.eq(status).fillna(False).all():
+                        raise ValueError("ignored listing status")
+                listings.append(part)
+            data = concat(listings)
+            if data.ts_code.duplicated().any():
+                raise ValueError("duplicate stock listing")
+            self.active_listings = listings[0][["ts_code"]].rename(columns={"ts_code": "symbol"})
+            data = data.drop(columns="symbol", errors="ignore").rename(columns={"ts_code": "symbol"})
+            return data.assign(fetch_date=self.observed), "stock_basic"
         if name in ("fund_list", "etf_list", "lof_list"):
             market = ["O"] if name == "fund_list" else ["E"]
             funds = concat([self.pages("fund_basic", market=m) for m in market])
@@ -468,10 +479,14 @@ class Refresh:
                 },
             ), "dividend"
         if name == "shareholder":
-            raw = self.pages("stk_holdernumber", **self.window)
-            return normalized(
-                raw, {"end_date": "report_date", "ann_date": "pub_date", "holder_num": "num_shareholders"}
-            ), "stk_holdernumber"
+            from scripts.fulla_filing_resolution import verify_holder_dates
+
+            api = "stk_holdernumber"
+            data = normalized(
+                self.pages(api, **self.window),
+                {"end_date": "report_date", "ann_date": "pub_date", "holder_num": "num_shareholders"},
+            )
+            return verify_holder_dates(self.source, name, api, data, self.pages, self.start, self.end), api
         if name == "restricted_release":
             data = normalized(self.pages("share_float", **self.window), {"float_date": "release_date"})
             if data.empty:
@@ -994,6 +1009,10 @@ def update(
         fetch = window(days)
         try:
             missing = [parent for parent in TRIAL_PARENTS.get(name, ()) if not available(parent)]
+            if name == "audit_opinion" and "stock_info" in windows:
+                # Retry windows can differ. Always use the validated listing
+                # page from this run, never an old union of L/D/P snapshots.
+                fetch.active_listings = window(windows["stock_info"]).active_listings
             if name == "audit_opinion" and missing == ["stock_info"]:
                 # Sampling uses the independently checked active-code list only.
                 # Keep name/industry revisions in review; never use disputed listing identities.
@@ -1012,7 +1031,8 @@ def update(
                 continue
             # Skip same-day metadata already written by the primary run. The concept
             # feed rotates weekly, so daily sentiment can reuse a recent observation.
-            if mode == "daily" and name in META and name not in (retry_windows or {}):
+            needs_active = name == "stock_info" and "audit_opinion" in windows
+            if mode == "daily" and name in META and name not in (retry_windows or {}) and not needs_active:
                 latest = max_day(source, name, "fetch_date")
                 reusable = (
                     name in {"concept_list", "concept_member"}
@@ -1052,6 +1072,17 @@ def update(
                 report.update(covered_sessions=frame.attrs["covered"])
                 if report["state"] == "empty":
                     report["state"] = "ok"
+            if "benchmarks" in frame.attrs:
+                report["benchmarks"] = frame.attrs["benchmarks"]
+                if frame.empty:
+                    report["state"] = "cached"
+                    origin = "archive"
+            if name == "index_components" and "benchmarks" in result.get("index_weight", {}):
+                report["benchmarks"] = result["index_weight"]["benchmarks"]
+            if "benchmarks" in report:
+                report["benchmark_lag"] = [
+                    code for code, item in report["benchmarks"].items() if item["state"] == "lagging"
+                ]
             if "sample" in frame.attrs:
                 report["sample"] = frame.attrs["sample"]
             if name in demand and not frame.empty:
@@ -1086,6 +1117,9 @@ def update(
             # Never include SDK exception text: upstream error messages may contain credentials.
             kind = error_kind(exc)
             result[name] = {"state": "failed", "error": kind}
+            if isinstance(exc, BenchmarkError):
+                result[name]["benchmarks"] = exc.benchmarks
+                result[name]["missing_codes"] = exc.missing
             import traceback
 
             trace = traceback.extract_tb(exc.__traceback__)
