@@ -13,9 +13,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import pandas as pd
-
-from scripts.fulla_sessions import APIS, MIN_ROWS, EmptyBatch, batch
+from scripts.fulla_sessions import APIS, MIN_ROWS, EmptyBatch, adjustment_gaps, batch
 
 
 def _diagnose(pro, code, stamp, close, counts):
@@ -52,12 +50,10 @@ def check_adjustments(pro, day, bars, factors):
     """Reconcile actual instruments, even when both cross sections exceed their floors."""
     if not {"ts_code", "close"} <= set(bars) or not {"ts_code", "adj_factor"} <= set(factors):
         return "invalid_schema"
-    for frame in (bars, factors):
-        if frame.ts_code.isna().any() or frame.ts_code.duplicated().any():
-            return "invalid_keys"
-    values = pd.to_numeric(factors.adj_factor, errors="coerce").astype(float)
-    valid = values.gt(0) & values.lt(float("inf"))
-    missing = bars.loc[~bars.ts_code.isin(factors.loc[valid, "ts_code"])]
+    try:
+        missing, invalid = adjustment_gaps(bars, factors)
+    except ValueError:
+        return "invalid_keys"
     counts = Counter(missing.ts_code.astype(str).str[-2:])
     for _, row in missing.head(12).iterrows():
         _diagnose(pro, row.ts_code, day.strftime("%Y%m%d"), float(row.close), counts)
@@ -67,13 +63,13 @@ def check_adjustments(pro, day, bars, factors):
         "missing",
         len(missing),
         "invalid",
-        int((~valid).sum()),
+        invalid,
         "diagnostic sample",
         min(12, len(missing)),
         dict(sorted(counts.items())),
         flush=True,
     )
-    if not missing.empty or not valid.all():
+    if not missing.empty or invalid:
         return "unverified_adjustment"
     return "received"
 

@@ -154,6 +154,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ### 估值与财务口径
 
+- [主源检查](../scripts/fulla_readiness.py)和[例行写入](../scripts/fulla_sessions.py)对照每只成交股票的[同日复权因子](https://tushare.pro/document/2?doc_id=28)。最新交易日缺报时最多等待 30、90、180 秒再查，保留完整单次返回。诊断接口不参与写入，迟报仍未恢复则停止发布。
 - 日终估值使用当日收盘数据和严格早于交易日披露的合并报表。上海时间 16:00 前按具体时间查询看不到当日估值。日期查询表示该日结束。新披露不全时保留缺值。
 - PCF 使用当日总市值除以过去十二个月经营现金流量净额。总市值与同日 `daily_basic.total_mv` 按万元转元后交叉核对，分母不得为零。
 - PEG 使用正的 `pe_ttm` 除以过去十二个月归母净利润同比增长的百分点数。仅使用正增长及可验证基期。该值表示已经披露的增长，不能当作预测增速。

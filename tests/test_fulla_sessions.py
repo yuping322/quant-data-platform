@@ -187,3 +187,68 @@ def test_append_preserves_schema_and_history(tmp_path, monkeypatch):
     assert old.read_bytes() == before
     row = pd.read_parquet(new).iloc[0]
     assert (row.adjust, row.amount, row.volume, row.amplitude) == ("none", 2000, 300, 5)
+
+
+@pytest.mark.parametrize("case", ["delayed", "permanent", "switching", "bad", "duplicate"])
+def test_factor_cross_section_retry_uses_only_a_complete_observation(case, monkeypatch):
+    calls = []
+    waits = []
+    bars = pd.DataFrame({"ts_code": ["A", "B"]})
+    report = {}
+
+    def request(*, trade_date):
+        calls.append(trade_date)
+        codes = ["A", "C"]
+        value = 2.0
+        if case == "delayed" and len(calls) == 2:
+            codes, value = ["A", "B"], 2.5
+        if case == "switching" and len(calls) % 2 == 0:
+            codes = ["B", "C"]
+        if case == "bad":
+            codes, value = ["A", "B"], float("inf")
+        if case == "duplicate":
+            codes = ["B", "B"]
+        return pd.DataFrame({"ts_code": codes, "trade_date": trade_date, "adj_factor": [value, 1.3]})
+
+    pro = SimpleNamespace(adj_factor=request)
+    monkeypatch.setattr(fulla.time, "sleep", waits.append)
+    if case == "delayed":
+        got = fulla._validated_factors(pro, "2026-12-31", bars, retry=True, report=report)
+        assert calls == ["20261231"] * 2 and waits == [30]
+        assert got.adj_factor.tolist() == [2.5, 1.3]
+        assert report["adjustment_rechecks"]["2026-12-31"] == {"attempts": 2, "rows": 2, "covered": 2}
+    else:
+        with pytest.raises(ValueError, match="adjustment"):
+            fulla._validated_factors(pro, "2026-12-31", bars, retry=True, report=report)
+        assert len(calls) == (1 if case == "duplicate" else 4)
+        assert not report
+
+
+def test_daily_writer_persists_exactly_the_verified_response(tmp_path, frozen_runner, monkeypatch):
+    codes = ["A", "B"]
+    monkeypatch.setattr(fulla, "APIS", {"stock_daily": "daily", "adj_factor": "adj_factor"})
+    monkeypatch.setattr(fulla, "MIN_ROWS", {"stock_daily": 1, "adj_factor": 1})
+    monkeypatch.setattr(fulla.time, "sleep", lambda s: None)
+    for name in fulla.APIS:
+        folder = tmp_path / "daily" / name
+        folder.mkdir(parents=True)
+        pd.DataFrame(
+            {"date": [date(2026, 12, 30)], "symbol": ["A"], "adj_factor": [1.0]}
+        ).to_parquet(folder / "base.parquet", index=False)
+    frozen_runner.daily = lambda trade_date: pd.DataFrame(
+        {"ts_code": codes, "trade_date": trade_date, "vol": 5, "amount": 10, "close": 10,
+         "high": 11, "low": 9, "pre_close": 10}
+    )
+    frozen_runner.daily_basic = lambda trade_date: pd.DataFrame(
+        {"ts_code": codes, "trade_date": trade_date, "turnover_rate": 1.0}
+    )
+    replies = iter([["A", "C"], codes])
+
+    def factors(trade_date):
+        return pd.DataFrame({"trade_date": trade_date, "ts_code": next(replies), "adj_factor": [2.2, 3.3]})
+
+    frozen_runner.adj_factor = factors
+    report = fulla.update(tmp_path, "daily", None, 5, as_of=date(2026, 12, 31))
+    assert report["adjustment_rechecks"]["2026-12-31"]["attempts"] == 2
+    got = pd.read_parquet(tmp_path / "daily/adj_factor/2026_12_31.parquet")
+    assert got.symbol.tolist() == codes and got.adj_factor.tolist() == [2.2, 3.3]

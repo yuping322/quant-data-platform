@@ -11,6 +11,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -146,7 +147,7 @@ def batch(pro, api, day, **params):
 
 
 def coverage(directory):
-    counts = {}
+    counts: dict[str, int] = {}
     latest, sample = "", None
     for file in sorted(f for f in directory.glob("*.parquet") if is_valid_parquet_file(f)):
         values = pd.to_datetime(pd.read_parquet(file, columns=["date"]).date)
@@ -282,7 +283,7 @@ def transform(name, raw, day, fetch):
         f["net_inflow"] = f.net_mf_amount * 10000
         if "net_mf_vol" in f:
             f["net_mf_volume_shares"] = net_mf_volume_shares(f.net_mf_vol)
-        total = 0
+        total = pd.Series(0.0, index=f.index)
         for tag, role in zip(
             ["sm", "md", "lg", "elg"], ["small", "medium", "large", "super_large"], strict=True
         ):
@@ -330,6 +331,42 @@ def transform(name, raw, day, fetch):
     return f
 
 
+def adjustment_gaps(bars, factors):
+    """Count missing traded keys and unusable values separately from total source rows."""
+    for frame in (bars, factors):
+        if frame.ts_code.isna().any() or frame.ts_code.duplicated().any():
+            raise ValueError("Invalid adjustment identity")
+    values = pd.to_numeric(factors.adj_factor, errors="coerce").astype(float)
+    valid = values.gt(0) & values.lt(float("inf"))
+    return bars.loc[~bars.ts_code.isin(factors.loc[valid, "ts_code"])], int((~valid).sum())
+
+
+def _validated_factors(pro, day, bars, *, retry, report):
+    # A cross section can initially contain more rows than the stock feed yet
+    # still omit a traded code. Re-fetch a whole same-day observation, never
+    # merge two partial ones, forward-fill or invent a neutral multiplier.
+    waits = (0, 30, 90, 180) if retry else (0,)
+    for attempt, delay in enumerate(waits):
+        if delay:
+            time.sleep(delay)
+        factors = batch(pro, "adj_factor", day)
+        missing, invalid = adjustment_gaps(bars, factors)
+        if missing.empty and invalid == 0:
+            if attempt:
+                report.setdefault("adjustment_rechecks", {})[day] = {
+                    "attempts": attempt + 1,
+                    "rows": len(factors),
+                    "covered": len(bars),
+                }
+            return factors
+        print(
+            f"::warning::Adjustment coverage {day} attempt={attempt + 1} "
+            f"missing={len(missing)} invalid={invalid}",
+            flush=True,
+        )
+    raise ValueError(f"Incomplete adjustment coverage on {day}")
+
+
 def update(root: Path, mode: str, requested: str | None, days: int, *, as_of: date | None = None):
     from functools import lru_cache
 
@@ -354,7 +391,8 @@ def update(root: Path, mode: str, requested: str | None, days: int, *, as_of: da
     def fetch(api, day):
         return batch(pro, api, day)
 
-    report = {"ok": True, "mode": mode, "through": requested or calendar[-1], "tables": {}}
+    verified_factors: dict[str, pd.DataFrame] = {}
+    report: dict[str, Any] = {"ok": True, "mode": mode, "through": requested or calendar[-1], "tables": {}}
     if extension:
         report["calendar_extension"] = extension
     for name, api in APIS.items():
@@ -386,6 +424,8 @@ def update(root: Path, mode: str, requested: str | None, days: int, *, as_of: da
                 raw = pd.concat([batch(pro, api, day, ts_code=code) for code in codes], ignore_index=True)
                 if set(raw.ts_code) != set(codes) or len(raw) != len(codes):
                     raise ValueError(f"Incomplete index universe on {day}")
+            elif name == "adj_factor" and day in verified_factors:
+                raw = verified_factors.pop(day)
             else:
                 try:
                     raw = fetch(api, day)
@@ -405,9 +445,13 @@ def update(root: Path, mode: str, requested: str | None, days: int, *, as_of: da
             if name == "stock_daily":
                 if not frame.close.gt(0).all():
                     raise ValueError(f"Invalid closes on {day}")
-                factors = fetch("adj_factor", day)
-                if set(frame.symbol) - set(factors[factors.adj_factor.gt(0)].ts_code):
-                    raise ValueError(f"Incomplete adjustment coverage on {day}")
+                verified_factors[day] = _validated_factors(
+                    pro, day, raw, retry=not requested and day == calendar[-1], report=report
+                )
+            if name == "adj_factor":
+                _, invalid = adjustment_gaps(raw, raw)
+                if invalid:
+                    raise ValueError(f"Invalid adjustment values on {day}")
             if name == "north_money" and frame.north_net_inflow.isna().all():
                 # This feed may withhold northbound flows. Do not create a blank
                 # partition or infer flows from turnover. Revisit on the next run.
