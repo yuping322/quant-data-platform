@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,19 +72,89 @@ def _sessions(source, start, end):
     return [d for (d,) in dates]
 
 
+def _confirmed_history(source, client, name, start, end):
+    """Stage yearly appends, then install only after every year has passed preflight."""
+    from scripts.fulla_filing_resolution import confirmed_holders
+
+    result = _metadata(source, name)
+    years = {}
+    reviews = []
+    reasons: Counter[str] = Counter()
+    held_rows = held_filings = added = 0
+    status = "ok"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=source.parent, prefix=".holder-history-") as tmp:
+        work = Path(tmp)
+        staged = work / "market_data"
+        original = {p.relative_to(source): digest(p) for p in files_for(source, name)}
+        for rel in original:
+            (staged / rel).parent.mkdir(parents=True, exist_ok=True)
+            os.link(source / rel, staged / rel)
+        for year, api, data, report, conflict, summary in confirmed_holders(
+            source, client, name, start, end, work
+        ):
+            years[year] = summary
+            held_rows += report["holder_held_rows"]
+            held_filings += report["holder_held_filings"]
+            reasons.update(report["holder_reasons"])
+            if "holder_review_file" in report:
+                reviews.append(report["holder_review_file"])
+            if conflict or (data.empty and report["holder_held_rows"]):
+                status = "conflict"
+            elif data.empty:
+                if status == "ok":
+                    status = "empty"
+            elif status == "ok":
+                audit = append(staged, name, data, api)
+                if audit["state"] != "ok":
+                    raise ValueError(f"{name}: staged shareholder validation failed")
+                added += audit["added"]
+            del data
+        if status == "ok":
+            additions = [p for p in files_for(staged, name) if p.relative_to(staged) not in original]
+            if sum(pq.read_metadata(p).num_rows for p in additions) != added:
+                raise ValueError(f"{name}: staged holder row count mismatch")
+            if {p.relative_to(source): digest(p) for p in files_for(source, name)} != original:
+                raise ValueError(f"{name}: holder archive changed during preflight")
+            installed = []
+            try:
+                for path in additions:
+                    dest = source / path.relative_to(staged)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(path, dest)
+                    installed.append(dest)
+            except OSError:
+                for path in installed:
+                    path.unlink()
+                raise
+        else:
+            added = 0
+    result.update(
+        status=status,
+        added_rows=added,
+        rows_after=result["rows_before"] + added,
+        scope="confirmed_holder_filings",
+        holder_years=years,
+        holder_window_count=sum(y["windows"] for y in years.values()),
+        holder_empty_windows=sum(y["empty_windows"] for y in years.values()),
+        holder_held_rows=held_rows,
+        holder_held_filings=held_filings,
+        holder_reasons=dict(reasons),
+        complete=status == "ok" and all(y["complete"] for y in years.values()),
+        holder_review_files=reviews,
+        audit={"state": status, "added": added},
+    )
+    if len(reviews) == 1:
+        result["holder_review_file"] = reviews[0]
+    return result
+
+
 def backfill_shareholder(source, client, start, end, *, name="shareholder", confirmed_only=False):
     """Keep each genuine disclosure date, including subsequent corrections."""
-    from scripts.fulla_filing_resolution import confirmed_holders, verify_holder_dates
+    from scripts.fulla_filing_resolution import verify_holder_dates
 
     if confirmed_only is True:
-        api, accepted, details, conflict = confirmed_holders(source, client, name, start, end)
-        if conflict or (accepted.empty and details["holder_held_rows"]):
-            result = _metadata(source, name)
-            result.update(status="conflict", audit={"state": "conflict", "added": 0})
-        else:
-            result = _append(source, name, accepted, api)
-        result.update(details)
-        return result
+        return _confirmed_history(source, client, name, start, end)
 
     parts = []
     first = start

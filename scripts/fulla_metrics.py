@@ -22,6 +22,7 @@ from qdata.providers.tushare import _normalize_block_trade, _normalize_north_mon
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for
 from scripts.fulla_panels import _metadata
+from scripts.fulla_prefetch import ordered_pages
 from scripts.fulla_sessions import UNIT_VERSION
 
 
@@ -43,8 +44,9 @@ def _reference(source, name):
                 ", ".join(["symbol", "date::date AS day", *cols])
             )
             if name == "stock_daily" and "adjust" in relation.columns:
+                rate = ", turnover_rate" if "turnover_rate" in relation.columns else ""
                 projected = relation.filter(f"year(date::date) = {int(number)} AND adjust = 'none'").project(
-                    "symbol, date::date AS day, close"
+                    "symbol, date::date AS day, close, close AS unadjusted_close" + rate
                 )
             block = projected.df().set_index(["symbol", "day"])
             if not block.index.is_unique:
@@ -82,48 +84,236 @@ def _source_window(client, name, period, start, stop):
 
 
 def _scale(frame, refs, fields, multiplier):
-    """Only convert where every present observation matches the same source scale."""
-    raw = np.ones(len(frame), dtype=bool)
+    """One scale must explain every present value. Zeros alone cannot identify one."""
+    raw: np.ndarray = np.ones(len(frame), dtype=bool)
     same = raw.copy()
-    present = ~raw
+    missing, invalid, conflict = ~raw, ~raw, ~raw
     for key in fields:
         value = pd.to_numeric(frame[key], errors="raise").to_numpy(float, na_value=np.nan)
         expected = refs.reindex(columns=[key])[key].to_numpy(float, na_value=np.nan)
         null = np.isnan(value)
-        present |= ~null
-        raw &= null | np.isclose(value * multiplier, expected, rtol=1e-7, atol=1e-10)
-        same &= null | np.isclose(value, expected, rtol=1e-7, atol=1e-10)
-    return pd.Series(np.select([present & same, present & raw], [1.0, multiplier], np.nan), index=frame.index)
+        missing |= ~null & np.isnan(expected)
+        invalid |= ~null & (np.isinf(value) | np.isinf(expected))
+        same_sign = np.sign(value) == np.sign(expected)
+        scaled = same_sign & np.isclose(value * multiplier, expected, rtol=1e-7, atol=1e-10)
+        unscaled = same_sign & np.isclose(value, expected, rtol=1e-7, atol=1e-10)
+        raw &= null | scaled
+        same &= null | unscaled
+        conflict |= ~null & ~(scaled | unscaled)
+    reason = np.select(
+        [invalid, missing, conflict, raw & same, ~raw & ~same],
+        ["nonfinite", "missing_source_value", "value_conflict", "ambiguous_scale", "mixed_scales"],
+        default="",
+    )
+    scale = np.where(reason == "", np.where(same, 1.0, multiplier), np.nan)
+    return pd.Series(scale, index=frame.index), pd.Series(reason, index=frame.index)
 
 
-def _resolve(name, frame, dates, todo, fields, lookup, window):
+def _valuation_retry(client, frame, dates, prices, reason):
+    """A missing local denominator permits a direct lookup, never overriding a conflicting one."""
+    columns = {
+        "market_cap": "total_mv",
+        "circulating_market_cap": "circ_mv",
+        "total_shares": "total_share",
+        "circulating_shares": "float_share",
+    }
+    keys = reason.index[reason.eq("missing_source_value")]
+    if not len(keys) or not callable(getattr(client, "pages", None)):
+        return pd.Series(dtype=float)
+    context = frame.loc[keys].reindex(columns=list(columns)).astype(float)
+    wanted = context[["market_cap", "circulating_market_cap"]].gt(0).any(axis=1)
+    wanted &= frame.loc[keys, "symbol"].astype("string").str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", na=False)
+    reason.loc[keys] = "missing_valuation_context"
+    if not wanted.any():
+        return pd.Series(dtype=float)
+    requests = context.loc[wanted].assign(symbol=frame.symbol, day=dates)
+    mask = frame.index.isin(requests.index)
+    requests["close"] = prices(frame, dates, mask, "unadjusted_close")
+    requests["daily_rate"] = prices(frame, dates, mask, "turnover_rate")
+    reason.loc[requests.index] = "missing_unadjusted_close"
+    requests = requests.loc[np.isfinite(requests.close) & requests.close.gt(0)]
+    spans = requests.groupby("symbol").day.agg(["min", "max"])
+    queries = [
+        {"ts_code": symbol, "start_date": first.strftime("%Y%m%d"), "end_date": last.strftime("%Y%m%d")}
+        for symbol, first, last in spans.itertuples()
+    ]
+    reason.loc[requests.index] = "missing_security_day"
+    results = []
+    responses = ordered_pages(client, "daily_basic", queries, limit=4000, max_pages=5)
+    for query, raw in zip(queries, responses, strict=True):
+        if raw.empty:
+            continue
+        subset = requests.loc[requests.symbol.eq(query["ts_code"])]
+        days = parse_date_series(raw.trade_date)
+        if (
+            not raw.ts_code.eq(query["ts_code"]).fillna(False).all()
+            or not days.between(subset.day.min(), subset.day.max()).all()
+            or days.duplicated().any()
+        ):
+            reason.loc[subset.index] = "invalid_security_response"
+            continue
+        fields = ["turnover_rate", "close", *columns.values()]
+        ref = (
+            raw.reindex(columns=fields)
+            .astype(float)
+            .set_axis(days)
+            .reindex(subset.day)
+            .set_axis(subset.index)
+        )
+        exists = subset.day.isin(days)
+        reason.loc[subset.index[exists]] = "valuation_context_conflict"
+        ok = ref.turnover_rate.ge(0) & np.isfinite(ref.turnover_rate) & ref.close.gt(0)
+        ok &= np.isclose(ref.close, subset.close, rtol=0, atol=1e-6)
+        ok &= subset.daily_rate.isna() | np.isclose(
+            subset.daily_rate, ref.turnover_rate / 100, rtol=1e-7, atol=1e-10
+        )
+        for old, new in columns.items():
+            ok &= subset[old].isna() | (
+                subset[old].gt(0)
+                & np.isfinite(subset[old])
+                & np.isclose(subset[old], ref[new] * 1e4, rtol=1e-7, atol=1e-10)
+            )
+        results.append(ref.turnover_rate.loc[ok] / 100.0)
+    return pd.concat(results) if results else pd.Series(dtype=float)
+
+
+def _seat(rows, side):
+    # Only remove surrounding padding and normalize the Chinese parentheses.
+    # Never strip office names, numbered branches, inner spaces or directional roles.
+    original = rows.reindex(columns=[side + "_broker"])[side + "_broker"].astype("string")
+    alias = rows.reindex(columns=[side])[side].astype("string")
+
+    def clean(values):
+        return values.str.strip().replace("", pd.NA).str.translate(str.maketrans("\uff08\uff09", "()"))
+
+    primary, other = clean(original), clean(alias)
+    conflict = primary.notna() & other.notna() & primary.ne(other)
+    return primary.fillna(other), conflict
+
+
+def _block_scales(rows, ref, fields):
+    """Ignore rank. Require a unique scale across every possible same-session, same-seat match."""
+    reason = pd.Series("missing_security_day", index=rows.index)
+    reason.loc[~rows.date.isin(ref.date)] = "missing_source_session"
+    evidence = pd.Series("block_trade", index=rows.index)
+    invalid = pd.Series(False, index=rows.index)
+    seats = ["buyer_broker", "seller_broker"]
+    for side in ("buyer", "seller"):
+        rows[side + "_seat"], conflict = _seat(rows, side)
+        ref[side + "_seat"], _ = _seat(ref, side)
+        invalid |= conflict
+    if "trade_count" in rows:
+        invalid |= rows.trade_count.notna() & rows.trade_count.ne(1)
+    reason.loc[invalid] = "conflicting_trade_identity"
+    lookup = ["price", *fields, *seats, "buyer_seat", "seller_seat"]
+    keys = ["date", "symbol"]
+    left = rows.loc[~invalid].reindex(columns=keys + lookup).assign(_row=rows.index[~invalid])
+    pairs = left.merge(ref.reindex(columns=keys + lookup), on=keys, suffixes=("", "_ref"))
+    reason.loc[pairs._row] = "price_mismatch"
+    price = pairs.price_ref.astype(float)
+    exact = pairs.price.eq(price)
+    representable = exact
+    if rows.price.dtype == np.dtype("float32"):
+        # This is an exact round-trip through the persisted Arrow precision,
+        # not an enlarged price tolerance for float64 observations.
+        representable = exact | pairs.price.eq(price.astype("float32"))
+    pairs = pairs.loc[representable & price.gt(0) & np.isfinite(price)].copy()
+    reason.loc[pairs._row] = "seat_mismatch"
+    canonical = ~exact.loc[pairs.index]
+    both_seats = pd.Series(True, index=pairs.index)
+    accepted = both_seats.copy()
+    for seat in seats:
+        side = seat.removesuffix("_broker") + "_seat"
+        old, new = pairs[side], pairs[side + "_ref"]
+        accepted &= old.eq(new).fillna(False) | (old.isna() & new.isna())
+        canonical |= old.notna() & ~pairs[seat].eq(pairs[seat + "_ref"]).fillna(False)
+        both_seats &= old.notna() & new.notna()
+    # Extra matches must have both monetary and share evidence, plus the
+    # complete directional seat pair. Missing context cannot justify widening the join.
+    extra = canonical & accepted
+    reason.loc[pairs.loc[extra, "_row"]] = "missing_trade_context"
+    complete = pairs.reindex(columns=["amount", "volume"]).gt(0).all(axis=1)
+    if extra.any() and {"amount", "volume"} <= set(fields):
+        consistent = np.isclose(pairs.amount_ref, pairs.volume_ref * pairs.price_ref, rtol=1e-7, atol=1e-10)
+        reason.loc[pairs.loc[extra & complete & ~consistent, "_row"]] = "trade_value_conflict"
+        complete &= consistent
+    pairs = pairs.loc[accepted & (~canonical | (both_seats & complete))]
+    if pairs.empty:
+        return pd.Series(dtype=float), reason, evidence
+    aligned = pairs[[f"{k}_ref" for k in fields]].rename(columns=lambda k: k.removesuffix("_ref"))
+    values, failures = _scale(pairs, aligned, fields, 1e4)
+    # A security may have many same-priced trades. A conflicting scale is
+    # never disambiguated by the order received from the API.
+    matches = values.groupby(pairs._row)
+    unique = matches.first().where(matches.nunique() == 1)
+    reasons = failures.groupby(pairs._row).min()
+    reason.loc[reasons.index] = reasons
+    reason.loc[unique.index[matches.nunique() > 1]] = "ambiguous_scale"
+    extra_match = pairs.loc[values.notna() & canonical.loc[pairs.index], "_row"]
+    evidence.loc[extra_match] = "block_trade_exact_representation"
+    return unique.dropna(), reason, evidence
+
+
+def _connect_recheck(client, ref, rows, evidence):
+    """Retry only absent sessions. A withheld value in an existing session stays withheld."""
+    known = ref.date if not ref.empty else []
+    missing = rows.loc[~rows.date.isin(known), "date"].unique()
+    if client is None or not len(missing):
+        return ref
+    queries = [{"trade_date": day.replace("-", "")} for day in sorted(missing)]
+    results = [] if ref.empty else [ref]
+    responses = ordered_pages(client, "moneyflow_hsgt", queries, limit=1000)
+    for query, raw in zip(queries, responses, strict=True):
+        if raw.empty:
+            continue
+        if len(raw) != 1 or not parse_date_series(raw.trade_date).eq(pd.Timestamp(query["trade_date"])).all():
+            raise ValueError("Unexpected Connect session in daily recheck")
+        normalized = _normalize_north_money(raw)
+        evidence.loc[rows.index[rows.date.eq(normalized.date.iloc[0])]] = "moneyflow_hsgt_recheck"
+        results.append(normalized)
+    return pd.concat(results, ignore_index=True) if results else ref
+
+
+def _resolve(name, frame, dates, todo, fields, lookup, window, prices, client):
     scale = pd.Series(np.nan, index=frame.index)
+    reason = pd.Series("missing_source_session", index=frame.index[todo])
+    evidence = pd.Series(name, index=reason.index)
     if name == "stock_valuation":
         reference = lookup(frame, dates, todo, "turnover_rate").to_frame("turnover_ratio")
-        scale.loc[todo] = _scale(frame.loc[todo], reference.loc[todo], fields, 0.01)
-        return scale
+        local, reason = _scale(frame.loc[todo], reference.loc[todo], fields, 0.01)
+        scale.loc[todo] = local
+        evidence[:] = "daily_basic"
+        retry = _valuation_retry(client, frame, dates, prices, reason)
+        if not retry.empty:
+            direct, failures = _scale(frame.loc[retry.index], retry.to_frame("turnover_ratio"), fields, 0.01)
+            scale.loc[direct.index] = direct
+            reason.loc[direct.index] = failures
+            evidence.loc[direct.index] = "daily_basic_recheck"
+        return scale, reason, evidence
     for period, days in dates.loc[todo].groupby(dates.dt.to_period("M")):
         ref = window(name, period)
-        if ref.empty:
-            continue
         rows = frame.loc[days.index].copy()
         rows["date"] = days.dt.strftime("%Y-%m-%d")
         if name == "north_money":
+            evidence.loc[days.index] = "moneyflow_hsgt"
+            ref = _connect_recheck(client, ref, rows, evidence)
+        if ref.empty:
+            continue
+        if name == "north_money":
             aligned = ref.set_index("date").reindex(rows.date)
-            scale.loc[days.index] = _scale(rows, aligned, fields, 1e6)
+            resolved, failures = _scale(rows, aligned, fields, 1e6)
+            failures.loc[~rows.date.isin(ref.date)] = "missing_source_session"
         else:
-            # Exchange ordering (rank) can change. Require a unique scale
-            # across all matching trades, even for repeated identical seats.
-            keys = ["date", "symbol", "price"]
-            keys.extend(c for c in ("buyer_broker", "seller_broker") if c in rows and c in ref)
-            pairs = rows[keys + fields].assign(_row=days.index).merge(ref, on=keys, suffixes=("", "_ref"))
-            if pairs.empty:
-                continue
-            aligned = pairs[[f"{k}_ref" for k in fields]].rename(columns=lambda k: k.removesuffix("_ref"))
-            matches = _scale(pairs, aligned, fields, 1e4).groupby(pairs._row)
-            unique = matches.first().where(matches.nunique() == 1)
-            scale.loc[unique.index] = unique
-    return scale
+            resolved, failures, proof = _block_scales(rows, ref.copy(), fields)
+            evidence.loc[days.index] = proof
+        scale.loc[resolved.index] = resolved
+        reason.loc[days.index] = failures
+    return scale, reason, evidence
+
+
+def _add_counts(bucket, values):
+    for key, count in values.value_counts().items():
+        bucket[str(key)] = bucket.get(str(key), 0) + int(count)
 
 
 def _replace(table, field, values, dtype):
@@ -148,13 +338,22 @@ def enrich_history(source: Path, start, stop, client=None):
     prices = _reference(source, "stock_daily")
     reports = []
     with TemporaryDirectory(dir=source, prefix=".metrics-") as work:
-        pending = []
+        pending: list[tuple[Path, Path]] = []
         for name in ("stock_daily", "stock_valuation", "block_trade", "north_money"):
             paths = files_for(source, name)
             if not paths:
                 continue
             info = _metadata(source, name)
-            info.update(maintenance="metrics", filled={}, converted_rows=0, unverified_unit_rows=0)
+            info.update(
+                maintenance="metrics",
+                filled={},
+                converted_rows=0,
+                unverified_unit_rows=0,
+                unit_verified_rows=0,
+                unit_evidence_counts={},
+                unit_unverified_reasons={},
+                unit_unverified_by_year={},
+            )
             if name == "stock_valuation":
                 info["pub_date_semantics"] = "valuation session date, after close only"
             reports.append(info)
@@ -205,11 +404,21 @@ def enrich_history(source: Path, start, stop, client=None):
                 if fields:
                     versions = data.reindex(columns=["_unit_version"])["_unit_version"].astype("string")
                     todo = included & versions.isna() & data[fields].notna().any(axis=1)
-                    scale = _resolve(name, data, dates, todo, fields, basics, window)
+                    scale, reasons, evidence = _resolve(
+                        name, data, dates, todo, fields, basics, window, prices, client
+                    )
                     verified = scale.notna()
                     convert = verified & scale.ne(1.0)
                     info["converted_rows"] += int(convert.sum())
-                    info["unverified_unit_rows"] += int((todo & ~verified).sum())
+                    unresolved = todo & ~verified
+                    info["unverified_unit_rows"] += int(unresolved.sum())
+                    info["unit_verified_rows"] += int(verified.sum())
+                    remaining = reasons.reindex(data.index[unresolved])
+                    if remaining.isna().any() or remaining.eq("").any():
+                        raise ValueError("Missing unit diagnosis")
+                    _add_counts(info["unit_unverified_reasons"], remaining)
+                    _add_counts(info["unit_unverified_by_year"], dates.loc[unresolved].dt.year)
+                    _add_counts(info["unit_evidence_counts"], evidence.reindex(data.index[verified]))
                     if convert.any():
                         for key in fields:
                             values = pd.to_numeric(data[key], errors="raise").astype(float)

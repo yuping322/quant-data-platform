@@ -132,6 +132,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 | [bse_aliases](../scripts/fulla_member_repair.py) | 北交所新旧代码 | 根据[新旧代码对照表](https://tushare.pro/document/2?doc_id=375)复核另一侧代码。仅在一一对应、上市日及以后、两侧无重复经济记录且原日线收盘核实时接受。保留原始证券日键，证据另记来源代码和映射摘要。与[北交所公告](https://www.bse.cn/service/code_mapping.html)对照，不能仅凭 920 前缀推断旧代码 |
 | [halt_evidence](../scripts/fulla_halts.py) | 停牌原因和复牌日期 | 停牌原因来自与证券及停牌日期匹配的公开记录。复牌日期只写入同时有复牌标识和真实成交的记录。不向停牌日回填未来复牌时间 |
 | [field_repair](../scripts/fulla_field_repair.py) | PCF、PEG、应付账款周转率 | 先补财报与计算基期。按披露时间计算，保留原值。新值同时写入对应的 `_字段名_source` 和 `_字段名_pub_date` |
+| [history_metrics](../scripts/fulla_metrics.py) | 历史换手率、大宗交易和互联互通单位 | 跳过已核定版本。按同一证券和日期交叉核对。大宗交易复核价格、席位及量额。拒绝按数值大小推断单位。查看 `unit_unverified_reasons` 和 `unit_unverified_by_year` |
 | [hygiene](../scripts/fulla_hygiene.py) | 股东、分红、估值、转债与期货 | 对有证据的缺失或错误值定向修正。只有同一报告、同一组实际数值且唯一可证的公告日才可使用 |
 | [option_iv_evidence](../scripts/fulla_option_evidence.py) | 按交易日重建隐含波动率 | 对齐沪深交易所当日合约名单、调整标志、行权价、到期日、实际行情和已发布统计。逐日完整才追加。检查 `pending_by_day`，可用同一区间安全重跑，已封存的交易日不重复写入 |
 | [official_indices](../scripts/fulla_official_indices.py) | 7 个指数的名单与权重 | 各自读取文件中的真实日期并核对当日交易、完整样本量、证券身份、同日成分和权重合计。国证名单仅披露部分权重时仅使用名单。按表、日期和指数保留下载时间、来源与摘要 |
@@ -144,6 +145,12 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 历史回补和隔离试采均默认关闭 `confirmed_only`。此选项限于 `fund_nav`、`etf_nav_premium`、`shareholder`、`top_shareholders` 和 `top10_float_shareholders`。启用后，净值仅可隔离两次查询都明确无价格和公告、同一市场基金日唯一且其他指标一致的记录。股东披露按整份公告核验，单行存疑会保留整份原件。已有公告的存量键冲突仍会阻断本批发布。
 
 试采显示 `scope_accepted=true` 表示限定范围通过。只要有隔离行，`complete` 仍为假。正式任务记录确认范围和隔离数量，私有原件保存在 `disclosure_review/`。检索历史结果可在 `manifest.json` 的 `routine.historical_scopes` 下按表和区间定位。不得把隔离数计作恢复数。
+
+长区间按来源拆分，避免一笔披露争议导致无关的历史批次重跑。
+
+- [股东公告](../scripts/fulla_filing_resolution.py)按公告日期分年、分窗口拉取。检查 `holder_window_count`、`holder_empty_windows`、`holder_years` 和 `holder_reasons`。按报告期分区的正式行数与按公告期计数可能跨年错位。
+- [净值回补](../scripts/fulla_nav_history.py)逐市场和净值日分页。对异常值按基金代码再查日期段，必须逐日唯一匹配。查看 `nav_missing_sessions` 和 `nav_unpriced_held`。场内和场外分开计数，不能将相同的场内异常在溢价表再计一次。
+- [发布校验](../scripts/fulla_backfill.py)逐年读取有年度分区的行情、份额、净值和股东数据。与物理总行数对比，年度结果为 `annual_rows_read`。日频数据还核对每年最后一个实际日期的接口返回数。无日期分区沿用完整读回。该检查只验证已收录的版本，缺失交易日和缺失证券须另行对照日历与参考行情。
 
 ### 估值与财务口径
 

@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -58,7 +59,16 @@ from scripts.routine_update import refresh_manifest
 SH_TZ = ZoneInfo("Asia/Shanghai")
 
 CONFIRMED_TABLES = frozenset({"fund_nav", "etf_nav_premium", *SHAREHOLDER_DISCLOSURES})
-CONFIRMED_COUNTS = ("nav_unpriced_held", "holder_held_rows", "holder_held_filings", "holder_reasons")
+CONFIRMED_COUNTS = (
+    "nav_unpriced_held",
+    "nav_missing_sessions",
+    "holder_held_rows",
+    "holder_held_filings",
+    "holder_reasons",
+    "holder_window_count",
+    "holder_empty_windows",
+    "holder_years",
+)
 
 
 def check_scope(tables, confirmed_only):
@@ -1258,6 +1268,53 @@ def _parse_tables(raw: str) -> list[str]:
     return chosen
 
 
+def _annual_readback(ro, snapshot: str, name: str, expected: int) -> dict[str, int] | None:
+    """Reconcile all rows one year at a time without materializing a multi-year panel.
+
+    The build already compares complete multisets. Read all daily payloads through
+    the portable store, then check the final observed date of each year through
+    DataClient. A bounded query across sparse days would imply a trading-calendar
+    coverage claim. Quarterly disclosures can be read in full via the client.
+    """
+    contract = DEFAULT_CONTRACTS.get(name)
+    field = contract.partition_spec
+    if field not in {"date", "report_date"} or field != contract.time_semantics.business_time_field:
+        return None
+    parts = ro.catalog.snapshot_partitions(snapshot, name)
+    if not parts or any(not re.fullmatch(r"[0-9]{4}", p["partition_value"]) for p in parts):
+        return None
+    counts: dict[str, int] = {}
+    for partition in parts:
+        year = partition["partition_value"]
+        if year in counts:
+            raise ValueError(f"Duplicate annual partition {name} {year}")
+        if field == "report_date":
+            first, last = f"{year}-01-01", f"{year}-12-31"
+            result = ro.query(DataQuery(name, start=first, end=last, all_revisions=True))
+            if result.status != ResultStatus.COMPLETE or result.data.empty:
+                raise ValueError(f"Annual disclosure readback failed for {name} {year}")
+            counts[year] = len(result.data)
+            del result
+            continue
+        block = ro.store.read_paths([partition["path"]])
+        if block.missing or block.frame.empty or field not in block.frame:
+            raise ValueError(f"Missing annual payload for {name} {year}")
+        days = pd.to_datetime(block.frame[field], errors="raise")
+        if days.isna().any() or not days.dt.year.eq(int(year)).all():
+            raise ValueError(f"Invalid session partition for {name} {year}")
+        day = days.max().date().isoformat()
+        last_rows = int(days.dt.normalize().eq(pd.Timestamp(day)).sum())
+        counts[year] = len(block.frame)
+        del block, days
+        result = ro.query(DataQuery(name, start=day, end=day, all_revisions=True))
+        if result.status != ResultStatus.COMPLETE or len(result.data) != last_rows:
+            raise ValueError(f"Annual session readback failed for {name} {day}")
+        del result
+    if sum(counts.values()) != expected:
+        raise ValueError(f"Annual readback row mismatch for {name}")
+    return counts
+
+
 def run_backfill(
     root: Path,
     client: Any,
@@ -1425,9 +1482,15 @@ def run_backfill(
         name = result["table"]
         if verification["by_table"].get(name, 0) != result["rows_after"]:
             raise ValueError(f"Row count mismatch for {name}")
+        if result["status"] == "ok" and (
+            result.get("maintenance") or name in CONFIRMED_TABLES or name == "etf_share_flow"
+        ):
+            annual = _annual_readback(ro, new_sid, name, result["rows_after"])
+            if annual is not None:
+                result["annual_rows_read"] = annual
+                continue
         if result.get("maintenance"):
-            # Build has compared the entire multiset of each touched partition.
-            # Exercise one bounded read without loading a 12-year daily panel.
+            # Non-temporal tables and archives containing undated keys.
             part = DEFAULT_CONTRACTS.get(name).partition_spec
             query = DataQuery(name, all_revisions=True, columns=(part,) if part else ())
             if ro.query(query).status != ResultStatus.COMPLETE:

@@ -203,10 +203,11 @@ def _hold_unpriced(source, held):
     return files
 
 
-def _confirm_nav(refresh, market, code, day, ann, original):
+def _confirm_nav(refresh, market, code, day, ann, original, *, check=None):
     """Independently re-query by full code, market and day. Only the response may supply an announcement."""
-    stamp = day.strftime("%Y%m%d")
-    check = refresh.pages("fund_nav", ts_code=code, market=market, start_date=stamp, end_date=stamp)
+    if check is None:
+        stamp = day.strftime("%Y%m%d")
+        check = refresh.pages("fund_nav", ts_code=code, market=market, start_date=stamp, end_date=stamp)
     if check.empty:
         return "empty_response", None
     if len(check) != 1:
@@ -248,7 +249,7 @@ def _confirm_nav(refresh, market, code, day, ann, original):
     return "recovered", (float(value), publication)
 
 
-def _recheck_nav(refresh, raw, market, counts, *, held=None):
+def _recheck_nav(refresh, raw, market, counts, *, held=None, client=None):
     if raw.empty:
         return raw
     result = raw.reset_index(drop=True).copy()
@@ -293,10 +294,21 @@ def _recheck_nav(refresh, raw, market, counts, *, held=None):
     )
     result["ann_date"] = announced
     excluded = []
-    for i in result.index[candidates]:
+    if client is not None:
+        from scripts.fulla_nav_history import recheck_ranges
+
+        checks = recheck_ranges(client, market, keys.loc[candidates])
+    else:
+        checks = ((i, None, None) for i in result.index[candidates])
+    for i, failure, check in checks:
         counts["rechecked"] += 1
+        if failure:
+            counts[failure] += 1
+            continue
         try:
-            state, verified = _confirm_nav(refresh, market, codes[i], days[i], announced[i], raw.iloc[i])
+            state, verified = _confirm_nav(
+                refresh, market, codes[i], days[i], announced[i], raw.iloc[i], check=check
+            )
         except (ValueError, TypeError, RuntimeError, requests.RequestException, TimeoutError):
             state, verified = "request_failed", None
         counts[state] += 1
@@ -322,8 +334,7 @@ def _recheck_nav(refresh, raw, market, counts, *, held=None):
 
 
 def backfill_external(source, client, start, stop, observed, tables, *, confirmed_only=False):
-    from scripts.fulla_panels import _append, _metadata
-    from scripts.fulla_supplement import Refresh
+    from scripts.fulla_panels import _append
 
     if start > stop or stop > observed:
         raise ValueError("invalid external input window")
@@ -333,11 +344,34 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
     selected = sorted(set(tables) & {"etf_nav_premium", "etf_share_flow", "fund_nav", "bond_yield"})
     if not selected:
         return results
+    if confirmed_only is True and getattr(client, "parallel_pages", False) is True:
+        from tempfile import TemporaryDirectory
+
+        from scripts.fulla_nav_history import NAV_TABLES, NavStage
+
+        if set(selected) <= NAV_TABLES:
+            # The stage is a sibling of market_data. Existing append checks
+            # therefore preserve their ordinary private review paths.
+            with TemporaryDirectory(dir=source.parent, prefix=".nav-") as tmp:
+                stage = NavStage(source, tmp, selected)
+                reports = _external_series(source, client, start, stop, observed, selected, True, stage)
+                stage.publish(reports)
+                return results + reports
+    return results + _external_series(source, client, start, stop, observed, selected, confirmed_only)
+
+
+def _external_series(source, client, start, stop, observed, selected, confirmed_only, stage=None):
+    from scripts.fulla_panels import _append, _metadata
+    from scripts.fulla_supplement import Refresh
+
+    results = []
     chunks: dict[str, list[pd.DataFrame]] = {name: [] for name in selected}
     origins: dict[str, set[str]] = {name: set() for name in selected}
     invalid = dict.fromkeys(selected, 0)
     diagnostics = {market: dict.fromkeys(_NAV_DIAGNOSTICS, 0) for market in ("E", "O")}
     held: dict[str, list[dict]] = {"E": [], "O": []}
+    review_files: dict[str, list[str]] = {"E": [], "O": []}
+    missing_sessions: dict[str, list[str]] = {"E": [], "O": []}
 
     class HistoricalRefresh(Refresh):
         def __init__(self, *args):
@@ -355,13 +389,19 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
             # batch. Count each recheck once, including failures.
             market = kwargs["market"]
             if market not in self._nav_batches:
-                raw = super().batches(api, field, **kwargs)
+                if stage is not None:
+                    from scripts.fulla_nav_history import dated_nav
+
+                    raw = dated_nav(client, self.days, market, missing_sessions[market])
+                else:
+                    raw = super().batches(api, field, **kwargs)
                 self._nav_batches[market] = _recheck_nav(
                     self,
                     raw,
                     market,
                     diagnostics[market],
                     held=held[market] if confirmed_only is True else None,
+                    client=client if stage is not None else None,
                 )
             return self._nav_batches[market].copy()
 
@@ -396,10 +436,19 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
                 continue
             if not frame.date.dt.date.between(first, last).all():
                 raise ValueError(f"{name} outside requested window")
-            chunks[name].append(frame)
-            origins[name].add(origin)
+            if stage is not None:
+                # A positive row without an announcement is counted above
+                # and blocks the entire request in the final report.
+                if not frame.ann_date.isna().any():
+                    stage.add(name, frame, origin)
+            else:
+                chunks[name].append(frame)
+                origins[name].add(origin)
+        if stage is not None or last == stop:
+            for market, rel in _hold_unpriced(source, held).items():
+                review_files[market].append(rel)
+                held[market].clear()
         first = last + timedelta(days=1)
-    review_files = _hold_unpriced(source, held)
     for name in selected:
         result = _metadata(source, name)
         markets = {"etf_nav_premium": ("E",), "fund_nav": ("E", "O")}.get(name, ())
@@ -408,6 +457,8 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
             result.update(status="invalid_nav", invalid_nav=invalid[name])
         elif unannounced:
             result.update(status="missing_publication", missing_publication=unannounced)
+        elif stage is not None:
+            result = stage.results[name]
         elif not chunks[name]:
             result.update(status="empty")
         else:
@@ -439,14 +490,17 @@ def backfill_external(source, client, start, stop, observed, tables, *, confirme
                 complete=result["status"] == "ok" and bool(covered) and not missing_days,
             )
         if markets:
-            excluded = sum(len(held[market]) for market in markets)
+            excluded = sum(diagnostics[market]["unpriced_held"] for market in markets)
             result["nav_unpriced_held"] = excluded
             if confirmed_only is True:
+                gaps = {m: missing_sessions[m] for m in markets if missing_sessions[m]}
                 result.update(
                     scope="confirmed_priced_nav",
-                    complete=result["status"] == "ok" and not excluded,
-                    review_files=[review_files[m] for m in markets if m in review_files],
+                    complete=result["status"] == "ok" and not excluded and not gaps,
+                    review_files=[file for m in markets for file in review_files[m]],
                 )
+                if stage is not None:
+                    result["nav_missing_sessions"] = gaps
             attempts = sum(diagnostics[market]["rechecked"] for market in markets)
             recovered = sum(diagnostics[market]["recovered"] for market in markets)
             result.update(

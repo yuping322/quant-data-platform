@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,6 +20,7 @@ from qdata.providers.tushare import (
     _normalize_financial_cashflow,
     _normalize_financial_income,
 )
+from qdata.storage._parquet import write_atomic_parquet
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import keys_for
 from scripts.fulla_prefetch import ordered_pages
@@ -283,24 +284,49 @@ _HOLDER_APIS = {
 _FILING = ["symbol", "report_date", "pub_date"]
 
 
-def _holder_window(client, api, start, end):
-    """Collect complete announcement windows before assigning any holder ranks."""
-    parts = []
+def _holder_window(client, api, start, end, strict):
+    """Bound peak filing-season pages and share the client's request clock."""
+    windows = []
     first = start
     while first <= end:
-        last = min(first + timedelta(days=29), end)
-        raw = client.pages(
-            api, start_date=first.strftime("%Y%m%d"), end_date=last.strftime("%Y%m%d"), limit=1000
-        )
-        if not raw.empty:
-            pub = parse_date_series(raw.reindex(columns=["ann_date"]).ann_date)
-            # Ignore overlapping range echoes. Undated claims go to review.
-            parts.append(raw.loc[pub.between(pd.Timestamp(first), pd.Timestamp(last)) | pub.isna()])
+        last = min(first + timedelta(days=14), end)
+        windows.append((first, last))
         first = last + timedelta(days=1)
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    requests = [
+        {"start_date": first.strftime("%Y%m%d"), "end_date": last.strftime("%Y%m%d")}
+        for first, last in windows
+    ]
+    parts = []
+    empty = outside = 0
+    pages = ordered_pages(client, api, requests, limit=1000)
+    for (first, last), raw in zip(windows, pages, strict=True):
+        if raw.empty:
+            empty += 1
+            continue
+        pub = parse_date_series(raw.reindex(columns=["ann_date"]).ann_date)
+        inside = pub.between(pd.Timestamp(first), pd.Timestamp(last))
+        extra = pub.notna() & ~inside
+        if extra.any():
+            # Retain the single-window count feed's historical echo handling.
+            # For a paged history, a mis-scoped response can conceal a missing window.
+            if strict or api != "stk_holdernumber" or not inside.any():
+                raise ValueError(f"{api}: announcement outside requested window {first}/{last}")
+            outside += int(extra.sum())
+        if not inside.any():
+            empty += 1
+        parts.append(raw.loc[~extra])
+    data = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    return data, {
+        "start": str(start),
+        "end": str(end),
+        "windows": len(windows),
+        "empty_windows": empty,
+        "outside_rows": outside,
+        "source_rows": len(data),
+    }
 
 
-def _screen_holders(name, raw):
+def _screen_holders(name, raw, undated):
     """A single invalid observation prevents publication of its entire filing."""
     normalized = raw.rename(
         columns={
@@ -326,6 +352,9 @@ def _screen_holders(name, raw):
         elif field.dtype == "string":
             data[field.name] = values.astype("string").str.strip().replace("", pd.NA)
         else:
+            if field.name in {"holding_ratio", "change"}:
+                # Blank optional measures are distinct from zero and from malformed numbers.
+                values = values.replace(r"^\s*(?:--?)?\s*$", pd.NA, regex=True)
             numeric = pd.to_numeric(values, errors="coerce").astype(float)
             invalid |= values.notna() & ~np.isfinite(numeric)
             data[field.name] = numeric
@@ -353,6 +382,11 @@ def _screen_holders(name, raw):
             if uncertain.any():
                 partial = pd.MultiIndex.from_frame(data[["symbol", known]])
                 hold(pd.Series(partial.isin(partial[uncertain]), index=data.index), "undated")
+        if undated:
+            # A correction announced in another calendar year can refer to
+            # the same report as an undated member of this batch.
+            same_report = pd.MultiIndex.from_frame(data[["symbol", "report_date"]]).isin(undated)
+            hold(pd.Series(same_report, index=data.index), "undated")
         hold(data.shareholder_name.isna(), "missing_holder")
         hold(~data.holding_shares.gt(0) | data.holding_ratio.lt(0), "invalid_holding")
         hold(unique.duplicated([*_FILING, "shareholder_name"], keep=False), "duplicate_holder")
@@ -411,13 +445,11 @@ def _archived_holder_conflicts(source, name, incoming):
     return disputed | set(currents[changed])
 
 
-def confirmed_holders(source, client, name, start, end):
-    """Preflight the whole range. A changed archive key vetoes the atomic append."""
+def _holder_candidates(source, name, raw, undated):
+    """Preflight a full announcement year against the original archive."""
     from scripts.fulla_coverage import _quarantine
 
-    api = _HOLDER_APIS[name]
-    raw = _holder_window(client, api, start, end)
-    data, filing, reasons = _screen_holders(name, raw)
+    data, filing, reasons = _screen_holders(name, raw, undated)
     accepted = data.loc[reasons.loc[data.index].isna()]
     conflicts = _archived_holder_conflicts(source, name, accepted) if not accepted.empty else set()
     if conflicts:
@@ -435,4 +467,41 @@ def confirmed_holders(source, client, name, start, end):
         report["holder_review_file"] = _quarantine(
             source, name, "holder_filings", raw.loc[held].assign(_reason=reasons.loc[held])
         )
-    return api, accepted, report, bool(conflicts)
+    return accepted, report, bool(conflicts)
+
+
+def confirmed_holders(source, client, name, start, end, work):
+    """Spool by announcement year. Keep only undated report identities across years."""
+    if start > end:
+        raise ValueError("Invalid holder interval")
+    api = _HOLDER_APIS[name]
+    years = {}
+    undated: set[tuple[str, date]] = set()
+    for year in range(start.year, end.year + 1):
+        first, last = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
+        raw, summary = _holder_window(client, api, first, last, strict=(end - start).days >= 15)
+        years[str(year)] = summary
+        print(f"{name} {year}: {len(raw)} rows, {summary['empty_windows']} empty windows", flush=True)
+        if raw.empty:
+            continue
+        if name != "shareholder" and start.year != end.year:
+            fields = raw.reindex(columns=["ts_code", "end_date", "ann_date"])
+            incomplete = fields.loc[parse_date_series(fields.ann_date).isna()]
+            codes = incomplete.ts_code.astype("string").str.strip()
+            periods = parse_date_series(incomplete.end_date).dt.date
+            undated.update((s, d) for s, d in zip(codes, periods, strict=True) if pd.notna(s) and pd.notna(d))
+            del fields, incomplete
+        write_atomic_parquet(raw, work / f"{year}.parquet")
+        del raw
+    for label, summary in years.items():
+        raw = pd.read_parquet(work / f"{label}.parquet") if summary["source_rows"] else pd.DataFrame()
+        accepted, report, conflict = _holder_candidates(source, name, raw, undated)
+        summary.update(
+            held_rows=report["holder_held_rows"],
+            held_filings=report["holder_held_filings"],
+            verified_rows=0 if conflict else len(accepted),
+            complete=report["complete"] and not summary["empty_windows"] and not summary["outside_rows"],
+        )
+        del raw
+        yield label, api, accepted, report, conflict, summary
+        del accepted

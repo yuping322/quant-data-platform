@@ -570,7 +570,9 @@ class DataClient:
         parsed = _parse_pit_series(frame[time_field]).dropna()
         if getattr(parsed.dt, "tz", None) is not None:
             parsed = parsed.dt.tz_convert("Asia/Shanghai")
-        return tuple(sorted({ts.strftime("%Y-%m-%d") for ts in parsed}))
+        # Many symbols share the exact same session timestamp. Deduplicate
+        # after timezone conversion and before formatting millions of rows.
+        return tuple(sorted({ts.strftime("%Y-%m-%d") for ts in parsed.drop_duplicates()}))
 
     def _coverage_report(
         self, *, sid: str, query: DataQuery, contract: Any, frame: pd.DataFrame,
