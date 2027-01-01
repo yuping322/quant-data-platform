@@ -292,3 +292,28 @@ def test_duplicate_hfq_close_cannot_fabricate_adjustment_factor(monkeypatch, clo
     monkeypatch.setattr(registry.get("tencent.quote.etf_hist"), "fetch", tencent)
     result = run(registry, bindings, ETF)
     assert result["status"] == "fallback" and result["actual_source"] == "tencent.quote.etf_hist"
+
+
+def test_direct_probe_waits_for_next_route_without_reissuing_previous_one(monkeypatch, clock, capsys):
+    registry, bindings, cooldown = public()
+    monkeypatch.setattr(provider_probe, "ProviderRegistry", lambda: registry)
+    monkeypatch.setattr(provider_probe, "register_free_providers", lambda r: tuple(bindings.values()))
+    monkeypatch.setattr(
+        sys, "argv", ["probe", "eastmoney-kline", DAY.isoformat(), "2026-10-30", "--wait-for-cooldown"]
+    )
+    calls = []
+
+    def check(registry, binding, request):
+        cooldown.check()
+        calls.append(binding.source_id)
+        if binding.source_id != STOCK:
+            cooldown.rejected(RemoteDisconnected())
+            return {"status": "fallback"}
+        return {"status": "ok"}
+
+    monkeypatch.setattr(provider_probe, "check", check)
+    assert provider_probe.main() == 1
+    assert calls == [ETF, INDEX, STOCK] and clock == [2, 298, 2, 298]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "1/3 passed directly, 2 via fallback, 0 unavailable"
+    assert json.loads(lines[2])["prior_route_wait"] == 298 and cooldown.waited == 0

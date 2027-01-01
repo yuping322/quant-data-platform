@@ -136,11 +136,13 @@ def main() -> int:
         "--wait-for-cooldown",
         action="store_true",
         help="Allow one cooldown (360s max). The dedicated K-line probe may resume both "
-        "legs of one ETF request within 600s total.",
+        "legs of one ETF request within 600s total, and wait out a closed connection "
+        "before each subsequent binding (up to 300s each).",
     )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     registry = ProviderRegistry()
+    probe_clock: KlineCooldown | None = None
     if args.source == "tushare":
         bindings = register_tushare_provider(registry, min_interval_sec=1) + register_tushare_etf_provider(
             registry
@@ -154,6 +156,7 @@ def main() -> int:
                 raise SystemExit("Missing shared public price request clock")
             if args.source == "eastmoney-kline":
                 clock.allow_paired_probe()
+                probe_clock = clock
             else:
                 clock.allow_one_wait(360)
     if args.source == "eastmoney-kline":
@@ -164,11 +167,22 @@ def main() -> int:
     for index, binding in enumerate(bindings):
         if index and args.source != "tushare":
             time.sleep(2)
+        # A transport disconnect on the first route otherwise prevents the next
+        # two from ever reaching their upstream. Keep the original shared clock
+        # and retry budget. Never retry a denial or reset a provider deadline.
+        pause = 0
+        if index and probe_clock and probe_clock.reason == "connection_closed":
+            remaining = probe_clock.remaining()
+            if 0 < remaining <= 300:
+                pause = remaining
+                time.sleep(pause)
         request = sample(binding, args.session, args.announcement)
         try:
             result = check(registry, binding, request)
         except Exception:
             result = {"status": "exception"}
+        if pause:
+            result["prior_route_wait"] = pause
         fallbacks += int(result["status"] == "fallback")
         failed += int(result["status"] not in ("ok", "fallback"))
         print(
