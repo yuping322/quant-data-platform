@@ -209,3 +209,14 @@ def test_old_partition_cannot_silently_pass_via_union_by_name(tmp_path):
     assert "pcf_ratio.partial_evidence" in result["issues"]
     assert "pcf_ratio.after_publication" in result["issues"]
     assert result["fields"]["peg_ratio"]["future_disclosures"] is None
+
+
+def test_aggregate_drains_the_result_and_requires_one_row():
+    from scripts.fulla_evidence_audit import _one
+
+    with duckdb.connect() as db:
+        assert _one(db, "select count(*) as n from range(2)") == {"n": 2}
+        db.sql("select 1").create_view("source")
+        with pytest.raises(ValueError):
+            _one(db, "select * from range(2)")
+        assert db.execute("select * from source").fetchall() == [(1,)]

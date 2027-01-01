@@ -131,3 +131,11 @@ def test_share_page_budget_does_not_publish_a_prefix():
     client = TushareBackfillClient(pro=SimpleNamespace(fund_share=endless), min_interval_sec=0)
     with pytest.raises(RuntimeError, match="exceeded max_pages"):
         dated_shares(client, ["20260930"])
+
+
+@pytest.mark.parametrize("code", ["invalid", None, "000001.XX", "159915.SZ "])
+def test_unknown_or_duplicate_exchange_identities_stop_shares(code):
+    from scripts.fulla_share_history import exchange_shares
+
+    with pytest.raises(ValueError):
+        exchange_shares(pd.DataFrame({"etf_code": ["159915.SZ", code], "date": "20260930"}))

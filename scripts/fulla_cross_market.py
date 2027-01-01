@@ -427,6 +427,7 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
             return self._nav_batches[market].copy()
 
     share_days: set[str] = set()
+    excluded_off_exchange = 0
     cn = domestic_yields(start, stop) if "bond_yield" in selected else None
     first = start
     while first <= stop:
@@ -449,6 +450,8 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
             else:
                 try:
                     frame, origin = refresh.etf(name)
+                    if name == "etf_share_flow":
+                        excluded_off_exchange += refresh.excluded_off_exchange
                 except InvalidNAV as exc:
                     # No partial fund series may leave staging. Independent groups can still be checked.
                     invalid[name] += exc.count
@@ -512,6 +515,7 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
             missing_days = sorted(share_days - covered)
             result.update(
                 observed_sessions=len(covered),
+                excluded_off_exchange=excluded_off_exchange,
                 missing_days=missing_days,
                 complete=result["status"] == "ok" and bool(covered) and not missing_days,
             )

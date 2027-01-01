@@ -35,3 +35,17 @@ def dated_shares(client, days):
             print(f"fund_share {day}: rows={len(raw)} listed={listed} other={len(raw) - listed}", flush=True)
         parts.append(raw.assign(ts_code=codes))
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def exchange_shares(frame):
+    """Check all fund codes before restricting the exchange view to SH/SZ."""
+    if frame.empty:
+        return frame, 0
+    codes = frame.etf_code.astype("string").str.strip()
+    if not codes.str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|OF)", na=False).all():
+        raise ValueError("Unrecognized fund_share market or code")
+    keep = codes.str.endswith((".SH", ".SZ"))
+    listed = frame.loc[keep].assign(etf_code=codes[keep])
+    if listed.duplicated(["etf_code", "date"]).any():
+        raise ValueError("Duplicate listed share identity")
+    return listed, int((~keep).sum())

@@ -58,13 +58,21 @@ def test_etf_replay_and_conservative_undated_shares(tmp_path):
                     "unit_nav": [1.0],
                 }
             )
-        return pd.DataFrame({"trade_date": [params["trade_date"]], "ts_code": ["A"], "fd_share": [100]})
+        return pd.DataFrame(
+            {
+                "trade_date": params["trade_date"],
+                "ts_code": ["510300.SH", "000001.OF"],
+                "fd_share": [100, 500],
+            }
+        )
 
     client = SimpleNamespace(call=query)
     names = ["etf_nav_premium", "etf_share_flow"]
     premium, shares = feeds.backfill_external(tmp_path, client, DAY, DAY, DAY, names)
     assert shares["status"] == "ok" and shares["added_rows"] == shares["observation_only"] == 1
+    assert shares["excluded_off_exchange"] == 1
     rows = pd.read_parquet(tmp_path / shares["table_path"])
+    assert rows.etf_code.tolist() == ["510300.SH"]
     assert rows.ann_date.isna().all() and rows.available_at.item() == date(2026, 12, 25)
     replay = feeds.backfill_external(tmp_path, client, DAY, DAY, date(2026, 12, 26), names)
     assert replay[1]["added_rows"] == 0

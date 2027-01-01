@@ -181,6 +181,7 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "first_observation",
                                 "last_observation",
                                 "observed_sessions",
+                                "excluded_off_exchange",
                                 "existing_key_changes",
                                 "changed_fields",
                                 "held_disclosure_dates",

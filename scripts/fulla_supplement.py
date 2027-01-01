@@ -17,7 +17,7 @@ from scripts.fulla_index_resolution import BenchmarkError, index_observations
 from scripts.fulla_intraday import fallback
 from scripts.fulla_macro import fetch_macro
 from scripts.fulla_optional import OPTIONAL, euro_cross_rates, optional
-from scripts.fulla_share_history import SHARE_MAX_PAGES, SHARE_PAGE_LIMIT
+from scripts.fulla_share_history import SHARE_MAX_PAGES, SHARE_PAGE_LIMIT, exchange_shares
 from scripts.fulla_views import OTHER, STATEMENTS, derive_more, institutional_funds
 
 VIEWS = (
@@ -202,6 +202,7 @@ class Refresh:
         self.end = end
         self.observed = observed
         self.share_clock = None
+        self.excluded_off_exchange = 0
         self.period = days
         self.start = end - timedelta(days=days)
         self.call = lru_cache(maxsize=96)(call)
@@ -650,6 +651,7 @@ class Refresh:
 
         if name == "etf_share_flow":
             frame = normalized(self.batches("fund_share"), {"ts_code": "etf_code"})
+            frame, self.excluded_off_exchange = exchange_shares(frame)
             if frame.empty:
                 return frame, "fund_share"
             # Real acquisitions can cross midnight. Use the completion of the
@@ -1162,6 +1164,8 @@ def update(
                 report["sealed_rows"] = int(frame.attrs["sealed_rows"])
                 if report["state"] == "empty":
                     report["state"] = "cached"
+            if name == "etf_share_flow":
+                report["excluded_off_exchange"] = fetch.excluded_off_exchange
             if name == "etf_share_flow" and not frame.empty and frame.ann_date.isna().any():
                 report.update(
                     observation_only=int(frame.ann_date.isna().sum()),

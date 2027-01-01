@@ -147,7 +147,7 @@ def test_observation_cap_and_exchange_and_nullable_prices(tmp_path):
                 {"nav_date": [END], "ann_date": [END], "ts_code": params["market"], "unit_nav": 1.0}
             )
         assert api == "fund_share"
-        return pd.DataFrame({"trade_date": [END], "ts_code": "B", "fd_share": 1})
+        return pd.DataFrame({"trade_date": [END], "ts_code": "159915.SZ", "fd_share": 1})
 
     refresh = feed.Refresh(tmp_path, END, NEXT, 3, provider)
     refresh.days = ["20261229"]
@@ -155,9 +155,8 @@ def test_observation_cap_and_exchange_and_nullable_prices(tmp_path):
     assert refresh.inputs("option_daily")[0].exchange.tolist() == ["SSE", "SZSE"]
     assert refresh.inputs("fund_nav")[0].fund_code.tolist() == ["E", "O"]
     shares = refresh.inputs("etf_share_flow")[0]
-    assert shares.etf_code.tolist() == ["B"] and shares.available_at.dt.date.item() == NEXT + timedelta(
-        days=1
-    )
+    assert shares.etf_code.tolist() == ["159915.SZ"]
+    assert shares.available_at.dt.date.item() == NEXT + timedelta(days=1)
     assert "etf_hist" not in feed.trial_plan(["etf_share_flow"])
     assert {"etf_option_iv_surface", "share_structure", "block_deal_summary"} <= set(feed.planned("daily"))
 
@@ -325,7 +324,8 @@ def test_quiet_express_needs_matching_prior_control(tmp_path, kind):
 
 @pytest.mark.parametrize("cap", [1000, 2000])
 def test_fund_share_pages_at_lower_limit_and_rejects_partial_overlap(tmp_path, cap):
-    data = pd.DataFrame({"trade_date": "20261229", "ts_code": [str(i) for i in range(2031)], "fd_share": 3})
+    codes = [f"{i:06}.SH" for i in range(2031)]
+    data = pd.DataFrame({"trade_date": "20261229", "ts_code": codes, "fd_share": 3})
 
     def fetch(api, trade_date, limit=cap, offset=0):
         assert api == "fund_share" and trade_date == "20261229"
@@ -337,6 +337,6 @@ def test_fund_share_pages_at_lower_limit_and_rejects_partial_overlap(tmp_path, c
         return refresh.inputs("etf_share_flow")[0]
 
     assert len(load_shares()) == 2031
-    data.loc[2030, "ts_code"] = "20"
+    data.loc[2030, "ts_code"] = codes[20]
     with pytest.raises(ValueError, match="inconsistent fund_share pages"):
         load_shares()

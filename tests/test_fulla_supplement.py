@@ -211,7 +211,7 @@ def test_etf_share_and_premium_use_same_date_price(tmp_path):
                     "unit_nav": [1.0, 3.0],
                 }
             )
-        return pd.DataFrame({"ts_code": ["A"], "trade_date": ["20261225"], "fd_share": [22.0]})
+        return pd.DataFrame({"ts_code": ["510300.SH"], "trade_date": ["20261225"], "fd_share": [22.0]})
 
     before = extra.Refresh(tmp_path, day, day, 3, provider)
     assert before.inputs("etf_nav_premium")[0].empty
