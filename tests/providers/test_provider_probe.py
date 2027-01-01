@@ -2,9 +2,12 @@ from datetime import date
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 import requests
 
 from qdata.providers import (
+    TUSHARE_ETF_HIST_BINDING,
+    TUSHARE_ETF_NAV_PREMIUM_BINDING,
     ProviderRegistry,
     ProviderRequest,
     ProviderResponse,
@@ -98,6 +101,124 @@ def test_probe_never_prints_errors_and_checks_pit_key(monkeypatch):
     assert check(registry, binding, req)["missing_keys"] == ["pub_date"]
     frame["pub_date"] = DAY
     assert check(registry, binding, req)["status"] == "ok"
+
+
+def test_premium_probe_joins_registered_daily_prices_to_nav_without_exposing_values(monkeypatch):
+    registry = ProviderRegistry()
+    register_tushare_etf_provider(registry, tushare_token="unused")
+    binding = TUSHARE_ETF_NAV_PREMIUM_BINDING
+    request = sample(binding, DAY, DAY)
+    assert sample(TUSHARE_ETF_HIST_BINDING, DAY, DAY).parameters == {
+        **request.parameters,
+        "reject_conflicting_prices": True,
+    }
+    calls = []
+
+    def query(self, api, *, params):
+        calls.append((api, params["ts_code"], params["start_date"], params["end_date"]))
+        days = ["20261229", "20261228"]
+        data = pd.DataFrame({"ts_code": request.instruments[0], "trade_date": days})
+        if api == "fund_daily":
+            return data.assign(open=4, high=5, low=3, close=[4.312, 3.865], vol=100, amount=400)
+        if api == "fund_adj":
+            return data.assign(adj_factor=1.0)
+        assert api == "fund_nav"
+        return data.assign(nav_date=days, unit_nav=4.0, accum_nav=4.2, ann_date="20261230").iloc[::-1]
+
+    monkeypatch.setattr(TushareHTTPClient, "query", query)
+    result = check(registry, binding, request)
+    assert result == {
+        "status": "ok",
+        "rows": 2,
+        "verified_premium_formula": 2,
+        "session_valid": True,
+        "partition_valid": True,
+        "duplicates": 0,
+        "missing_keys": [],
+        "null_keys": [],
+    }
+    assert {call[0] for call in calls} >= {"fund_daily", "fund_nav"}
+    assert {call[1:] for call in calls} == {(request.instruments[0], "20261130", "20261229")}
+    assert "existing_prices" not in request.parameters
+
+
+@pytest.mark.parametrize(
+    "leg,issue",
+    [
+        ("price", "error"),
+        ("price", "empty"),
+        ("price", "no_close"),
+        ("price", "duplicate"),
+        ("price", "other_code"),
+        ("price", "missing_target"),
+        ("price", "outside"),
+        ("price", "fallback"),
+        ("price", "zero_price"),
+        ("price", "nonfinite"),
+        ("nav", "error"),
+        ("nav", "no_close"),
+        ("nav", "duplicate"),
+        ("nav", "other_code"),
+        ("nav", "missing_target"),
+        ("nav", "wrong_date"),
+        ("nav", "partial"),
+        ("nav", "missing_premium"),
+        ("nav", "wrong_formula"),
+        ("nav", "zero_nav"),
+        ("nav", "nonfinite"),
+        ("nav", "wrong_close"),
+        ("nav", "fallback"),
+    ],
+)
+def test_premium_probe_rejects_incomplete_or_conflicting_evidence(leg, issue):
+    registry = ProviderRegistry()
+    binding = TUSHARE_ETF_NAV_PREMIUM_BINDING
+    request = sample(binding, DAY, DAY)
+    code = request.instruments[0]
+    bars = pd.DataFrame({"etf_code": code, "date": [date(2026, 12, 28), DAY], "close": [4.312, 3.865]})
+    nav = bars.assign(unit_nav=4.0, premium_rate=bars.close / 4.0 - 1, ann_date=DAY)
+
+    def reply(frame, kind):
+        if kind != leg:
+            return ProviderResponse(data=frame)
+        if issue == "error":
+            return ProviderResponse(error="private credential")
+        if issue == "fallback":
+            return ProviderResponse(data=frame, metadata={"actual_source": "private credential"})
+        damaged = {
+            "empty": frame.iloc[:0],
+            "no_close": frame.drop(columns="close"),
+            "duplicate": pd.concat([frame, frame.iloc[:1].assign(close=5.0)]),
+            "other_code": frame.assign(etf_code="510300.OF"),
+            "missing_target": frame.iloc[:1],
+            "outside": frame.assign(date=[date(2026, 10, 1), DAY]),
+            "wrong_date": frame.assign(date=[date(2026, 12, 25), DAY]),
+            "partial": frame.iloc[1:],
+            "zero_price": frame.assign(close=0.0),
+            "nonfinite": frame.assign(close=float("inf")),
+            "missing_premium": frame.assign(premium_rate=None),
+            "wrong_formula": frame.assign(premium_rate=0.0),
+            "zero_nav": frame.assign(unit_nav=0.0),
+            "wrong_close": frame.assign(close=5.0, premium_rate=0.25),
+        }
+        return ProviderResponse(data=damaged[issue])
+
+    def history(req):
+        assert req.dataset == "etf_hist" and req.instruments == request.instruments
+        assert (req.start, req.end) == (request.start, request.end)
+        assert req.parameters == {**request.parameters, "reject_conflicting_prices": True}
+        return reply(bars, "price")
+
+    def premium(req):
+        assert leg == "nav"
+        assert req.parameters["existing_prices"].close.tolist() == bars.close.tolist()
+        return reply(nav, "nav")
+
+    registry.register(TUSHARE_ETF_HIST_BINDING.source_id, SimpleNamespace(fetch=history))
+    registry.register(binding.source_id, SimpleNamespace(fetch=premium))
+    result = check(registry, binding, request)
+    assert result["status"] in {"invalid", "fetch_failed"}
+    assert all(value not in str(result) for value in (code, "4.312", "private credential"))
 
 
 def test_http_provider_uses_same_token_resolution_and_redacts_errors(monkeypatch):

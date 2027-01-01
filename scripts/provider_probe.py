@@ -6,13 +6,20 @@ import argparse
 import json
 import logging
 import time
+from dataclasses import replace
 from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers import (
+    TUSHARE_ETF_HIST_BINDING,
+    TUSHARE_ETF_NAV_PREMIUM_BINDING,
     ProviderBinding,
     ProviderRegistry,
     ProviderRequest,
+    ProviderResponse,
     register_free_providers,
     register_tushare_etf_provider,
     register_tushare_provider,
@@ -37,6 +44,8 @@ def sample(binding: ProviderBinding, session: date, announcement: date) -> Provi
         codes = ("510300.SH",)
     elif table == "fund_nav":
         codes = ("110011",)
+    if binding.source_id == TUSHARE_ETF_HIST_BINDING.source_id:
+        params["reject_conflicting_prices"] = True
     if table.startswith("financial_") or table == "fina_indicator":
         if binding.provider_family == "tushare":
             start = end = announcement
@@ -52,13 +61,71 @@ def sample(binding: ProviderBinding, session: date, announcement: date) -> Provi
     return ProviderRequest(table, codes, start, end, parameters=params)
 
 
+def _etf_closes(response: ProviderResponse, source: str, request: ProviderRequest) -> pd.Series | None:
+    """One native observation per session for the exact sample ETF, including the target day."""
+    frame = response.data
+    if (
+        frame is None
+        or frame.empty
+        or not {"etf_code", "date", "close"} <= set(frame)
+        or response.metadata.get("actual_source", source) != source
+        or ("_source" in frame and not frame["_source"].eq(source).fillna(False).all())
+        or len(request.instruments) != 1
+        or not request.start
+        or not request.end
+        or not frame.etf_code.eq(request.instruments[0]).fillna(False).all()
+    ):
+        return None
+    days = parse_date_series(frame.date)
+    start, end = pd.Timestamp(request.start).normalize(), pd.Timestamp(request.end).normalize()
+    close = pd.to_numeric(frame.close, errors="coerce").astype(float)
+    if (
+        not days.is_unique
+        or not days.between(start, end).all()
+        or days.max() != end
+        or not (np.isfinite(close) & close.gt(0)).all()
+    ):
+        return None
+    return close.rename("close").set_axis(days).rename_axis("date")
+
+
+def _verified_premiums(response: ProviderResponse, request: ProviderRequest, prices: pd.Series) -> int:
+    close = _etf_closes(response, TUSHARE_ETF_NAV_PREMIUM_BINDING.source_id, request)
+    frame = response.data
+    if close is None or len(close) != len(prices) or not {"unit_nav", "premium_rate"} <= set(frame):
+        return 0
+    nav = pd.to_numeric(frame.unit_nav, errors="coerce").astype(float).set_axis(close.index)
+    premium = pd.to_numeric(frame.premium_rate, errors="coerce").astype(float).set_axis(close.index)
+    valid = close.eq(prices.reindex(close.index)) & np.isfinite(nav) & nav.gt(0) & np.isfinite(premium)
+    expected = close / nav.where(valid) - 1
+    return int((valid & np.isclose(premium, expected, rtol=1e-10, atol=1e-12)).sum())
+
+
 def check(registry: ProviderRegistry, binding: ProviderBinding, request: ProviderRequest) -> dict:
     provider = registry.get(binding.source_id)
     if provider is None:
         return {"status": "unsupported"}
     clock = getattr(provider, "cooldown", None) if binding.source_id in ROUTES else None
     before = clock.rejections if isinstance(clock, KlineCooldown) else 0
+    prices = None
+    if binding.source_id == TUSHARE_ETF_NAV_PREMIUM_BINDING.source_id:
+        history = TUSHARE_ETF_HIST_BINDING
+        params = {**request.parameters, "reject_conflicting_prices": True}
+        bars = registry.fetch(history.source_id, replace(request, dataset=history.dataset, parameters=params))
+        if bars.error:
+            return {"status": "fetch_failed", "verified_premium_formula": 0}
+        prices = _etf_closes(bars, history.source_id, request)
+        if prices is None:
+            return {"status": "invalid", "verified_premium_formula": 0}
+        # Pass only proven native quotes. Keep an independent copy for the formula check.
+        quotes = prices.reset_index().assign(etf_code=request.instruments[0])
+        request = replace(request, parameters={**request.parameters, "existing_prices": quotes})
     response = registry.fetch(binding.source_id, request)
+    if prices is not None:
+        if response.error:
+            return {"status": "fetch_failed", "verified_premium_formula": 0}
+        if response.data is None or response.data.empty:
+            return {"status": "empty", "rows": 0, "verified_premium_formula": 0}
     failures = response.metadata.get("failures", {})
     route = {}
     if binding.source_id in failures:
@@ -114,6 +181,10 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         route["balance_checks"] = frame.attrs["balance_checks"]
     partition = dataset_gate(frame, partition_field=contract.partition_spec)
     session_ok = True
+    if prices is not None:
+        verified = _verified_premiums(response, request, prices)
+        session_ok = verified == len(frame)
+        route = {"session_valid": session_ok, "verified_premium_formula": verified}
     if binding.dataset == "etf_option_iv_surface" and request.end:
         session_ok = "date" in frame and bool(
             parse_date_series(frame.date).dt.strftime("%Y-%m-%d").eq(request.end.isoformat()[:10]).all()

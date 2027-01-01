@@ -302,6 +302,32 @@ def _fmt_ts_date(val: date | Any | None) -> str:
     return str(val).replace("-", "")[:8]
 
 
+def _fund_days(
+    raw: pd.DataFrame, ts_code: str, column: str, start: str, end: str
+) -> pd.Series:
+    """Validate a single-fund reply before projecting the request code onto its rows."""
+    if "ts_code" in raw:
+        codes = raw.ts_code.astype("string").str.strip().str.upper()
+        if not codes.eq(ts_code).fillna(False).all():
+            raise ValueError("Fund request ignored instrument")
+    days = parse_date_series(raw[column], errors="raise")
+    if (
+        days.isna().any()
+        or (start and days.lt(pd.Timestamp(start)).any())
+        or (end and days.gt(pd.Timestamp(end)).any())
+    ):
+        raise ValueError("Fund request ignored date range")
+    return days.dt.date
+
+
+def _unique_fund_observations(frame: pd.DataFrame) -> pd.DataFrame:
+    """Do not use response order as a revision timestamp for shares or NAV."""
+    rows = frame.drop_duplicates()
+    if rows.duplicated(["etf_code", "date"]).any():
+        raise ValueError("Conflicting fund observations")
+    return rows.sort_values(["date", "etf_code"]).reset_index(drop=True)
+
+
 class MissingDatedTerms(ValueError):
     """At least one quoted option lacks an eligible as-of master observation."""
 
@@ -350,7 +376,12 @@ class TushareETFProvider(Provider):
                     max_trade_dates=int(request.parameters.get("max_trade_dates", 0)),
                 )
             elif request.dataset == "etf_hist":
-                df = self._fetch_etf_hist(instruments, start_s, end_s)
+                df = self._fetch_etf_hist(
+                    instruments,
+                    start_s,
+                    end_s,
+                    reject_conflicting_prices=request.parameters.get("reject_conflicting_prices", False),
+                )
             elif request.dataset == "bond_yield":
                 df = self._fetch_bond_yield(start_s, end_s)
             elif request.dataset == "currency_exchange_rate":
@@ -385,7 +416,7 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": parse_date_series(raw["trade_date"]).dt.date,
+                    "date": _fund_days(raw, ts_code, "trade_date", start_s, end_s),
                     "fd_share": pd.to_numeric(raw["fd_share"], errors="coerce"),
                     "ann_date": parse_date_series(raw.reindex(columns=["ann_date"]).ann_date).dt.date,
                     "_source": TUSHARE_ETF_SHARE_FLOW_BINDING.source_id,
@@ -401,12 +432,7 @@ class TushareETFProvider(Provider):
             frames.append(df[announced.isna() | announced.le(observed)])
         if not frames:
             return pd.DataFrame(columns=["etf_code", "date", "fd_share", "ann_date", "_source"])
-        out = pd.concat(frames, ignore_index=True)
-        return (
-            out.drop_duplicates(subset=["etf_code", "date"], keep="last")
-            .sort_values(["date", "etf_code"])
-            .reset_index(drop=True)
-        )
+        return _unique_fund_observations(pd.concat(frames, ignore_index=True))
 
     def _fetch_etf_nav_premium(
         self,
@@ -429,7 +455,7 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": parse_date_series(raw[date_col]).dt.date,
+                    "date": _fund_days(raw, ts_code, date_col, start_s, end_s),
                     "unit_nav": pd.to_numeric(raw.get("unit_nav"), errors="coerce"),
                     "accum_nav": pd.to_numeric(raw.get("accum_nav"), errors="coerce"),
                     "ann_date": parse_date_series(raw.reindex(columns=["ann_date"]).ann_date).dt.date,
@@ -451,8 +477,7 @@ class TushareETFProvider(Provider):
                     "_source",
                 ]
             )
-        out = pd.concat(frames, ignore_index=True)
-        out = out.drop_duplicates(subset=["etf_code", "date"], keep="last")
+        out = _unique_fund_observations(pd.concat(frames, ignore_index=True))
         out["close"] = np.nan
         if existing_prices is not None and not existing_prices.empty:
             px = existing_prices.copy()
@@ -461,9 +486,11 @@ class TushareETFProvider(Provider):
             px = px[[c_col, d_col, "close"]].rename(
                 columns={c_col: "etf_code", d_col: "date", "close": "_px_close"}
             )
-            px["date"] = pd.to_datetime(px["date"], errors="coerce").dt.date
-            px = px.drop_duplicates(subset=["etf_code", "date"], keep="last")
-            out = out.merge(px, on=["etf_code", "date"], how="left")
+            px["date"] = parse_date_series(px["date"]).dt.date
+            # Only conflicting prices for a requested NAV key affect this calculation.
+            out = _unique_fund_observations(
+                out.merge(px.drop_duplicates(), on=["etf_code", "date"], how="left")
+            )
             out["close"] = out["_px_close"]
             out = out.drop(columns=["_px_close"])
         nav_vals = pd.to_numeric(out["unit_nav"], errors="coerce").to_numpy(dtype=float)
@@ -700,7 +727,14 @@ class TushareETFProvider(Provider):
             return pd.DataFrame()
         return pd.DataFrame(rows).sort_values(["date", "underlying_code"]).reset_index(drop=True)
 
-    def _fetch_etf_hist(self, instruments: tuple[str, ...], start_s: str, end_s: str) -> pd.DataFrame:
+    def _fetch_etf_hist(
+        self,
+        instruments: tuple[str, ...],
+        start_s: str,
+        end_s: str,
+        *,
+        reject_conflicting_prices: bool = False,
+    ) -> pd.DataFrame:
         frames: list[pd.DataFrame] = []
         for sym in instruments:
             _, ts_code, _ = normalize_cn_symbol(sym)
@@ -713,7 +747,7 @@ class TushareETFProvider(Provider):
             df = pd.DataFrame(
                 {
                     "etf_code": ts_code,
-                    "date": parse_date_series(raw["trade_date"]).dt.date,
+                    "date": _fund_days(raw, ts_code, "trade_date", start_s, end_s),
                     "open": pd.to_numeric(raw["open"], errors="coerce"),
                     "high": pd.to_numeric(raw["high"], errors="coerce"),
                     "low": pd.to_numeric(raw["low"], errors="coerce"),
@@ -729,9 +763,7 @@ class TushareETFProvider(Provider):
                 "fund_adj", params={"ts_code": ts_code, "start_date": start_s, "end_date": end_s},
             )
             if not factors.empty:
-                if "ts_code" in factors and not factors.ts_code.eq(ts_code).all():
-                    raise ValueError("Fund adjustment request ignored instrument")
-                days = parse_date_series(factors.trade_date, errors="raise").dt.date
+                days = _fund_days(factors, ts_code, "trade_date", start_s, end_s)
                 values = pd.to_numeric(factors.adj_factor, errors="raise")
                 if days.duplicated().any() or (values <= 0).any() or not np.isfinite(values).all():
                     raise ValueError("Invalid fund adjustment series")
@@ -741,9 +773,13 @@ class TushareETFProvider(Provider):
             frames.append(df)
         if not frames:
             return pd.DataFrame()
+        bars = pd.concat(frames, ignore_index=True)
+        # Routine callers retain the documented last-quote policy. Audits and
+        # NAV comparisons require a single unambiguous price for each key.
+        if reject_conflicting_prices:
+            return _unique_fund_observations(bars)
         return (
-            pd.concat(frames, ignore_index=True)
-            .drop_duplicates(subset=["etf_code", "date"], keep="last")
+            bars.drop_duplicates(subset=["etf_code", "date"], keep="last")
             .sort_values(["date", "etf_code"])
             .reset_index(drop=True)
         )
