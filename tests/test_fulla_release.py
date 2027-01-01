@@ -239,8 +239,13 @@ def test_workflows_guard_every_publication_and_share_writer_lock():
             if "actions/upload-artifact" in step.get("uses", ""):
                 assert step["with"]["path"].endswith("_report.json")
     history = Path(__file__).parents[1] / ".github/workflows/fulla-history.yml"
-    assert yaml.safe_load(history.read_text())["concurrency"]["group"] == groups["routine-data-update"]
-    assert groups["fulla-backfill"].replace(" && !inputs.checkpoint", "") == groups["routine-data-update"]
+    isolated = yaml.safe_load(history.read_text())["concurrency"]["group"]
+    assert groups["fulla-backfill"].replace(" && !inputs.checkpoint", "") == isolated
+    assert groups["routine-data-update"] == isolated.replace(
+        "inputs.dry_run &&", "inputs.dry_run && inputs.mode != 'all' &&"
+    )
+    # Checkpoint saves and three-mode qualification both need one stable writer baseline.
+    assert "inputs.dry_run && inputs.mode != 'all' && format(" in groups["routine-data-update"]
     assert "inputs.dry_run && !inputs.checkpoint" in groups["fulla-backfill"]
     assert "routine-data-lake-update" in groups["routine-data-update"]
 

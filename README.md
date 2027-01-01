@@ -119,6 +119,7 @@ qdata --root ./replay ingest goodwill stock_weekly --source snapshot --from-root
 生产入口 [routine-data-update.yml](.github/workflows/routine-data-update.yml) 从固定标签
 `routine-lake-v2-r6` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。
 更新生产版本前，先在主分支运行只读回放和补充源试采，再新增标签、同步修改工作流的标签和 SHA。
+日、周、月联合验收使用 `mode=all`、`verify_main=true` 和 `dry_run=true`。该任务与生产写入共用队列，保证三种模式核对同一份 `CURRENT`，全程不发布。单模式只读试采仍可并行。
 [采集范围与恢复规则](docs/fulla-coverage.md) 列出备用来源、样本限制、校验和补跑条件。
 
 - 工作日北京时间 19:17 更新 15 张主行情、4 张财务表和 54 张补充表（包括两张概念依赖表），次日 04:37 复核主任务。

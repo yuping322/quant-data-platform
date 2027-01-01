@@ -40,7 +40,9 @@ on:
         type: string
 
 concurrency:
-  group: ${{ inputs.dry_run && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
+  # Three-mode qualification checks the same CURRENT before each mode and again
+  # at the end. Reserve a stable baseline, even though it never writes to Drive.
+  group: ${{ inputs.dry_run && inputs.mode != 'all' && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
   queue: max
 
