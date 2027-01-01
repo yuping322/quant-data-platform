@@ -461,16 +461,16 @@ def test_bundle_faults_never_write_unverified_bytes(prepared, monkeypatch, probl
 
 def test_production_writers_queue_instead_of_replacing_pending_backfills():
     directory = Path(__file__).parents[1] / ".github/workflows"
-    writers = set()
+    participants = set()
     for path in directory.glob("*.yml"):
         group = yaml.safe_load(path.read_text()).get("concurrency", {})
         if "routine-data-lake-update" not in str(group):
             continue
-        writers.add(path.stem)
+        participants.add(path.stem)
         assert set(group) == {"group", "cancel-in-progress", "queue"}
         assert group["queue"] == "max" and group["cancel-in-progress"] is False
-    assert writers == {
-        "fulla-backfill", "fulla-history", "fulla-review", "fulla-recover",
+    assert participants == {
+        "fulla-baseline", "fulla-backfill", "fulla-history", "fulla-review", "fulla-recover",
         "prepare-fulla-v2", "routine-data-update",
     }
 

@@ -96,3 +96,22 @@ def test_disclosure_view_after_final_evidence_aggregate(tmp_path):
     checks.inspect_keys({"tables": {name: item}}, tmp_path, {name: {"all": {"path": name}}})
     assert item["evidence"]["rows"] == 2
     assert item["disclosure"] == {"invalid_report": 0, "invalid_publication": 0, "reversed": 1}
+
+
+def test_complete_coverage_audit_reserves_one_current_while_samples_stay_read_only():
+    from pathlib import Path
+
+    import yaml
+
+    path = Path(__file__).parents[1] / ".github/workflows/fulla-baseline.yml"
+    workflow = yaml.safe_load(path.read_text())
+    assert workflow["concurrency"] == {
+        "group": (
+            "${{ (inputs.history_tables || inputs.sample_daily_basic) && "
+            "'fulla-baseline' || 'routine-data-lake-update' }}"
+        ),
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    assert 'rclone cat "$LAKE/snapshots/CURRENT" | cmp - "$root/snapshots/CURRENT"' in path.read_text()

@@ -22,8 +22,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fulla-baseline
+  # The full audit must still describe CURRENT when its final readback finishes.
+  # Keep small, isolated samples independent from the publication queue.
+  group: ${{ (inputs.history_tables || inputs.sample_daily_basic) && 'fulla-baseline' || 'routine-data-lake-update' }}
   cancel-in-progress: false
+  queue: max
 jobs:
   audit:
     if: github.ref == 'refs/heads/main'

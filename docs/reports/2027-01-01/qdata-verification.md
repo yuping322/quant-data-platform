@@ -69,3 +69,12 @@
 [首轮份额历史回补](https://github.com/yuping322/quant-data-platform/actions/runs/53096092743)触及每个交易日 12 页的旧上限，未发布。[eddcfeb](https://github.com/yuping322/quant-data-platform/commit/eddcfeb) 将历史与例行统一为每页 1,000 行，最多请求 60 页，必须取得短页或空页才能结束。日期错位、重复键和未见结束页仍阻断写入。接口定义见 [Tushare 基金规模](https://tushare.pro/document/2?doc_id=207)。未取得公告日时用实际收录时间，不把重采当成历史当日已知。
 
 生产验收分为三步。先检查同一基线下日、周、月三种模式。随后固定已验收的提交，按真实调度跟踪连续 5 个交易日、周更及月更。最后从正式指针进行独立读回和覆盖核验。手动回放、预演与补历史均不计入自然调度。
+
+
+## 份额及历史清理复验
+
+[异常值清理](https://github.com/yuping322/quant-data-platform/actions/runs/53097432764)产生 `snap_20270101095434_cf4d2c0796`，行数保持 95,467,860。对有效收盘价所对应的非正开、高、低价，可转债在无成交量额且三价全零时置空 63 个字段，商品期货置空 7,716 个字段。2,923 条股东户数和 5 条分红缺可靠披露证据，保留原档及争议标记。
+
+[分页探针](https://github.com/yuping322/quant-data-platform/actions/runs/53116944886)确认 2026-09-30 一次交易日实际有 26,640 条基金规模记录，其中仅 2,235 条为沪深代码。[修复后核对](https://github.com/yuping322/quant-data-platform/actions/runs/53119572482)在 9 月 29、30 日保留 4,014 条场内份额、排除 24,412 条场外记录。场内代码只表示所在市场，消费端仍需按自己的 ETF 清单筛选。[原生抽查](https://github.com/yuping322/quant-data-platform/actions/runs/53120702393)有 24 个样本直接通过，不代表所有外部接口持续可用。
+
+[审计首次失败](https://github.com/yuping322/quant-data-platform/actions/runs/53112077480)由 DuckDB 查询未读完导致。[9d4a431](https://github.com/yuping322/quant-data-platform/commit/9d4a431)修复后[复查](https://github.com/yuping322/quant-data-platform/actions/runs/53119067852)已能生成汇总，但末次指针对比发现另一批写入已发布。全库审计改用生产互斥队列，保留最后的指针对比。按表抽查仍可独立执行。
