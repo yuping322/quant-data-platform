@@ -11,7 +11,7 @@ on:
         default: "all"
         type: string
       start_year:
-        description: "Start year (YYYY)"
+        description: "Start year (YYYY). For grouped windows keep 2015 and leave all other date inputs blank."
         required: true
         default: "2015"
         type: string
@@ -98,6 +98,17 @@ jobs:
     steps:
       - name: Start release budget
         run: echo "RELEASE_DEADLINE=$(( $(date +%s) + 345 * 60 ))" >> "$GITHUB_ENV"
+
+      - name: Validate grouped windows before downloading the lake
+        if: contains(inputs.tables, '@')
+        run: |
+          set -euo pipefail
+          if [[ "$START_YEAR" != 2015 || -n "$END_YEAR$FULLA_START_DATE$FULLA_END_DATE" ||
+                -n "$OPTION_RANGES$CHECKPOINT$CHECKPOINT_COMMIT$CHECKPOINT_PARTS" ||
+                "$REQUIRE_SH_SZ" == true || "$CONFIRMED_ONLY" == true || "$MAX_AUDIT_SYMBOLS" != 0 ]]; then
+            echo "::error::Grouped windows need only tables. Keep start_year=2015, leave other dates blank, and disable checkpoints and single-table options."
+            exit 2
+          fi
 
       - name: Reject checkpoints outside the standard budget
         if: inputs.transfer_heavy

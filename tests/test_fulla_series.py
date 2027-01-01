@@ -85,3 +85,43 @@ def test_held_window_stops_entire_series_before_publish(tmp_path, monkeypatch):
 def test_all_windows_prevalidated_before_fetch(tmp_path, selection):
     with pytest.raises(ValueError):
         bf.run_series(tmp_path, None, selection, DAY)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"START_YEAR": "2021"},
+        {"END_YEAR": "2026"},
+        {"FULLA_END_DATE": "2026-12-31"},
+        {"CONFIRMED_ONLY": "true"},
+        {"OPTION_RANGES": "2025"},
+        {"CHECKPOINT": "sample"},
+    ],
+)
+def test_group_options_are_checked_before_checkout_and_download(override):
+    import subprocess
+    from pathlib import Path
+
+    import yaml
+
+    path = Path(__file__).parents[1] / ".github/workflows/fulla-backfill.yml"
+    steps = yaml.safe_load(path.read_text())["jobs"]["backfill"]["steps"]
+    guard = next(s for s in steps if s.get("name", "").startswith("Validate grouped windows"))
+    assert guard["if"] == "contains(inputs.tables, '@')"
+    assert steps.index(guard) < next(i for i, s in enumerate(steps) if "uses" in s)
+    env = {
+        "START_YEAR": "2015",
+        "END_YEAR": "",
+        "FULLA_START_DATE": "",
+        "FULLA_END_DATE": "",
+        "OPTION_RANGES": "",
+        "CHECKPOINT": "",
+        "CHECKPOINT_COMMIT": "",
+        "CHECKPOINT_PARTS": "",
+        "REQUIRE_SH_SZ": "false",
+        "CONFIRMED_ONLY": "false",
+        "MAX_AUDIT_SYMBOLS": "0",
+    }
+    run = subprocess.run(["bash", "-c", guard["run"]], env={**env, **override}, capture_output=True)
+    assert run.returncode == (2 if override else 0)

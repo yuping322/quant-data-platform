@@ -124,7 +124,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ## 维护、证据与重试
 
-使用[历史回补工作流](../.github/workflows/fulla-backfill.yml)。先在临时副本检查 `dry_run=true` 的汇总，发布时仍要校验最新基线。操作名可作为单独的 `tables`，按顺序执行多个窗口时用 `;` 分隔，每段写成 `操作名@YYYY-MM-DD/YYYY-MM-DD`。一个阶段失败不切换生产指针。只读[历史抽查](../.github/workflows/fulla-baseline.yml)支持按月核实 `official_indices`、`option_iv_evidence` 及常规历史组。
+使用[历史回补工作流](../.github/workflows/fulla-backfill.yml)。先在临时副本检查 `dry_run=true` 的汇总，发布时仍要校验最新基线。操作名可作为单独的 `tables`，按顺序执行多个窗口时用 `;` 分隔，每段写成 `操作名@YYYY-MM-DD/YYYY-MM-DD`。组内自带日期，表单中的 `start_year` 保持默认 2015，其他日期、断点和单表选项留空或保持关闭。一个阶段失败不切换生产指针。只读[历史抽查](../.github/workflows/fulla-baseline.yml)支持按月核实 `official_indices`、`option_iv_evidence` 及常规历史组。
 
 | 操作 | 检查对象 | 核实与重跑 |
 |---|---|---|
@@ -163,7 +163,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ### 份额、净值与跨市场时间
 
-[基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，检查重复代码与日期。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。实采跨午夜时按该批最后一页完成的北京时间确定收录日。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
+[基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，逐日读取至结束页并检查重复代码与日期。场外 `.OF` 记录只计入排除数量。场内 `.SH`、`.SZ` 还需按具体 ETF 清单选取。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。实采跨午夜时按该批最后一页完成的北京时间确定收录日。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
 
 [美股收盘观测工作流](../.github/workflows/fulla-us-observations.yml)在北京时间周二至周六 07:10、08:40 和 15:30 采集 [SPY 收盘价](https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy)与 [VIX 收盘值](https://www.cboe.com/tradable_products/vix/vix_historical_data/)。若发行人仅落后一个美股交易日，要求腾讯 SPY.AM 未复权日线和新浪日线在连续两个交易日的开高低收一致，并用发行人前一日收盘价交叉核对。Cboe 迟一个交易日时早班标明 `pending_vix` 并暂停写入，末班或手动采集仍缺会报错。以实际请求和收到时间为准，计划时间不能证明已经收录。独立文件保存在私有库的 `observations/us`，不会切换行情快照。手动执行默认只读。纽约交易日历超出已核实年份时停止。
 
