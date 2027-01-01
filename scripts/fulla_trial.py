@@ -43,7 +43,7 @@ def sample_files(files, datasets, disclosures=None):
     plan = set(scope(datasets, disclosures))
     wanted = plan | {"stock_daily", "trading_calendar"}
     if plan.intersection(fulla_supplement.NEWS):
-        wanted.add("news_flash")  # read-only lookback for the shared Sina feed
+        wanted.update({"news_flash", "news_raw", "stock_news"})
     selected = {}
     for path in files:
         if not re.fullmatch(r"[a-z]\w*/[a-z]\w*(?:/[A-Za-z0-9][\w.-]*)?\.parquet", path):

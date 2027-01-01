@@ -23,6 +23,7 @@ from scripts.fulla_event_resolution import (
     daily_insider_trades,
     qualified_listings,
     replay_metrics,
+    seat_replay_proof,
     verified_replays,
 )
 from scripts.fulla_sessions import APIS
@@ -132,6 +133,7 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     taken = np.zeros(len(data), dtype=bool)
     changes: dict[str, set[int]] = {}
     legacy_matches = set()
+    seat_parts = []
     repeated_hits = np.zeros(len(data), dtype=bool)
     reposts = set()
     replays = set()
@@ -174,6 +176,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
             continue
         if name == "stock_info":
             old = qualified_listings(old, data)
+        if name == "dragon_tiger_detail":
+            seat_parts.append(old)
         if name in _EVENT_KEYS:
             original = old
             old = event_identity(name, old)
@@ -301,6 +305,8 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     # invalidates a provisional one-to-one match. Keep the original rows
     # immutable and save the complete replay for a future identity backfill.
     verified = legacy_matches - set(np.flatnonzero(repeated_hits))
+    if name == "dragon_tiger_detail" and changes.get("legacy_identity"):
+        verified |= seat_replay_proof(data, seat_parts, changes["legacy_identity"])
     if verified:
         changes["legacy_identity"] -= verified
         if not changes["legacy_identity"]:

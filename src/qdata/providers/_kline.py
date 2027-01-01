@@ -67,6 +67,9 @@ class KlineCooldown:
         self._next = 0.0
         self._lock = threading.Lock()
         self._wait_budget = 0
+        self._pair_recovery = False
+        self._pending_adjustment: object | None = None
+        self.waited_legs: list[str] = []
         self.waited = 0
         self.rejections = 0
         self.reason = ""
@@ -80,20 +83,34 @@ class KlineCooldown:
             if not self.waited:
                 self._wait_budget = seconds
 
+    def allow_paired_probe(self) -> None:
+        """Opt in for a dedicated probe with two dependent calls and a 600s total cap."""
+        with self._lock:
+            if not self.waited:
+                self._wait_budget = 360
+                self._pair_recovery = True
+
     def remaining(self) -> int:
         return max(0, math.ceil(self.until - time.monotonic()))
 
-    def wait_once(self) -> bool:
-        """Never shorten a server delay, retry a denial, or consume a second wait."""
+    def wait_once(self, pair: object | None = None) -> bool:
+        """Allow one pause per eligible leg, never shorten a delay or retry a denial."""
         with self._lock:
             seconds = self.remaining()
+            budget = self._wait_budget
+            # Only the linked HFQ call can resume after an interrupted raw request.
+            # A second rejection of the same leg cannot consume this allowance.
+            if pair is not None and self._pending_adjustment is pair and self.leg == "adjusted":
+                budget = min(360, 600 - self.waited)
             if (
                 self.reason not in {"rate_limited", "connection_closed"}
-                or not 0 < seconds <= self._wait_budget
+                or not 0 < seconds <= budget
             ):
                 return False
             self._wait_budget = 0
-            self.waited = seconds
+            self._pending_adjustment = pair if self._pair_recovery and self.leg == "raw" else None
+            self.waited_legs.append(self.leg)
+            self.waited += seconds
         time.sleep(seconds)
         # Another rejection can extend this deadline during the wait.
         return self.remaining() == 0

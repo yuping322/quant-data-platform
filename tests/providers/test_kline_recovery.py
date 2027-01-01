@@ -232,3 +232,63 @@ def test_injected_transport_cannot_turn_access_denial_into_data(clock):
     result = provider.fetch(ProviderRequest("etf_hist", ("510300.SH",), DAY, DAY))
     assert result.error and result.data.empty and provider.cooldown.reason == "access_denied"
     assert not clock
+
+
+@pytest.mark.parametrize("case", ["recover", "denied", "over_budget", "repeat", "one_only"])
+def test_paired_etf_probe_cannot_retry_raw_twice_or_shorten_deadlines(monkeypatch, clock, case):
+    registry, bindings, cooldown = public()
+    if case == "one_only":
+        cooldown.allow_one_wait(360)
+    else:
+        cooldown.allow_paired_probe()
+    legs = []
+
+    def get(url, params, **kwargs):
+        legs.append(params["fqt"])
+        if len(legs) == 1:
+            raise requests.ConnectionError("reset") from RemoteDisconnected()
+        if len(legs) == 3:
+            if case == "denied":
+                return reply(403)
+            return reply(429, retry="301" if case == "over_budget" else "300")
+        if len(legs) == 4 and case == "repeat":
+            return reply(429)
+        return reply(close="5" if params["fqt"] == "2" else "4")
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(registry.get("tencent.quote.etf_hist"), "fetch", tencent)
+    result = run(registry, bindings, ETF)
+    if case in {"recover", "repeat"}:
+        assert legs == ["0", "0", "2", "2"] and clock == [300, 5, 300]
+        assert result["cooldown_waited"] == 600 and result["waited_legs"] == ["raw", "adjusted"]
+    else:
+        assert legs == ["0", "0", "2"] and clock == [300, 5]
+    assert result["status"] == ("ok" if case == "recover" else "fallback")
+
+
+def test_adjustment_recovery_is_not_transferable_to_another_request(clock):
+    cooldown = _kline.KlineCooldown()
+    cooldown.allow_paired_probe()
+    pair = object()
+    assert cooldown.rejected(RemoteDisconnected(), "raw") and cooldown.wait_once(pair)
+    assert cooldown.rejected(RemoteDisconnected(), "adjusted")
+    assert not cooldown.wait_once(object())
+    assert not cooldown.wait_once()
+    assert clock == [300]
+
+
+def test_duplicate_hfq_close_cannot_fabricate_adjustment_factor(monkeypatch, clock):
+    registry, bindings, _ = public()
+
+    def get(url, params, **kwargs):
+        response = reply()
+        if params["fqt"] == "2":
+            payload = response.json()
+            payload["data"]["klines"].append("2026-12-31,4,5,5,3,200,80000")
+            response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(registry.get("tencent.quote.etf_hist"), "fetch", tencent)
+    result = run(registry, bindings, ETF)
+    assert result["status"] == "fallback" and result["actual_source"] == "tencent.quote.etf_hist"

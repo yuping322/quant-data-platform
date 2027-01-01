@@ -141,6 +141,52 @@ def replay_metrics(name):
     return [c for c in contract.field_names if c not in (*contract.storage_key, "_source")]
 
 
+def seat_replay_proof(data, parts, disputed):
+    """Verify full seat groups across shards and different historical key masks.
+
+    A complete archived seat can disambiguate a second row with no reason.
+    Every old and new observation must participate in one forced assignment.
+    The replay never changes a published key or appends an inferred row.
+    """
+    from scripts.fulla_seats import DETAIL, GROUP, MONEY, _forced_pairs
+
+    if not parts or not disputed or not set(GROUP + DETAIL) <= set(data):
+        return set()
+    fields = GROUP + DETAIL + MONEY
+    current = data.reindex(columns=fields).reset_index(drop=True)
+    old = pd.concat([p.reindex(columns=fields) for p in parts], ignore_index=True)
+    for rows in (current, old):
+        rows["date"] = parse_date_series(rows.date, errors="raise")
+        for key in ("broker", "symbol", "reason", "type"):
+            rows[key] = rows[key].astype("string").str.strip()
+    if old[GROUP].isna().any().any():
+        return set()
+    groups = pd.MultiIndex.from_frame(current[GROUP])
+    candidates = groups[sorted(disputed)]
+    current = current.loc[groups.isin(candidates)]
+    old = old.loc[pd.MultiIndex.from_frame(old[GROUP]).isin(candidates)]
+    if old.empty:
+        return set()
+    bad = current.duplicated(GROUP + DETAIL, keep=False) | current[GROUP + DETAIL].isna().any(axis=1)
+    bad |= current[MONEY].isin([np.inf, -np.inf]).any(axis=1)
+    pairs = old.assign(_old=old.index).merge(
+        current.assign(_new=current.index), on=GROUP, suffixes=("", "_new")
+    )
+    amounts = pairs[MONEY]
+    valid = amounts.notna().sum(axis=1).ge(2) & amounts.fillna(0).ne(0).any(axis=1)
+    for key in DETAIL + MONEY:
+        valid &= pairs[key].isna() | pairs[key].eq(pairs[key + "_new"]).fillna(False)
+    # If the replay adds a third amount it must reconcile with both observed sides.
+    full = pairs[[f"{k}_new" for k in MONEY]].notna().all(axis=1)
+    discrepancy = (pairs.buy_amount_new - pairs.sell_amount_new - pairs.net_amount_new).abs()
+    valid &= ~full | discrepancy.le(0.01)
+    matches = _forced_pairs(pairs.loc[valid, ["_old", "_new"]])
+    missing = old.loc[~old.index.isin(matches._old), GROUP]
+    unmatched = current.loc[bad | ~current.index.isin(matches._new), GROUP]
+    blocked = pd.MultiIndex.from_frame(pd.concat([missing, unmatched], ignore_index=True))
+    return set(current.index[~groups[current.index].isin(blocked)]) & disputed
+
+
 def verified_replays(name, data, old, current_keys, old_keys):
     """Prove one-to-one replays. Never infer an identity by order or partial amount alone."""
     if name not in REPLAY_GROUPS or not REPLAY_GROUPS[name].issubset(current_keys.names):
@@ -173,10 +219,18 @@ def verified_replays(name, data, old, current_keys, old_keys):
     metrics = replay_metrics(name)
     x, y = left.reindex(columns=metrics), right.reindex(columns=metrics)
     for col in metrics:
-        same &= (x[col].isna() & y[col].isna()) | x[col].eq(y[col]).fillna(False)
+        # A later quote can fill missing price bounds, but it may never
+        # contradict either bound or supply an absent volume/amount anchor.
+        if name == "repurchase" and col in ("price_low", "price_high"):
+            same &= y[col].isna() | x[col].eq(y[col]).fillna(False)
+        else:
+            same &= (x[col].isna() & y[col].isna()) | x[col].eq(y[col]).fillna(False)
     same &= ~x.isin([np.inf, -np.inf]).any(axis=1)
     if name == "repurchase":
         same &= x.repurchase_shares.gt(0) & x.repurchase_amount.gt(0)
+        bounds = x[["price_low", "price_high"]]
+        same &= (bounds.isna() | bounds.gt(0)).all(axis=1)
+        same &= bounds.isna().any(axis=1) | x.price_low.le(x.price_high)
     elif name == "dragon_tiger_detail":
         same &= x.notna().sum(axis=1).ge(2) & x.fillna(0).ne(0).any(axis=1)
     elif name == "shareholder_changes":

@@ -544,7 +544,12 @@ class EastMoneyMarketProvider(Provider):
         self._http_get = http_get
 
     def _get(
-        self, url: str, params: dict[str, Any] | None = None, *, referer: str | None = None
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        *,
+        referer: str | None = None,
+        pair: object | None = None,
     ) -> tuple[int, bytes]:
         leg = "adjusted" if params and params.get("fqt") in {"1", "2"} else "raw"
         if url == EM_KLINE_URL:
@@ -573,7 +578,7 @@ class EastMoneyMarketProvider(Provider):
                 return resp.status_code, resp.content
             except requests.RequestException as exc:
                 if url == EM_KLINE_URL and self.cooldown.rejected(exc, leg):
-                    if attempt < 2 and self.cooldown.wait_once():
+                    if attempt < 2 and self.cooldown.wait_once(pair):
                         # Resume only the rejected call. In particular an HFQ
                         # leg never triggers a second raw ETF download.
                         self.cooldown.acquire()
@@ -626,7 +631,8 @@ class EastMoneyMarketProvider(Provider):
                 "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
             }
             try:
-                status, content = self._get(EM_KLINE_URL, params)
+                pair = object() if not is_index and adjust == "raw_with_adj_factor" else None
+                status, content = self._get(EM_KLINE_URL, params, pair=pair)
                 last_status = status
                 payload = json.loads(content.decode("utf-8", errors="ignore"))
                 parsed = parse_eastmoney_kline_payload(payload, canonical, id_col=id_col, source_id=source_id)
@@ -634,14 +640,16 @@ class EastMoneyMarketProvider(Provider):
                     hfq_map: dict[date, float] = {}
                     if adjust == "raw_with_adj_factor":
                         hfq_params = {**params, "fqt": "2"}
-                        _, hfq_content = self._get(EM_KLINE_URL, hfq_params)
+                        _, hfq_content = self._get(EM_KLINE_URL, hfq_params, pair=pair)
                         hfq_payload = json.loads(hfq_content.decode("utf-8", errors="ignore"))
-                        hfq_map = {
-                            r["date"]: r["close"]
-                            for r in parse_eastmoney_kline_payload(
-                                hfq_payload, canonical, id_col=id_col, source_id=source_id
-                            )
-                        }
+                        adjusted = parse_eastmoney_kline_payload(
+                            hfq_payload, canonical, id_col=id_col, source_id=source_id
+                        )
+                        hfq_map = {r["date"]: r["close"] for r in adjusted}
+                        if len(hfq_map) != len(adjusted) or any(
+                            not math.isfinite(value) or value <= 0 for value in hfq_map.values()
+                        ):
+                            raise ValueError("Invalid or duplicate adjusted ETF close")
                     for r in parsed:
                         hc = hfq_map.get(r["date"])
                         if (

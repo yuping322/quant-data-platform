@@ -72,6 +72,7 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
             rejected_leg=clock.leg,
             cooldown_remaining=clock.remaining(),
             cooldown_waited=clock.waited,
+            waited_legs=list(clock.waited_legs),
             new_rejections=clock.rejections - before,
         )
     if response.error:
@@ -134,7 +135,8 @@ def main() -> int:
     parser.add_argument(
         "--wait-for-cooldown",
         action="store_true",
-        help="Allow one public K-line request to resume after a cooldown of at most 360 seconds.",
+        help="Allow one cooldown (360s max). The dedicated K-line probe may resume both "
+        "legs of one ETF request within 600s total.",
     )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -150,7 +152,10 @@ def main() -> int:
             clock = getattr(registry.get("eastmoney.kline.etf_hist"), "cooldown", None)
             if not isinstance(clock, KlineCooldown):
                 raise SystemExit("Missing shared public price request clock")
-            clock.allow_one_wait(360)
+            if args.source == "eastmoney-kline":
+                clock.allow_paired_probe()
+            else:
+                clock.allow_one_wait(360)
     if args.source == "eastmoney-kline":
         bindings = tuple(b for b in bindings if b.endpoint in ("push2his_kline", "stock_zh_a_hist"))
         if len(bindings) != 3:

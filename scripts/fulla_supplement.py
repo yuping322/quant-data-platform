@@ -292,13 +292,16 @@ class Refresh:
     def inputs(self, name):
         if name in NEWS:
             from scripts.fulla_news import fetch_news, news_lookback
+            from scripts.fulla_news_resolution import reconcile_news
 
             if self.news is None and not self.news_failed:
                 try:
                     self.news_days = news_lookback(self.source, self.observed)
-                    self.news = fetch_news(self.observed, days=self.news_days)
+                    batch = fetch_news(self.observed, days=self.news_days)
                 except Exception:
                     self.news_failed = True
+                else:
+                    self.news = reconcile_news(self.source, batch)
             if self.news_failed:
                 if name in ("news_raw", "news_sources"):
                     self.fallbacks[name] = "sina_unavailable"
@@ -1103,6 +1106,10 @@ def update(
                 frame, origin = fetch.inputs(name)
             frame = through_session(name, frame, end, observed=observed)
             report = append(source, name, frame, origin)
+            if name in NEWS and frame.attrs.get("news_evidence"):
+                report["news_evidence"] = frame.attrs["news_evidence"]
+                if frame.empty and not frame.attrs.get("future_excluded") and files_for(source, name):
+                    report.update(state="cached", scope="已核实原稿及独立留存的后续观测")
             if name == "performance_express" and frame.empty and frame.attrs.get("verified_prior"):
                 report.update(state="checked", verified_prior=frame.attrs["verified_prior"], window_rows=0)
             if name == "etf_option_iv_surface" and frame.attrs.get("evidence_sha256"):
