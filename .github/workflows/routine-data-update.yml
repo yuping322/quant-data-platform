@@ -65,11 +65,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/routine-lake-v2-r6
+          ref: refs/tags/routine-lake-v2-r7
           persist-credentials: false
       - name: Verify decision code matches the writer
         env:
-          EXPECTED_SHA: 8252c994c76709a5e6a173583da01eaccab73ec1
+          EXPECTED_SHA: be24b9963339324a18e3573a706098b4bd0ad8bf
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - uses: actions/setup-python@v6
         with:
@@ -146,14 +146,14 @@ jobs:
         if: ${{ !inputs.verify_main }}
         uses: actions/checkout@v5
         with:
-          ref: refs/tags/routine-lake-v2-r6
+          ref: refs/tags/routine-lake-v2-r7
           persist-credentials: false
 
       - name: Log checked-out release
         if: ${{ !inputs.verify_main }}
         env:
-          RESOLVED_REF: routine-lake-v2-r6
-          EXPECTED_SHA: 8252c994c76709a5e6a173583da01eaccab73ec1
+          RESOLVED_REF: routine-lake-v2-r7
+          EXPECTED_SHA: be24b9963339324a18e3573a706098b4bd0ad8bf
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           SHA="$(git rev-parse --short HEAD)"
@@ -266,7 +266,7 @@ jobs:
           echo "mode=${MODE:-daily}" >> "$GITHUB_OUTPUT"
 
       - name: Build and validate portable FullA snapshot
-        timeout-minutes: 150
+        timeout-minutes: 145
         env:
           REQUEST_DATE: ${{ inputs.date }}
           CANDIDATE: ${{ inputs.candidate }}
@@ -391,6 +391,31 @@ jobs:
       - name: Check individual sources for retry
         if: success() && !inputs.date && !inputs.candidate && inputs.mode != 'all'
         run: python -m scripts.fulla_status --check "$REPORT_JSON"
+
+      - name: Retain scheduled production evidence for this writer
+        if: success() && github.event_name == 'schedule' && steps.publish.outcome == 'success'
+        timeout-minutes: 6
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/evidence-rclone.conf"
+          trap 'if [[ -f "$RCLONE_CONFIG" ]]; then unlink "$RCLONE_CONFIG"; fi' EXIT
+          printf '%s\n' "$RCLONE_CONF" > "$RCLONE_CONFIG"
+          unset RCLONE_CONF
+          export WRITER_COMMIT
+          WRITER_COMMIT=$(git rev-parse HEAD)
+          archive="$GDRIVE_LAKE_PATH/routine-evidence/$RUN_REF"
+          local_dir="$RUNNER_TEMP/routine-evidence"
+          mkdir -p "$local_dir"
+          rclone mkdir "$archive"
+          rclone copy "$archive" "$local_dir" --include '*.json' --retries 3
+          rclone cat "$GDRIVE_LAKE_PATH/snapshots/CURRENT" | cmp - "$LOCAL_LAKE_DIR/snapshots/CURRENT"
+          python -m scripts.fulla_stability
+          name="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          rclone copyto "$local_dir/$name" "$archive/$name" --immutable --checksum --retries 3
+          rclone cat "$archive/$name" | cmp - "$local_dir/$name"
 
       - name: Open or update failure alert issue
         if: failure() && !inputs.dry_run && !inputs.verify_main

@@ -120,8 +120,8 @@ def test_verified_release_is_the_default_for_all_events():
     ref = release["with"]["ref"]
     env = next(s["env"] for s in steps if s.get("name") == "Log checked-out release")
     assert ref == "refs/tags/" + env["RESOLVED_REF"]
-    assert env["RESOLVED_REF"] == "routine-lake-v2-r6"
-    assert env["EXPECTED_SHA"] == "8252c994c76709a5e6a173583da01eaccab73ec1"
+    assert env["RESOLVED_REF"] == "routine-lake-v2-r7"
+    assert env["EXPECTED_SHA"] == "be24b9963339324a18e3573a706098b4bd0ad8bf"
     decision = yaml.safe_load(WORKFLOW.read_text())["jobs"]["decide"]["steps"]
     assert decision[0]["with"]["ref"] == ref
     assert decision[1]["env"]["EXPECTED_SHA"] == env["EXPECTED_SHA"]
@@ -222,3 +222,19 @@ def test_private_review_payloads_and_incremental_checkpoints():
     assert not yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]["with-sources"].get(
         "continue-on-error"
     )
+
+
+def test_scheduled_proof_only_after_verified_publish_with_scoped_credentials():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["update-lake"]["steps"]
+    proof = next(s for s in steps if "scripts.fulla_stability" in s.get("run", ""))
+    assert proof["if"] == "success() && github.event_name == 'schedule' && steps.publish.outcome == 'success'"
+    names = [s.get("name") for s in steps]
+    assert names.index("Check individual sources for retry") < steps.index(proof)
+    assert names.index("Remove private Drive configuration") < names.index("Publish run summary")
+    code = proof["run"]
+    assert "trap " in code and 'unlink "$RCLONE_CONFIG"' in code
+    assert code.index("unset RCLONE_CONF") < code.index("rclone mkdir")
+    assert 'WRITER_COMMIT=$(git rev-parse HEAD)' in code
+    assert '/routine-evidence/$RUN_REF' in code
+    assert code.index("snapshots/CURRENT") < code.index("scripts.fulla_stability") < code.index("--immutable")
+    assert 'rclone cat "$archive/$name" | cmp - "$local_dir/$name"' in code

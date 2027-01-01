@@ -117,7 +117,7 @@ qdata --root ./replay ingest goodwill stock_weekly --source snapshot --from-root
 ### GitHub FullA 例行
 
 生产入口 [routine-data-update.yml](.github/workflows/routine-data-update.yml) 从固定标签
-`routine-lake-v2-r6` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。
+`routine-lake-v2-r7` 检出并核对提交 SHA，在临时目录执行 `python -m scripts.fulla_cycle`。自然调度在发布和来源检查均通过后，再核对正式指针并将验证记录写入私有库 `routine-evidence/<发布标签>/`，上传后逐字节读回。按同一提交统计五个连续新增行情的交易日、周更和月更。手动回放、重复日期及跳过运行不增加日更天数。
 更新生产版本前，先在主分支运行只读回放和补充源试采，再新增标签、同步修改工作流的标签和 SHA。
 日、周、月联合验收使用 `mode=all`、`verify_main=true` 和 `dry_run=true`。该任务与生产写入共用队列，保证三种模式核对同一份 `CURRENT`，全程不发布。单模式只读试采仍可并行。
 [采集范围与恢复规则](docs/fulla-coverage.md) 列出备用来源、样本限制、校验和补跑条件。
