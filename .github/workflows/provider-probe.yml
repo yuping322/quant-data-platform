@@ -6,7 +6,7 @@ on:
         description: "Provider group"
         type: choice
         default: tushare
-        options: [tushare, free, eastmoney-kline]
+        options: [tushare, free, eastmoney-kline, eastmoney-stock]
       session:
         description: "Completed trading day (YYYY-MM-DD)"
         required: true
@@ -32,10 +32,10 @@ jobs:
           cache: pip
       - if: inputs.source == 'tushare'
         run: python -m pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
-      - if: inputs.source == 'free' || inputs.source == 'eastmoney-kline'
+      - if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock'
         run: python -m pip install -q -e '.[akshare]'
       - name: Check public responses without credentials
-        if: inputs.source == 'free' || inputs.source == 'eastmoney-kline'
+        if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock'
         env:
           SOURCE: ${{ inputs.source }}
           SESSION: ${{ inputs.session }}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import time
 from dataclasses import replace
 from datetime import date, timedelta
@@ -25,8 +26,11 @@ from qdata.providers import (
     register_tushare_provider,
 )
 from qdata.providers._kline import ROUTES, KlineCooldown
+from qdata.providers.akshare_market import AkShareMarketProvider
 from qdata.quality import contract_gate, dataset_gate
 from qdata.time_utils import parse_date_series
+
+STOCK_ROUTE = "akshare.eastmoney.stock_zh_a_hist"
 
 
 def sample(binding: ProviderBinding, session: date, announcement: date) -> ProviderRequest:
@@ -222,7 +226,7 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("tushare", "free", "eastmoney-kline"))
+    parser.add_argument("source", choices=("tushare", "free", "eastmoney-kline", "eastmoney-stock"))
     parser.add_argument("session", type=date.fromisoformat)
     parser.add_argument("announcement", type=date.fromisoformat)
     parser.add_argument(
@@ -230,7 +234,8 @@ def main() -> int:
         action="store_true",
         help="Allow one cooldown (360s max). The dedicated K-line probe may resume both "
         "legs of one ETF request within 600s total. Public probes can wait out a closed connection "
-        "before the next K-line route (up to 300s each).",
+        "before the next K-line route (up to 300s each) and space the stock SDK call "
+        "at least 300s after a successful direct K-line request.",
     )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -241,10 +246,19 @@ def main() -> int:
             registry
         )
     else:
-        bindings = register_free_providers(registry)
+        if args.source == "eastmoney-stock":
+            # Use the normal price gates with only the requested provider registered.
+            # In particular a rejected SDK call must not query any alternate host.
+            stock = AkShareMarketProvider()
+            bindings = tuple(b for b in stock.capabilities() if b.source_id == STOCK_ROUTE)
+            if len(bindings) != 1:
+                raise SystemExit("Missing AkShare stock binding")
+            registry.register(STOCK_ROUTE, stock)
+        else:
+            bindings = register_free_providers(registry)
         if args.wait_for_cooldown:
             # All K-line adapters share this single per-probe budget.
-            clock = getattr(registry.get("eastmoney.kline.etf_hist"), "cooldown", None)
+            clock = getattr(registry.get(STOCK_ROUTE), "cooldown", None)
             if not isinstance(clock, KlineCooldown):
                 raise SystemExit("Missing shared public price request clock")
             probe_clock = clock
@@ -257,6 +271,7 @@ def main() -> int:
         if len(bindings) != 3:
             raise SystemExit("Missing EastMoney market bindings")
     failed = fallbacks = 0
+    stock_ready = 0.0
     for index, binding in enumerate(bindings):
         if index and args.source != "tushare":
             time.sleep(2)
@@ -269,13 +284,25 @@ def main() -> int:
             if 0 < remaining <= 300:
                 pause = remaining
                 time.sleep(pause)
+        # The SDK targets the same push2his host as the ETF and index. Account
+        # for time already spent on other feeds without resetting the shared
+        # rejection deadline or consuming a recovery attempt.
+        spacing = 0
+        if binding.source_id == STOCK_ROUTE and probe_clock and stock_ready and not probe_clock.remaining():
+            spacing = max(0, math.ceil(stock_ready - time.monotonic()))
+            if spacing:
+                time.sleep(spacing)
         request = sample(binding, args.session, args.announcement)
         try:
             result = check(registry, binding, request)
         except Exception:
             result = {"status": "exception"}
+        if probe_clock and binding.endpoint == "push2his_kline" and result["status"] == "ok":
+            stock_ready = time.monotonic() + 300
         if pause:
             result["prior_route_wait"] = pause
+        if spacing:
+            result["sdk_spacing_wait"] = spacing
         fallbacks += int(result["status"] == "fallback")
         failed += int(result["status"] not in ("ok", "fallback"))
         print(
