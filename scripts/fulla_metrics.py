@@ -323,6 +323,63 @@ def _replace(table, field, values, dtype):
     return table.set_column(table.column_names.index(field), field, column)
 
 
+def _derived_units(source, pending, name, prices):
+    """Resolve each view from staged, unit-verified parents in the same transaction."""
+    from scripts.fulla_views import block_summary
+
+    staged = {path: target for target, path in pending}
+    spot = name == "market_spot"
+    parent = "stock_valuation" if spot else "block_trade"
+    paths = [str(staged.get(path, path)) for path in files_for(source, parent)]
+    required = {"turnover_ratio"} if spot else {"price", "amount"}
+
+    @lru_cache(maxsize=1)
+    def annual(year):
+        if not paths:
+            return pd.DataFrame()
+        with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+            table = db.read_parquet(paths, union_by_name=True, hive_partitioning=False)
+            if not {"date", "symbol", "_unit_version", *required} <= set(table.columns):
+                return pd.DataFrame()
+            cols = ", ".join(sorted(required))
+            rows = (
+                table.filter(f"year(date::date) = {int(year)}")
+                .project(f"date::date AS day, symbol, _unit_version, {cols}")
+                .df()
+                .rename(columns={"day": "date"})
+            )
+        verified = rows._unit_version.eq(UNIT_VERSION).fillna(False)
+        if spot:
+            unique = ~rows.duplicated(["symbol", "date"], keep=False)
+            clean = rows.loc[verified & unique].set_index(["symbol", "date"])
+            return clean.turnover_ratio.to_frame("turnover_rate")
+        # Never sum a subset of a day's trades, even if a subset would match.
+        valid = verified & rows.amount.gt(0) & rows.price.gt(0) & rows.symbol.notna()
+        trades = rows.loc[valid.groupby(rows.date).transform("all")].copy()
+        if trades.empty:
+            return pd.DataFrame()
+        bars = trades[["symbol", "date"]].drop_duplicates().copy()
+        bars["close"] = prices(bars, bars.date, bars.date.notna(), "close")
+        return block_summary(trades, bars).set_index("date")
+
+    def resolve(frame, dates, todo, fields):
+        scale = pd.Series(np.nan, index=frame.index)
+        reason = pd.Series("missing_verified_parent", index=frame.index[todo])
+        for year, days in dates.loc[todo].groupby(dates.dt.year):
+            parent_rows = annual(year)
+            if parent_rows.empty:
+                continue
+            rows = frame.loc[days.index]
+            keys = pd.MultiIndex.from_arrays([rows.symbol, days]) if spot else days
+            reference = parent_rows.reindex(keys)
+            values, failures = _scale(rows, reference, fields, 0.01 if spot else 1e4)
+            scale.loc[days.index] = values
+            reason.loc[days.index] = failures
+        return scale, reason, pd.Series(parent, index=reason.index)
+
+    return resolve
+
+
 def enrich_history(source: Path, start, stop, client=None):
     """Enrich from actual dated references, preserving all rows and unrelated columns."""
     if start > stop:
@@ -339,10 +396,19 @@ def enrich_history(source: Path, start, stop, client=None):
     reports = []
     with TemporaryDirectory(dir=source, prefix=".metrics-") as work:
         pending: list[tuple[Path, Path]] = []
-        for name in ("stock_daily", "stock_valuation", "block_trade", "north_money"):
+        for name in (
+            "stock_daily",
+            "stock_valuation",
+            "block_trade",
+            "north_money",
+            "market_spot",
+            "block_deal_summary",
+        ):
             paths = files_for(source, name)
             if not paths:
                 continue
+            derived = name in {"market_spot", "block_deal_summary"}
+            resolve_view = _derived_units(source, pending, name, prices) if derived else None
             info = _metadata(source, name)
             info.update(
                 maintenance="metrics",
@@ -398,15 +464,20 @@ def enrich_history(source: Path, start, stop, client=None):
                     "stock_daily": [],
                     "stock_valuation": ["turnover_ratio"],
                     "block_trade": ["amount", "volume"],
+                    "market_spot": ["turnover_rate"],
+                    "block_deal_summary": ["total_amount", "premium_amount", "discount_amount"],
                     "north_money": [c for c in data if c.endswith("net_inflow")],
                 }[name]
                 fields = [key for key in fields if key in data]
                 if fields:
                     versions = data.reindex(columns=["_unit_version"])["_unit_version"].astype("string")
                     todo = included & versions.isna() & data[fields].notna().any(axis=1)
-                    scale, reasons, evidence = _resolve(
-                        name, data, dates, todo, fields, basics, window, prices, client
-                    )
+                    if resolve_view is not None:
+                        scale, reasons, evidence = resolve_view(data, dates, todo, fields)
+                    else:
+                        scale, reasons, evidence = _resolve(
+                            name, data, dates, todo, fields, basics, window, prices, client
+                        )
                     verified = scale.notna()
                     convert = verified & scale.ne(1.0)
                     info["converted_rows"] += int(convert.sum())

@@ -103,3 +103,58 @@ def test_normalize_block_and_connect():
     assert trade.close == 10 and trade.premium_rate == pytest.approx(-10)
     flow = fulla_sessions.transform("north_money", pd.DataFrame({"north_money": [-1.5]}), str(DAY), None)
     assert flow.net_inflow.item() == -1500000
+
+
+def test_derived_units_use_staged_verified_parents_without_mixing_scales(tmp_path):
+    _file(tmp_path, "daily_basic", symbol=["A", "B"], turnover_rate=[0.05, 0.1])
+    _file(tmp_path, "stock_valuation", symbol=["A", "B"], turnover_ratio=[5.0, 1.0])
+    _file(tmp_path, "stock_daily", symbol=["A"], close=[5.0])
+    _file(tmp_path, "market_spot", symbol=["A", "B", "C"], turnover_rate=[5.0, 1.0, 3.0])
+    _file(tmp_path, "block_trade", symbol=["A"], price=[6.0], volume=[10], amount=[60.0])
+    _file(
+        tmp_path,
+        "block_deal_summary",
+        total_amount=[60.0],
+        premium_amount=[60.0],
+        discount_amount=[0.0],
+        premium_ratio=[1.0],
+    )
+
+    def reference(api, **kwargs):
+        assert api == "block_trade"
+        return pd.DataFrame({"ts_code": ["A"], "trade_date": RAW, "vol": 10, "amount": 60, "price": 6.0})
+
+    client = SimpleNamespace(pages=reference)
+    report = {r["table"]: r for r in fulla_metrics.enrich_history(tmp_path, DAY, DAY, client)}
+    assert report["market_spot"]["converted_rows"] == 1
+    assert report["market_spot"]["unverified_unit_rows"] == 2
+    assert report["block_deal_summary"]["converted_rows"] == 1
+    assert read(tmp_path, "market_spot").turnover_rate.tolist() == [0.05, 1.0, 3.0]
+    summary = read(tmp_path, "block_deal_summary").iloc[0]
+    assert summary.total_amount == summary.premium_amount == 600000
+    assert summary.premium_ratio == 1
+    assert all(not r["replaced_files"] for r in fulla_metrics.enrich_history(tmp_path, DAY, DAY, client))
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_summary_never_rescales_partial_or_mixed_trades(tmp_path, incomplete):
+    _file(tmp_path, "stock_daily", symbol=["A"], close=[5.0])
+    unit = fulla_sessions.UNIT_VERSION
+    _file(
+        tmp_path,
+        "block_trade",
+        symbol=["A", "A"],
+        price=[6.0, 4.0],
+        amount=[60000.0, 40000.0],
+        _unit_version=[unit, None if incomplete else unit],
+    )
+    path = _file(
+        tmp_path,
+        "block_deal_summary",
+        total_amount=[6.0 if incomplete else 10.0],
+        premium_amount=[6.0 if incomplete else 60000.0],
+    )
+    original = path.read_bytes()
+    report = fulla_metrics.enrich_history(tmp_path, DAY, DAY)[-1]
+    assert report["unverified_unit_rows"] == 1
+    assert path.read_bytes() == original
