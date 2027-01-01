@@ -230,3 +230,30 @@ def test_monthly_update_and_point_in_time_read(tmp_path, name, monkeypatch):
     field = "winner_rate" if name == CHIP else "pledge_ratio"
     assert visible[field].item() == (12.0 if name == CHIP else 0.1)
     assert path.read_bytes() == original and (tmp_path / result["review_file"]).exists()
+
+
+def test_trial_counts_cost_failures_without_exposing_quotes(tmp_path):
+    source = tmp_path / "market_data"
+    raw, fresh, report = _fixture(source, CHIP)
+    (path,) = lake.files_for(source, CHIP)
+    old = pd.read_parquet(path)
+    old.assign(his_low=-5.432, cost_15pct=11.5, cost_50pct=11.1).to_parquet(path, index=False)
+    result = revisions.verify_market_changes(_fetch(lambda *a, **kw: raw), source, CHIP, fresh, report)
+    assert result["state"] == "conflict" and "confirmed_observations" not in result
+    checks = result["market_checks"]
+    assert checks["requests"] == 0 and checks["stage"] == "values"
+    assert checks["published_invalid"] == {"low_nonpositive": 1, "inverted_quantiles": 1}
+    assert "incoming_invalid" not in checks
+    assert "600001.SH" not in str(checks) and "5.432" not in str(checks)
+
+
+def test_mixed_archive_dates_and_physical_key_padding_match_conflict_scan(tmp_path):
+    source = tmp_path / "market_data"
+    raw, fresh, report = _fixture(source, CHIP)
+    (path,) = lake.files_for(source, CHIP)
+    old = pd.read_parquet(path)
+    old.assign(symbol="600001.SH ", date="2025-01-02").to_parquet(path, index=False)
+    old.assign(date=date(2024, 12, 31)).to_parquet(path.with_name("older.parquet"), index=False)
+    result = revisions.verify_market_changes(_fetch(lambda *a, **kw: raw), source, CHIP, fresh, report)
+    versions.accept_observation_version(source, CHIP, result)
+    assert result["state"] == "checked" and result["market_checks"]["incoming"] == 1

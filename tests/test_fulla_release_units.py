@@ -272,3 +272,26 @@ def test_release_unit_sample_isolated_from_unrelated_shards(tmp_path):
     files = [*selected, "event/repurchase/2025.parquet", "eod/daily_basic.parquet"]
     assert plan(["release_units"], DAY, DAY, files) == {"release_units": selected}
     assert run_maintenance(tmp_path, "release_units", DAY, DAY) == []
+
+
+def test_one_float_step_does_not_discard_whole_share_holders(tmp_path):
+    import math
+
+    client = Client()
+    upper = math.nextafter(100000.0, math.inf)
+    lower = math.nextafter(50000.0, 0.0)
+    client.release["float_share"] = [upper, lower]
+    _file(tmp_path, RELEASE, [_release()])
+    result = units.run(tmp_path, DAY, DAY, client)[0]
+    assert result["complete"] and result["converted_rows"] == 1
+    outside = math.nextafter(upper, math.inf)
+    assert units.share_count(outside) == outside
+    assert units.share_count(1.5) == 1.5
+
+
+def test_unrecognized_providers_dont_count_as_complete_or_print_source(tmp_path):
+    _file(tmp_path, RELEASE, [_release(_source="private-source")])
+    result = units.run(tmp_path, DAY, DAY, Client())[0]
+    assert not result["complete"] and result["converted_rows"] == 0
+    assert result["unmatched_source_counts"] == {"other": 1}
+    assert "private-source" not in str(result)

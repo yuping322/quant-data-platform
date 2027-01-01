@@ -563,11 +563,14 @@ class Refresh:
             keys = ["symbol", "release_date"]
             if data[keys].isna().any().any():
                 raise ValueError("missing release key")
-            shares = pd.to_numeric(data.float_share, errors="coerce")
+            from scripts.fulla_release_units import share_count
+
+            shares = pd.to_numeric(data.float_share, errors="coerce").map(share_count)
             ratio = pd.to_numeric(data.float_ratio, errors="coerce")
             invalid = {
                 "missing_shares": shares.isna(),
                 "nonpositive_shares": shares.le(0),
+                "unsafe_integer": shares.ge(2**53),
                 "fractional_shares": shares.gt(0) & shares.mod(1).ne(0),
                 "invalid_ratio": data.float_ratio.notna() & ~ratio.between(0, 100),
                 "duplicate_holders": data.duplicated(keep=False),

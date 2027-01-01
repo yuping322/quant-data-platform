@@ -194,6 +194,7 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "previously_converted",
                                 "unverified_unit_rows",
                                 "unit_unverified_reasons",
+                                "unmatched_source_counts",
                                 "remaining_null",
                                 "recomputed_keys",
                                 "conflicting_rows_held",

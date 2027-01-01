@@ -54,6 +54,17 @@ def _num(value):
     return number
 
 
+def share_count(value):
+    """Allow one adjacent binary64 value at an integer, never a fractional entitlement."""
+    if pd.isna(value):
+        return value
+    number = float(value)
+    if not math.isfinite(number) or number < 1 or number >= 2**53:
+        return value
+    nearest = float(round(number))
+    return nearest if math.nextafter(nearest, number) == number else value
+
+
 def _text(value):
     if pd.isna(value) or not str(value).strip() or str(value).strip() in {"-", "--"}:
         raise _Hold("missing_identity")
@@ -92,7 +103,7 @@ def _signature(name, records):
             amount, ratio = _num(row.get("float_share")), _num(row.get("float_ratio"))
             if amount <= 0 or not 0 <= ratio <= 100:
                 raise _Hold("invalid_release")
-            item = (*identity, amount, ratio)
+            item = (*identity, _num(share_count(amount)), ratio)
         if identity in identities:
             raise _Hold("repeated_component")
         identities.add(identity)
@@ -424,7 +435,19 @@ def run(source, start, stop, client):
                 current_rows=reasons.pop("current", 0),
                 previously_converted=reasons.pop("previously_converted", 0),
             )
-            stats.update(unverified_unit_rows=sum(reasons.values()), unit_unverified_reasons=dict(reasons))
+            # Report fixed provider categories only, never arbitrary source labels.
+            known = {"tushare", "tushare_pro", "akshare", "eastmoney", "em"}
+            labels = Counter()
+            for pos, reason in results.items():
+                if reason == "unverified_source":
+                    label = str(rows[pos]["_source"]).lower()
+                    labels[label if label in known else "other"] += 1
+            stats.update(
+                unverified_unit_rows=sum(reasons.values()),
+                unit_unverified_reasons=dict(reasons),
+                unmatched_source_counts=dict(labels),
+                complete=not reasons,
+            )
             if reasons:
                 review = pd.DataFrame(
                     [

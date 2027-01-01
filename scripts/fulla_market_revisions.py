@@ -4,6 +4,8 @@ import re
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_datetime_series
@@ -62,15 +64,26 @@ def _canonical(name, frame, *, group=False):
     return rows
 
 
+def _chip_issues(rows):
+    """Give the trial aggregate failure counts without leaking a symbol, date or quote."""
+    tests = {
+        "missing": rows[_CHANGES].isna().any(axis=1),
+        "low_nonpositive": rows.his_low.le(0),
+        "high_nonpositive": rows.his_high.le(0),
+        "cost_nonpositive": rows[_COSTS[1:-1]].le(0).any(axis=1),
+        "cost_below_low": rows.cost_5pct.lt(rows.his_low),
+        "cost_above_high": rows.cost_95pct.gt(rows.his_high),
+        "inverted_quantiles": rows[_COSTS[1:-1]].diff(axis=1).lt(0).any(axis=1),
+        "average_below_low": rows.weight_avg.lt(rows.his_low),
+        "average_above_high": rows.weight_avg.gt(rows.his_high),
+        "winner_rate_outside_percent": ~rows.winner_rate.between(0, 100),
+    }
+    return {label: int(mask.sum()) for label, mask in tests.items() if mask.any()}
+
+
 def _validate_values(name, rows):
     if name == _CHIP:
-        if (
-            rows[_CHANGES].isna().any().any()
-            or not rows.his_low.gt(0).all()
-            or rows[_COSTS].diff(axis=1).lt(0).any().any()
-            or not rows.weight_avg.between(rows.his_low, rows.his_high).all()
-            or not rows.winner_rate.between(0, 100).all()
-        ):
+        if _chip_issues(rows):
             raise ValueError("Invalid cost distribution")
         return
     if (
@@ -118,8 +131,29 @@ def validate_market_observations(name, rows):
     _differences(name, _canonical(name, prior), _canonical(name, rows[[*keys, *fields]]))
 
 
+def _archive(source, name, requested):
+    """Project only the contract columns, with the same date predicate as the conflict scan."""
+    parts = []
+    for path in files_for(source, name):
+        filters = [("symbol", "in", requested.symbol.unique().tolist())]
+        columns = None
+        if name == _CHIP:
+            schema = pq.read_schema(path)
+            columns = ["symbol", "date", *_CHANGES]
+            filters = None
+            if pa.types.is_date(schema.field("date").type):
+                filters = [("date", ">=", requested.date.min()), ("date", "<=", requested.date.max())]
+        part = pd.read_parquet(path, columns=columns, filters=filters)
+        if not part.empty:
+            part = part.loc[part.symbol.astype("string").str.strip().isin(requested.symbol)]
+            if not part.empty:
+                parts.append(part)
+    return pd.concat(parts, ignore_index=True)
+
+
 def _groups(name, frame, day, requested):
-    selected = frame.loc[frame.symbol.isin(requested.symbol)].copy()
+    selected = frame.loc[frame.symbol.astype("string").str.strip().isin(requested.symbol)].copy()
+    selected["symbol"] = selected.symbol.astype("string").str.strip()
     selected[day] = _dates(selected[day])
     index = pd.MultiIndex.from_frame(selected[["symbol", day]])
     matched = selected.loc[index.isin(pd.MultiIndex.from_frame(requested[["symbol", day]]))]
@@ -181,13 +215,13 @@ def verify_market_changes(fetch, source, name, frame, report):
             or (name == _CHIP and not {s.strftime("%Y%m%d") for s in requested.date} <= set(fetch.days))
         ):
             return result
-        checks["stage"] = "archive"
-        filters = [("symbol", "in", requested.symbol.unique().tolist())]
-        prior = pd.concat(
-            [pd.read_parquet(p, filters=filters) for p in files_for(source, name)], ignore_index=True
-        )
+        checks["stage"] = "archive_read"
+        prior = _archive(source, name, requested)
+        checks["stage"] = "archive_keys"
         old = _groups(name, prior, day, requested).sort_values(keys, ignore_index=True)
+        checks["stage"] = "incoming_keys"
         new = _groups(name, frame, day, requested).sort_values(keys, ignore_index=True)
+        checks["stage"] = "group_alignment"
         if not old[keys].equals(new[keys]):
             return result
         # A rank by itself does not identify a pledge. Bind every tranche to
@@ -200,6 +234,12 @@ def verify_market_changes(fetch, source, name, frame, report):
         if not old.loc[other].equals(new.loc[other]):
             return result
         archived = old.iloc[positions].reset_index(drop=True)
+        checks["stage"] = "values"
+        if name == _CHIP:
+            for side, rows in (("published", archived), ("incoming", requested)):
+                failures = _chip_issues(rows)
+                if failures:
+                    checks[side + "_invalid"] = failures
         if _differences(name, archived, requested) != report["changed_fields"]:
             return result
         checks["stage"] = "recheck"
@@ -213,7 +253,16 @@ def verify_market_changes(fetch, source, name, frame, report):
 
         record_observations(source, name, [(archived, requested)], api, result)
         checks.pop("stage")
-    except Exception:
+    except Exception as exc:
         # Provider exceptions can contain credentials. Keep the original dispute open.
         checks["errors"] += 1
+        for kind, label in (
+            (KeyError, "schema"),
+            (ValueError, "invalid_data"),
+            (TypeError, "data_type"),
+            (OSError, "io"),
+        ):
+            if isinstance(exc, kind):
+                checks["reason"] = label
+                break
     return result
