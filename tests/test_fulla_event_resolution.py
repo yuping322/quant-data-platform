@@ -370,3 +370,30 @@ def test_retired_exclusion_requires_exact_single_code_reply(tmp_path, case):
     assert result["state"] == ("ok" if case == "ok" else "unverified")
     assert result["directory_exceptions"]["confirmed_retired"] == int(case == "ok")
     assert len(lake.read(root, "stock_info")) == 4001
+
+
+def test_share_float_uses_shares_not_daily_basic_units(tmp_path):
+    raw = pd.DataFrame(
+        {
+            "ts_code": ["000998.SZ", "000998.SZ"],
+            "ann_date": "20181220",
+            "float_date": "20211221",
+            "holder_name": ["A", "B"],
+            "float_share": ["25076106", "11265340"],
+            "float_ratio": [1.9041, 0.8554],
+        }
+    )
+
+    def run(frame):
+        job = extra.Refresh(tmp_path, date(2021, 12, 21), DAY, 1, lambda *a, **k: frame)
+        return job.inputs("restricted_release")[0]
+
+    result = run(raw)
+    assert result.release_shares.tolist() == [36341446]
+    assert result.release_ratio.tolist() == pytest.approx([2.7595])
+    assert run(raw.assign(float_ratio=[None, 0.8554])).release_ratio.isna().all()
+    for value in [None, -10, 0.1, float("inf")]:
+        with pytest.raises(ValueError, match="share_float"):
+            run(raw.assign(float_share=[value, 11265340]))
+    with pytest.raises(ValueError, match="duplicate"):
+        run(pd.concat([raw, raw]))

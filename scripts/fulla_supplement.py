@@ -558,13 +558,24 @@ class Refresh:
             data = normalized(self.pages("share_float", **self.window), {"float_date": "release_date"})
             if data.empty:
                 return data, "share_float"
-            if data.duplicated().any():
-                raise ValueError("duplicate holders")
-            data = data.groupby(["symbol", "release_date"], as_index=False)[
-                ["float_share", "float_ratio"]
-            ].sum(min_count=1)
-            data["release_shares"] = data.float_share * 10000
-            data["release_ratio"] = data.float_ratio
+            # share_float reports individual shares and percentage points (Tushare
+            # doc 160). The similarly named daily_basic.float_share uses 万股.
+            keys = ["symbol", "release_date"]
+            if data[keys].isna().any().any() or data.duplicated().any():
+                raise ValueError("invalid release key or duplicate holders")
+            shares = pd.to_numeric(data.float_share, errors="raise")
+            ratio = pd.to_numeric(data.float_ratio, errors="raise")
+            if (
+                shares.isna().any()
+                or not (shares.gt(0) & shares.mod(1).eq(0)).all()
+                or not (ratio.isna() | ratio.between(0, 100)).all()
+            ):
+                raise ValueError("invalid share_float amounts")
+            grouped = data.assign(release_shares=shares, release_ratio=ratio).groupby(keys)
+            totals = grouped[["release_shares", "release_ratio"]].sum(min_count=1)
+            # A partial sum of known percentages is not a company-wide percentage.
+            totals.loc[grouped.release_ratio.count().ne(grouped.size()), "release_ratio"] = None
+            data = totals.reset_index()
             return data, "share_float"
         if name in ("performance_forecast", "performance_express"):
             api = "forecast_vip" if name == "performance_forecast" else "express_vip"
