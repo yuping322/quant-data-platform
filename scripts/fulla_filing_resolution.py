@@ -143,6 +143,32 @@ def confirm_filings(name, held, keys, pages, through, stats, *, parallel=False):
     return pd.concat(accepted, ignore_index=True), held.drop(index=confirmed)
 
 
+def _provider_pair(name, pair):
+    """Exclude only an identified, PIT-valid local ratio absent from the provider response."""
+    if name != "fina_indicator":
+        return pair
+    from scripts.fulla_field_repair import METHODS
+
+    old, incoming = pair.iloc[0], pair.iloc[1]
+    field = "ap_turnover"
+    provenance, stamp = "_ap_turnover_source", "_ap_turnover_pub_date"
+    columns = [field, provenance, stamp]
+    if (
+        not set(columns) <= set(pair)
+        or incoming[columns].notna().any()
+        or pd.isna(old[provenance])
+        or old[provenance] != METHODS[field]
+        or pd.isna(old[field])
+        or not np.isfinite(old[field])
+        or old[field] < 0
+        or not pd.Timestamp(old.report_date) <= pd.Timestamp(old[stamp]) <= pd.Timestamp(old.pub_date)
+    ):
+        return pair
+    # No provider-supplied measure, including a reported turnover ratio, is
+    # excluded. The local formula and its inputs are audited separately.
+    return pair.drop(columns=columns)
+
+
 def check_existing_changes(source, name, keys, pages, through, stats):
     """Accept a replay only if the company filing confirms the entire published record."""
     changed = pd.read_parquet(source.parent / stats["review_file"])
@@ -172,7 +198,10 @@ def check_existing_changes(source, name, keys, pages, through, stats):
         archived = old.loc[[identity]].reset_index(drop=True)
         pair = pd.concat([archived, pd.DataFrame([row])], ignore_index=True)
         try:
-            match = _witness(pages(api, **_filing_params(row)), normalize, keys, pair)
+            provider_pair = _provider_pair(name, pair)
+            if provider_pair is not pair:
+                checks["local_derivations"] = checks.get("local_derivations", 0) + 1
+            match = _witness(pages(api, **_filing_params(row)), normalize, keys, provider_pair)
             failures = 0
         except Exception:
             failures += 1
@@ -432,11 +461,10 @@ def _screen_holders(name, raw, undated):
     return unique, filing, reasons
 
 
-def _archived_holder_conflicts(source, name, incoming):
-    """Reject changes to old metrics or the set of ranks in an already published filing."""
+def _archived_holder_rows(source, name, incoming):
+    """Read all archived rows for each dated filing, including repeated shards."""
     from scripts.fulla_coverage import files_for
 
-    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
     selected = keys_for(incoming, _FILING)
     previous = []
     lower, upper = incoming.pub_date.min(), incoming.pub_date.max()
@@ -456,9 +484,16 @@ def _archived_holder_conflicts(source, name, incoming):
         match = keys_for(old, _FILING).isin(selected)
         if match.any():
             previous.append(old.loc[match].reindex(columns=incoming.columns))
-    if not previous:
+    return pd.concat(previous, ignore_index=True) if previous else incoming.iloc[:0].copy()
+
+
+def _archived_holder_conflicts(source, name, incoming):
+    """Reject changes to old metrics or the set of ranks in an already published filing."""
+    prior = _archived_holder_rows(source, name, incoming)
+    if prior.empty:
         return set()
-    prior = pd.concat(previous, ignore_index=True)
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    selected = keys_for(incoming, _FILING)
     archived = keys_for(prior, _FILING)
     current = incoming.loc[selected.isin(archived)].copy()
     currents = keys_for(current, _FILING)

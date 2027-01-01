@@ -235,3 +235,49 @@ def test_split_requires_unambiguous_exchange_for_legacy_listing(tmp_path, monkey
     directory.loc[3999, "symbol"] = "000001.SH"
     with pytest.raises(ValueError, match="ambiguous"):
         cycle.split_disclosure(None, "financial_income", DAY, tmp_path, prefix)
+
+
+@pytest.mark.parametrize(
+    ("case", "classification"),
+    [
+        ("published", "published"),
+        ("incoming", "incoming"),
+        ("late", "unconfirmed"),
+        ("unknown", "unconfirmed"),
+        ("reported", "unconfirmed"),
+        ("other_metric", "unconfirmed"),
+    ],
+)
+def test_enriched_filing_checks_all_supplier_measures(tmp_path, case, classification):
+    from scripts.fulla_field_repair import METHODS
+    from scripts.fulla_filing_resolution import check_existing_changes
+
+    name = "fina_indicator"
+    source = tmp_path / "market_data"
+    folder = source / "quarterly" / name
+    folder.mkdir(parents=True)
+    columns = ["symbol", "report_date", "pub_date"]
+    old = pd.DataFrame(
+        [{
+            "symbol": CODE, "report_date": date(2024, 12, 31), "pub_date": DAY, "roe": 8.0,
+            "ap_turnover": 2.0,
+            "_ap_turnover_source": "other" if case == "unknown" else METHODS["ap_turnover"],
+            "_ap_turnover_pub_date": date(2025, 4, 3) if case == "late" else DAY,
+        }]
+    )
+    if case == "other_metric":
+        old["eps"] = 0.1
+    old.to_parquet(folder / "old.parquet")
+    disputed = old[columns].assign(roe=9.0)
+    if case == "reported":
+        disputed["ap_turnover"] = 3.0
+    disputed.to_parquet(tmp_path / "review.parquet")
+
+    def company(api, **params):
+        return pd.DataFrame([{**FILING, "roe": 9.0 if case == "incoming" else 8.0}])
+
+    stats = {"review_file": "review.parquet", "changed_fields": {"roe": 1}, "existing_key_changes": 1}
+    check_existing_changes(source, name, columns, company, DAY, stats)
+    assert stats["existing_filing_checks"][classification] == 1
+    assert stats["existing_key_changes"] == int(classification != "published")
+    pd.testing.assert_frame_equal(pd.read_parquet(folder / "old.parquet"), old)

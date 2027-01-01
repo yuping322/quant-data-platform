@@ -233,6 +233,8 @@ def verified_replays(name, data, old, current_keys, old_keys):
         same &= bounds.isna().any(axis=1) | x.price_low.le(x.price_high)
     elif name == "dragon_tiger_detail":
         same &= x.notna().sum(axis=1).ge(2) & x.fillna(0).ne(0).any(axis=1)
+        complete = x[anchors].notna().all(axis=1)
+        same &= ~complete | (x.buy_amount - x.sell_amount - x.net_amount).abs().le(0.01)
     elif name == "shareholder_changes":
         same &= x.change_shares.abs().gt(0) & x.after_shares.notna()
     exact = positions[same.fillna(False).to_numpy(dtype=bool)]

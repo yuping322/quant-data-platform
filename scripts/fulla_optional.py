@@ -218,7 +218,9 @@ def optional(refresh, name):
             return raw, api
         # An amended filing may repeat every holder. Rank each actual filing separately.
         filing = ["ts_code", "end_date", "ann_date"]
-        if raw.duplicated([*filing, "holder_name"]).any():
+        if raw.duplicated([*filing, "holder_name"]).any() and not getattr(
+            refresh, "screen_holder_filings", False
+        ):
             raise ValueError("ambiguous shareholder ranks")
         raw = raw.assign(hold_amount=pd.to_numeric(raw.hold_amount, errors="raise"))
         raw = raw.assign(rank=raw.groupby(filing).hold_amount.rank(method="min", ascending=False))

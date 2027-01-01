@@ -126,7 +126,7 @@ def _auction_replays(pairs):
     ).fillna(False)
 
 
-def unseen(source, name, data, paths, identity, metrics, audit):
+def unseen(source, name, data, paths, identity, metrics, audit, *, disputed_groups=None):
     """Compare overlapping keys per shard, archiving changed candidates outside the live lake."""
     data = data.reset_index(drop=True)
     incoming = keys_for(data, identity)
@@ -307,6 +307,11 @@ def unseen(source, name, data, paths, identity, metrics, audit):
     verified = legacy_matches - set(np.flatnonzero(repeated_hits))
     if name == "dragon_tiger_detail" and changes.get("legacy_identity"):
         verified |= seat_replay_proof(data, seat_parts, changes["legacy_identity"])
+    if verified and disputed_groups is not None:
+        # An undated buyback may refer to a period already in quarantine.
+        # Only legacy proofs need this veto. Fully keyed filings are independent.
+        groups = keys_for(data, list(disputed_groups.names))
+        verified.difference_update(np.flatnonzero(groups.isin(disputed_groups)))
     if verified:
         changes["legacy_identity"] -= verified
         if not changes["legacy_identity"]:
@@ -458,6 +463,7 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
     previous = files_for(source, name)
     audit = {}
     preheld = 0
+    disputed_groups = None
     if previous and name in PROJECTION_TABLES:
         # A null field in an archived observation cannot validate conflicting
         # values in today's batch. Preserve both claims before seen-key filtering.
@@ -465,6 +471,8 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
         if disputed.any():
             preheld = int(disputed.sum())
             audit["ambiguous_review_file"] = _quarantine(source, name, "ambiguous", data.loc[disputed])
+            if name == "repurchase":
+                disputed_groups = keys_for(data.loc[disputed], sorted(REPLAY_GROUPS[name])).unique()
             data = data.loc[~disputed].copy()
     if previous and name in {"index_weight", "index_components"}:
         from scripts.fulla_index_resolution import membership_conflicts
@@ -493,7 +501,16 @@ def append(source: Path, name: str, frame: pd.DataFrame, origin: str) -> dict:
                     parts.append(unseen(source, name, data.loc[mask], previous, match, metrics, audit))
             data = pd.concat(parts, ignore_index=True)
         else:
-            data = unseen(source, name, data, previous, identity, [] if minute else metrics, audit)
+            data = unseen(
+                source,
+                name,
+                data,
+                previous,
+                identity,
+                [] if minute else metrics,
+                audit,
+                disputed_groups=disputed_groups,
+            )
     ambiguous = data.duplicated(keys, keep=False)
     if ambiguous.any():
         audit["ambiguous_review_file"] = _quarantine(source, name, "ambiguous", data.loc[ambiguous])

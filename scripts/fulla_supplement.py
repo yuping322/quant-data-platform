@@ -189,6 +189,8 @@ def concat(parts):
 
 
 class Refresh:
+    screen_holder_filings = True
+
     def __init__(self, source, end, observed, days, call):
         self.source = source
         self.active_listings = None
@@ -272,9 +274,9 @@ class Refresh:
                 continue
             if field in part and not part[field].astype(str).str.replace("-", "").eq(day).all():
                 raise ValueError("ignored date")
-            # fund_share caps unpaged responses at 2,000 rows. Page from
-            # the beginning even when an intermediary caps at 1,000.
-            if (api == "fund_share" and len(part) >= 1000) or (
+            # Some intermediaries truncate at 1,000. Request the complete
+            # day from offset zero before assigning any seat ranks.
+            if (api in ("fund_share", "top_inst") and len(part) >= 1000) or (
                 len(part) >= 5000 and len(part) % 1000 == 0
             ):
                 head = part
@@ -284,6 +286,17 @@ class Refresh:
                     or not set(head.ts_code).issubset(part.ts_code)
                 ):
                     raise ValueError("inconsistent fund_share pages")
+                if api == "top_inst":
+                    fields = ["trade_date", "ts_code", "exalter", "side", "reason", "buy", "sell", "net_buy"]
+                    if (
+                        not set(fields) <= set(part).intersection(head)
+                        or part.duplicated(fields).any()
+                        or head.duplicated(fields).any()
+                        or not pd.MultiIndex.from_frame(head[fields]).isin(
+                            pd.MultiIndex.from_frame(part[fields])
+                        ).all()
+                    ):
+                        raise ValueError("inconsistent top_inst pages")
                 if field not in part or not part[field].astype(str).str.replace("-", "").eq(day).all():
                     raise ValueError("ignored date")
             frames.append(part)
@@ -1105,7 +1118,29 @@ def update(
             else:
                 frame, origin = fetch.inputs(name)
             frame = through_session(name, frame, end, observed=observed)
+            holder_checks = {}
+            if name in ("shareholder", "top_shareholders", "top10_float_shareholders"):
+                from scripts.fulla_holder_resolution import prepare_holder_batch
+
+                frame, holder_checks = prepare_holder_batch(source, name, frame)
             report = append(source, name, frame, origin)
+            if holder_checks:
+                report.update(holder_checks)
+                if holder_checks.get("holder_held_rows"):
+                    held = report.get("held", 0) + holder_checks["holder_held_rows"]
+                    report.update(state="conflict", held=held)
+            if name in ("fund_nav", "etf_nav_premium") and report.get("existing_key_changes"):
+                from scripts.fulla_nav_resolution import verify_nav_changes
+
+                report = verify_nav_changes(fetch, source, name, frame, report)
+            if (
+                name == "stock_announcement"
+                and origin == "eastmoney.ann"
+                and report.get("existing_key_changes")
+            ):
+                from scripts.fulla_notice_resolution import verify_notice_categories
+
+                report = verify_notice_categories(source, frame, observed, report)
             if name in NEWS and frame.attrs.get("news_evidence"):
                 report["news_evidence"] = frame.attrs["news_evidence"]
                 if frame.empty and not frame.attrs.get("future_excluded") and files_for(source, name):

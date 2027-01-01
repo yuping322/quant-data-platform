@@ -2,9 +2,10 @@
 
 import argparse
 import json
+import os
 import re
 import shutil
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
@@ -170,6 +171,62 @@ def review_counts(root, source, name, item):
     return stats
 
 
+def _unit_preview(root, mode, datasets, end, now):
+    """Replay only archive-derived views in an already disposable, verified trial."""
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("Unexpected provider request in unit preview")
+
+    start = end - timedelta(days=fulla_supplement.LOOKBACK[mode])
+    source = root / "market_data"
+    preview = {"start": str(start), "through": str(end), "snapshot_verified": False}
+    phase = "enrich_history"
+    try:
+        from scripts.fulla_metrics import enrich_history
+
+        # Only link files inside the temporary trial. enrich_history writes by atomic
+        # replacement, so we can discard all incidental fills in the parent tables.
+        work = shutil.copytree(source, root / "unit-sample", copy_function=os.link)
+        metrics = enrich_history(work, start, end)
+        preview["metrics"] = {}
+        for item in metrics:
+            name = item["table"]
+            if name not in datasets:
+                continue
+            preview["metrics"][name] = {
+                field: item[field]
+                for field in (
+                    "unit_verified_rows",
+                    "converted_rows",
+                    "unverified_unit_rows",
+                    "unit_evidence_counts",
+                    "unit_unverified_reasons",
+                )
+            }
+            for rel in item["replaced_files"]:
+                os.replace(work / rel, source / rel)
+
+        phase = "rerun"
+        rerun = fulla_supplement.update(source, end, mode, now, call=offline, datasets=datasets)
+        preview["rerun"] = {
+            name: {
+                key: rerun[name][key]
+                for key in ("state", "added", "held", "existing_key_changes", "changed_fields", "error")
+                if key in rerun[name]
+            }
+            for name in datasets
+        }
+        phase = "snapshot"
+        sid = fulla_snapshot.build(root, source, minimum=2, allow_replace=set(datasets))
+        if sid != fulla_snapshot.build(root, source, minimum=2):
+            raise ValueError("Repeat preview import produced another version")
+        fulla_snapshot.verify(root, source, minimum=2)
+        preview["snapshot_verified"] = True
+    except Exception as exc:
+        preview.update(failed_step=phase, error=fulla_supplement.error_kind(exc))
+    return preview
+
+
 def _run(root, output, mode, datasets=None, manifest=None, selected=None, announcement_date=None):
     source = root / "market_data"
     end = fulla_coverage.max_day(source, "stock_daily", "date")
@@ -255,6 +312,15 @@ def _run(root, output, mode, datasets=None, manifest=None, selected=None, announ
             archived_inputs=sorted(set(audit) - set(result) - set(disclosures)),
             source_snapshot=manifest["snapshot_id"] if manifest else None,
         )
+        if (
+            manifest
+            and root != output
+            and not selected
+            and datasets
+            and set(datasets) <= {"market_spot", "block_deal_summary"}
+            and any(audit[name]["state"] == "conflict" for name in datasets)
+        ):
+            report["unit_preview"] = _unit_preview(root, mode, datasets, end, now)
     (output / "trial.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     for name, info in result.items():
         if info["state"] in ("failed", "empty", "conflict"):
