@@ -22,7 +22,7 @@ OPTIONS = {"option_stats", "option_daily", "option_list"}
 OPTION_EVIDENCE = {"option_iv_evidence", "option_iv_restate"}
 SUPPORTED = (
     set(bf.ALL_TABLES)
-    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices"} | set(VERIFIED_FIELDS)))
+    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices", "price_members"} | set(VERIFIED_FIELDS)))
     - {
         "industry",
         "audit_opinion",
@@ -52,6 +52,8 @@ def plan(tables, start, stop, files):
             names = VERIFIED_FIELDS[name]
             if name == "verified_quotes":
                 names = names | MARKET_INPUTS
+        if name == "price_members":
+            names = {"stock_daily", "adj_factor", "stk_limit_price"}
         if name == "official_indices":
             names = {"index_weight", "index_components", "stock_info", "stock_daily", "stock_suspend"}
         if name in bf.DERIVED_STATEMENTS:
@@ -129,9 +131,8 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                 )
                 group = {
                     "scope_accepted": result["publishable"],
-                    "complete": result["publishable"] and all(
-                        r.get("complete", True) for r in result["results"]
-                    ),
+                    "complete": result["publishable"]
+                    and all(r.get("complete", True) for r in result["results"]),
                     "tables": [
                         {
                             k: v
@@ -166,7 +167,14 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "missing_publication",
                                 "missing_bj_rows",
                                 "missing_other_rows",
+                                "unresolved",
                                 "unresolved_by_day",
+                                "missing_before",
+                                "unresolved_market",
+                                "unresolved_year",
+                                "missing_session_keys",
+                                "unconfirmed_bars",
+                                "rejected_requests",
                                 "filled_rows",
                                 "filled_values",
                                 "filled",

@@ -31,7 +31,7 @@ jobs:
   audit:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ (inputs.history_tables || inputs.sample_daily_basic) && 90 || 150 }}
     steps:
       - uses: actions/checkout@v5
         with:
