@@ -81,6 +81,20 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
             "Provider ignored page size",
             "Financial request ignored security scope",
             "Financial page ignored announcement date",
+            "Invalid option master coverage",
+            "Option session coverage mismatch",
+            "Incomplete dated option contract coverage",
+            "Incomplete exchange bulletin",
+            "Incomplete historical IV coverage",
+            "Unresolved option contract without dated terms",
+            "Ambiguous option settlement",
+            "Conflicting option terms on one observation day",
+            "adjustment_unconfirmed",
+            "contract_identity",
+            "contract_format",
+            "SZSE_mismatch",
+            "SZSE_date",
+            "SSE_date",
         ):
             if reason in response.error:
                 return {"status": "fetch_failed", "reason": reason}
@@ -100,6 +114,14 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         route["balance_checks"] = frame.attrs["balance_checks"]
     partition = dataset_gate(frame, partition_field=contract.partition_spec)
     session_ok = True
+    if binding.dataset == "etf_option_iv_surface" and request.end:
+        session_ok = "date" in frame and bool(
+            parse_date_series(frame.date).dt.strftime("%Y-%m-%d").eq(request.end.isoformat()[:10]).all()
+        )
+        route["session_valid"] = session_ok
+        if "contract_evidence_sha256" in frame.attrs:
+            route["contract_source"] = "SSE+SZSE"
+            route["exchange_terms"] = int(frame.attrs["exchange_terms"])
     if binding.source_id in ROUTES and request.end:
         # This is a completed-session probe. A historical prefix alone is not
         # evidence that the requested daily bar is available.
@@ -136,8 +158,8 @@ def main() -> int:
         "--wait-for-cooldown",
         action="store_true",
         help="Allow one cooldown (360s max). The dedicated K-line probe may resume both "
-        "legs of one ETF request within 600s total, and wait out a closed connection "
-        "before each subsequent binding (up to 300s each).",
+        "legs of one ETF request within 600s total. Public probes can wait out a closed connection "
+        "before the next K-line route (up to 300s each).",
     )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -154,9 +176,9 @@ def main() -> int:
             clock = getattr(registry.get("eastmoney.kline.etf_hist"), "cooldown", None)
             if not isinstance(clock, KlineCooldown):
                 raise SystemExit("Missing shared public price request clock")
+            probe_clock = clock
             if args.source == "eastmoney-kline":
                 clock.allow_paired_probe()
-                probe_clock = clock
             else:
                 clock.allow_one_wait(360)
     if args.source == "eastmoney-kline":
@@ -171,7 +193,7 @@ def main() -> int:
         # two from ever reaching their upstream. Keep the original shared clock
         # and retry budget. Never retry a denial or reset a provider deadline.
         pause = 0
-        if index and probe_clock and probe_clock.reason == "connection_closed":
+        if binding.source_id in ROUTES and probe_clock and probe_clock.reason == "connection_closed":
             remaining = probe_clock.remaining()
             if 0 < remaining <= 300:
                 pause = remaining

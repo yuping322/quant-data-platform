@@ -491,6 +491,8 @@ class TushareETFProvider(Provider):
         for exch in ("SSE", "SZSE"):
             b = self._pages("opt_basic", params={"exchange": exch})
             if not b.empty:
+                if "exchange" in b and not b.exchange.eq(exch).fillna(False).all():
+                    raise ValueError("Option master ignored exchange")
                 b["exchange"] = exch
                 b["fetch_date"] = shanghai_today()
                 basics_frames.append(b)
@@ -526,9 +528,42 @@ class TushareETFProvider(Provider):
         if not daily_frames:
             return pd.DataFrame()
         daily = pd.concat(daily_frames, ignore_index=True)
-        return self.option_surface_from_bars(
-            basics, daily, risk_free_rate=risk_free_rate, max_trade_dates=max_trade_dates
-        )
+        sessions = parse_date_series(daily.trade_date, errors="raise").dt.strftime("%Y%m%d")
+        if (
+            sessions.isna().any()
+            or (start_s and sessions.min() < start_s)
+            or (end_s and sessions.max() > end_s)
+            or (trade_dates and set(sessions) != set(trade_dates))
+        ):
+            raise ValueError("Option session coverage mismatch")
+        try:
+            return self.option_surface_from_bars(
+                basics, daily, risk_free_rate=risk_free_rate, max_trade_dates=max_trade_dates
+            )
+        except MissingDatedTerms:
+            # The current opt_basic master may be newer than *every* quote.
+            # Require contract-by-contract evidence dated to each session.
+            from ._historical_iv import historical_inputs
+
+            terms, quotes, evidence = historical_inputs(basics, daily, shanghai_today())
+            surface = self.option_surface_from_bars(
+                terms, quotes, risk_free_rate=risk_free_rate, max_trade_dates=max_trade_dates
+            )
+            expected = {
+                (row.exchange_trade_date, match_option_underlying(row.name, row.exchange, row.opt_code))
+                for row in terms.itertuples(index=False)
+            }
+            if (
+                surface.empty
+                or surface.duplicated(["date", "underlying_code"]).any()
+                or not np.isfinite(surface.atm_iv).all()
+                or not surface.atm_iv.gt(0).all()
+                or {(str(r.date), r.underlying_code) for r in surface.itertuples(index=False)} != expected
+            ):
+                raise ValueError("Incomplete historical IV coverage") from None
+            surface.attrs["contract_evidence_sha256"] = evidence
+            surface.attrs["exchange_terms"] = len(terms)
+            return surface
 
     @staticmethod
     def option_surface_from_bars(

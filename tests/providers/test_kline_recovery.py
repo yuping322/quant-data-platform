@@ -294,12 +294,15 @@ def test_duplicate_hfq_close_cannot_fabricate_adjustment_factor(monkeypatch, clo
     assert result["status"] == "fallback" and result["actual_source"] == "tencent.quote.etf_hist"
 
 
-def test_direct_probe_waits_for_next_route_without_reissuing_previous_one(monkeypatch, clock, capsys):
+@pytest.mark.parametrize("group", ["eastmoney-kline", "free"])
+def test_direct_probe_waits_for_next_route_without_reissuing_previous_one(monkeypatch, clock, capsys, group):
     registry, bindings, cooldown = public()
     monkeypatch.setattr(provider_probe, "ProviderRegistry", lambda: registry)
-    monkeypatch.setattr(provider_probe, "register_free_providers", lambda r: tuple(bindings.values()))
     monkeypatch.setattr(
-        sys, "argv", ["probe", "eastmoney-kline", DAY.isoformat(), "2026-10-30", "--wait-for-cooldown"]
+        provider_probe, "register_free_providers", lambda r: (bindings[ETF], bindings[INDEX], bindings[STOCK])
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["probe", group, DAY.isoformat(), "2026-10-30", "--wait-for-cooldown"]
     )
     calls = []
 
