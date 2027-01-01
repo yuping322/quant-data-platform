@@ -295,3 +295,24 @@ def test_unrecognized_providers_dont_count_as_complete_or_print_source(tmp_path)
     assert not result["complete"] and result["converted_rows"] == 0
     assert result["unmatched_source_counts"] == {"other": 1}
     assert "private-source" not in str(result)
+
+
+@pytest.mark.parametrize("name,fixture", [(FORECAST, _forecast), (RELEASE, _release)])
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_legacy_provider_label_still_requires_independent_evidence(tmp_path, name, fixture, mismatch):
+    client = Client()
+    old = fixture(_source="tushare")
+    path = _file(tmp_path, name, [old])
+    before = path.read_bytes()
+    if mismatch:
+        client.direct = pd.DataFrame()
+    report = units.run(tmp_path, DAY, DAY, client)[0]
+    assert report["company_requests"] == 1
+    assert report["converted_rows"] == int(not mismatch)
+    if mismatch:
+        assert not report["complete"] and path.read_bytes() == before
+    else:
+        current = pd.read_parquet(path).iloc[0]
+        assert current._source == "tushare"
+        original = units.original_values(name, current)
+        assert all(old[key] == value for key, value in original.items())

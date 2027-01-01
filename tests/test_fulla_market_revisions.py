@@ -257,3 +257,126 @@ def test_mixed_archive_dates_and_physical_key_padding_match_conflict_scan(tmp_pa
     result = revisions.verify_market_changes(_fetch(lambda *a, **kw: raw), source, CHIP, fresh, report)
     versions.accept_observation_version(source, CHIP, result)
     assert result["state"] == "checked" and result["market_checks"]["incoming"] == 1
+
+
+def _batch(source, count, bad):
+    raw = pd.concat([_chip()] * count, ignore_index=True)
+    raw["ts_code"] = [f"{600000 + i:06d}.SH" for i in range(count)]
+    fresh = raw.rename(columns={"ts_code": "symbol", "trade_date": "date"})
+    old = fresh.assign(winner_rate=9.0)
+    raw.loc[bad, "his_low"] = 0.0
+    fresh.loc[bad, "his_low"] = 0.0
+    lake.append(source, CHIP, old, "cyq_perf")
+    return raw, fresh, lake.append(source, CHIP, fresh, "cyq_perf")
+
+
+def test_mixed_chip_batch_quarantines_bad_lows_and_preserves_the_full_conflict(tmp_path, monkeypatch):
+    source = tmp_path / "market_data"
+    monkeypatch.setattr(versions, "shanghai_now", lambda: SEEN)
+    raw, fresh, report = _batch(source, 206, list(range(0, 206, 24)))
+    (path,) = lake.files_for(source, CHIP)
+    original = path.read_bytes()
+    dispute = (tmp_path / report["review_file"]).read_bytes()
+    calls = []
+
+    def pages(api, **params):
+        assert api == "cyq_perf" and params["trade_date"] == "20250102"
+        calls.append(params["ts_code"])
+        return raw[raw.ts_code.eq(params["ts_code"])]
+
+    result = revisions.verify_market_changes(_fetch(pages), source, CHIP, fresh, report)
+    versions.accept_observation_version(source, CHIP, result)
+    assert result["state"] == "conflict" and result["existing_key_changes"] == 206
+    assert result["changed_fields"] == report["changed_fields"] == {"winner_rate": 206, "his_low": 9}
+    assert not {"confirmed_observations", "observation_version", "versioned_key_changes"} & result.keys()
+    checks = result["market_checks"]
+    assert checks["incoming_invalid"] == {"low_nonpositive": 9}
+    assert checks["invalid_rows"] == checks["unconfirmed"] == 9
+    assert checks["requests"] == checks["eligible"] == checks["incoming"] == 197
+    assert checks["errors"] == checks["unattempted"] == 0
+    held = pd.read_parquet(tmp_path / checks["invalid_file"])
+    assert len(held) == 9 and held.incoming_invalid_low_nonpositive.all()
+    assert held.his_low.eq(0).all() and held.published_his_low.eq(10.0).all()
+    assert not set(held.symbol).intersection(calls)
+    version = result["partial_observation_version"]
+    assert versions.read_observation_version(
+        source, CHIP, version, as_of=SEEN - pd.Timedelta(microseconds=1)
+    ).empty
+    read = versions.read_observation_version(source, CHIP, version, as_of=SEEN)
+    assert read.symbol.tolist() == calls and read.winner_rate.eq(12.0).all()
+    assert read.observed_at.eq(SEEN).all() and read.his_low.gt(0).all()
+    assert original == path.read_bytes() and dispute == (tmp_path / result["review_file"]).read_bytes()
+    (tmp_path / version["file"]).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        versions.read_observation_version(source, CHIP, version, as_of=SEEN)
+
+
+def test_partial_chip_evidence_excludes_provider_disputes_and_stops_on_errors(tmp_path):
+    source = tmp_path / "market_data"
+    raw, fresh, report = _batch(source, 6, [2])
+
+    def pages(api, **params):
+        row = raw[raw.ts_code.eq(params["ts_code"])]
+        if row.index.item() == 1:
+            return row.assign(winner_rate=9.0)
+        if row.index.item() == 3:
+            return row.assign(winner_rate=42.0)
+        if row.index.item() == 4:
+            raise RuntimeError("sensitive provider message")
+        return row
+
+    result = revisions.verify_market_changes(_fetch(pages), source, CHIP, fresh, report)
+    versions.accept_observation_version(source, CHIP, result)
+    assert result["state"] == "conflict" and result["existing_key_changes"] == 6
+    checks = result["market_checks"]
+    assert checks["invalid_rows"] == checks["incoming"] == checks["published"] == 1
+    assert checks["requests"] == checks["unconfirmed"] == 4
+    assert checks["errors"] == checks["unattempted"] == 1
+    assert "sensitive" not in str(result)
+    receipt = result["partial_observation_version"]
+    rows = versions.read_observation_version(source, CHIP, receipt, as_of=receipt["observed_at"])
+    assert rows.symbol.tolist() == [raw.ts_code.iloc[0]]
+
+
+@pytest.mark.parametrize("case", ["tamper", "damaged_receipt", "bad_counts"])
+def test_partial_chip_receipt_requires_untouched_review_and_matching_measurements(
+    tmp_path, monkeypatch, case
+):
+    source = tmp_path / "market_data"
+    raw, fresh, report = _batch(source, 2, [1])
+    if case == "bad_counts":
+        report["changed_fields"]["winner_rate"] = 1
+    if case == "damaged_receipt":
+
+        def damaged(*args, **kwargs):
+            raise ValueError("sensitive")
+
+        monkeypatch.setattr(versions, "read_observation_version", damaged)
+
+    def pages(api, **params):
+        if case == "tamper":
+            path = tmp_path / report["review_file"]
+            pd.read_parquet(path).assign(weight_avg=14.5).to_parquet(path, index=False)
+        return raw[raw.ts_code.eq(params["ts_code"])]
+
+    result = revisions.verify_market_changes(_fetch(pages), source, CHIP, fresh, report)
+    assert result["state"] == "conflict" and result["existing_key_changes"] == 2
+    assert "partial_observation_version" not in result and "sensitive" not in str(result)
+    assert result["market_checks"]["incoming"] == 0 and result["market_checks"]["unconfirmed"] == 2
+
+
+def test_partial_chip_missing_single_response_does_not_block_later_keys(tmp_path):
+    source = tmp_path / "market_data"
+    raw, fresh, report = _batch(source, 3, [1])
+
+    def pages(api, **params):
+        match = raw[raw.ts_code.eq(params["ts_code"])]
+        return match.iloc[:0] if match.index.item() == 0 else match
+
+    result = revisions.verify_market_changes(_fetch(pages), source, CHIP, fresh, report)
+    checks = result["market_checks"]
+    assert checks["requests"] == checks["unconfirmed"] == 2 and checks["unmatched"] == 1
+    assert checks["incoming"] == 1 and result["existing_key_changes"] == 3
+    receipt = result["partial_observation_version"]
+    visible = versions.read_observation_version(source, CHIP, receipt, as_of=receipt["observed_at"])
+    assert visible.symbol.tolist() == [raw.ts_code.iloc[2]]

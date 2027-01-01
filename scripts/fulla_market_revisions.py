@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_datetime_series
-from scripts.fulla_coverage import event_identity, files_for, keys_for
+from scripts.fulla_coverage import _quarantine, event_identity, files_for, keys_for
 from scripts.fulla_optional import normalize_pledge
 
 _CHIP = "chip_distribution"
@@ -65,7 +65,7 @@ def _canonical(name, frame, *, group=False):
 
 
 def _chip_issues(rows):
-    """Give the trial aggregate failure counts without leaking a symbol, date or quote."""
+    """Preserve per-key failures in quarantine. Export only aggregate counts."""
     tests = {
         "missing": rows[_CHANGES].isna().any(axis=1),
         "low_nonpositive": rows.his_low.le(0),
@@ -78,12 +78,12 @@ def _chip_issues(rows):
         "average_above_high": rows.weight_avg.gt(rows.his_high),
         "winner_rate_outside_percent": ~rows.winner_rate.between(0, 100),
     }
-    return {label: int(mask.sum()) for label, mask in tests.items() if mask.any()}
+    return pd.DataFrame(tests)
 
 
 def _validate_values(name, rows):
     if name == _CHIP:
-        if _chip_issues(rows):
+        if _chip_issues(rows).any().any():
             raise ValueError("Invalid cost distribution")
         return
     if (
@@ -113,7 +113,12 @@ def _differences(name, prior, current):
     allowed = _CHANGES if name == _CHIP else ["pledge_ratio"]
     if not prior.drop(columns=allowed).equals(current.drop(columns=allowed)):
         raise ValueError("Unverified pledge attributes or key change")
+    return _changed_fields(prior, current, allowed)
+
+
+def _changed_fields(prior, current, allowed):
     changed = ~np.isclose(prior[allowed], current[allowed], atol=1e-12, rtol=1e-10)
+    changed &= (prior[allowed].notna() & current[allowed].notna()).to_numpy()
     if not changed.any(axis=1).all():
         raise ValueError("Missing material revision")
     return {col: int(n) for col, n in zip(allowed, changed.sum(axis=0), strict=True) if n}
@@ -160,6 +165,10 @@ def _groups(name, frame, day, requested):
     return _canonical(name, matched, group=True)
 
 
+class _UnmatchedWitness(ValueError):
+    """A completed request whose rows do not identify the requested observation."""
+
+
 def _witness(fetch, name, requested, day, checks):
     frames = []
     api = MARKET_WITNESSES[name]
@@ -169,23 +178,97 @@ def _witness(fetch, name, requested, day, checks):
         checks["requests"] += 1
         raw = fetch.pages(api, ts_code=symbol, **params)
         if raw.empty or raw.columns.has_duplicates or not raw.ts_code.eq(symbol).fillna(False).all():
-            raise ValueError("Missing or mismatched issuer")
+            raise _UnmatchedWitness("Missing or mismatched issuer")
         stamp_col = "trade_date" if name == _CHIP else "ann_date"
         if not _dates(raw[stamp_col]).eq(session).fillna(False).all():
-            raise ValueError("Unexpected witness date")
+            raise _UnmatchedWitness("Unexpected witness date")
         if name == _CHIP:
             if len(raw) != 1:
-                raise ValueError("Ambiguous cost distribution")
+                raise _UnmatchedWitness("Ambiguous cost distribution")
             frames.append(raw.rename(columns={"ts_code": "symbol", "trade_date": "date"}))
         else:
             if not {"holder_name", "pledge_amount", "p_total_ratio"} <= set(raw):
-                raise ValueError("Incomplete pledge evidence")
+                raise _UnmatchedWitness("Incomplete pledge evidence")
             frames.append(normalize_pledge(raw))
     return _canonical(name, pd.concat(frames, ignore_index=True), group=True)
 
 
+def _isolate_chips(source, prior, current, checks):
+    """Keep both claims and every failed check outside the lake for manual review."""
+    sides = []
+    for side, rows in (("published", prior), ("incoming", current)):
+        failed = _chip_issues(rows)
+        counts = {key: int(n) for key, n in failed.sum().items() if n}
+        if counts:
+            checks[side + "_invalid"] = counts
+        sides.append(failed.add_prefix(side + "_invalid_"))
+    flags = pd.concat(sides, axis=1)
+    invalid = flags.any(axis=1)
+    if invalid.any():
+        evidence = pd.concat([current, prior[_CHANGES].add_prefix("published_"), flags], axis=1)
+        held = evidence.loc[invalid].reset_index(drop=True)
+        path = _quarantine(source, _CHIP, "invalid_market_observations", held)
+        saved = pd.read_parquet(source.parent / path)
+        if not saved.columns.equals(held.columns) or len(saved) != len(held):
+            raise ValueError("Incomplete market quarantine")
+        same = saved.eq(held).fillna(False) | (saved.isna() & held.isna())
+        if not same.all().all():
+            raise ValueError("Invalid market quarantine")
+        checks.update(invalid_rows=len(held), invalid_file=path, eligible=int((~invalid).sum()))
+    return invalid
+
+
+def _partial_chips(fetch, source, prior, current, invalid, result):
+    """Only opt-in, individually proven observations. Never sign off a partial batch."""
+    from scripts.fulla_confirmed_observations import read_observation_version, record_observations
+
+    checks = result["market_checks"]
+    if invalid.all() or _changed_fields(prior, current, _CHANGES) != result["changed_fields"]:
+        return
+    valid = current.index[~invalid]
+    _differences(_CHIP, prior.loc[valid], current.loc[valid])
+    checks["stage"] = "partial_recheck"
+    confirmed = []
+    for pos in valid:
+        row = current.iloc[[pos]]
+        try:
+            direct = _witness(fetch, _CHIP, row, "date", checks)
+        except _UnmatchedWitness:
+            checks["unmatched"] = checks.get("unmatched", 0) + 1
+            continue
+        except Exception:
+            # Stop on provider errors. Preserve earlier proofs and keep the rest disputed.
+            checks["errors"] += 1
+            break
+        if direct.equals(row.reset_index(drop=True)):
+            confirmed.append(pos)
+        elif direct.equals(prior.iloc[[pos]].reset_index(drop=True)):
+            checks["published"] += 1
+            checks["unconfirmed"] -= 1
+    checks["unattempted"] = len(valid) - checks["requests"]
+    if not confirmed:
+        return
+    checks["stage"] = "partial_receipt"
+    reviewed = _canonical(_CHIP, pd.read_parquet(source.parent / result["review_file"]))
+    if not reviewed.equals(current):
+        return
+    archived = prior.iloc[confirmed].reset_index(drop=True)
+    incoming = current.iloc[confirmed].reset_index(drop=True)
+    # A distinct receipt prevents the whole-batch acceptance path from ever
+    # treating this subset as resolution of the original review file.
+    evidence = {}
+    record_observations(source, _CHIP, [(archived, incoming)], MARKET_WITNESSES[_CHIP], evidence)
+    receipt = dict(evidence["confirmed_observations"], dataset=_CHIP, availability="observed_at_only")
+    rows = read_observation_version(source, _CHIP, receipt, as_of=receipt["observed_at"])
+    if not _canonical(_CHIP, rows).equals(incoming):
+        raise ValueError("Partial observation mismatch")
+    result["partial_observation_version"] = receipt
+    checks.update(incoming=len(confirmed), stage="partial")
+    checks["unconfirmed"] -= len(confirmed)
+
+
 def verify_market_changes(fetch, source, name, frame, report):
-    """Record all-or-none evidence. Only the separate verified receipt reader can accept it."""
+    """Verify whole batches or retain separate evidence when invalid costs block acceptance."""
     count = report.get("existing_key_changes", 0)
     if (
         name not in MARKET_WITNESSES
@@ -236,10 +319,10 @@ def verify_market_changes(fetch, source, name, frame, report):
         archived = old.iloc[positions].reset_index(drop=True)
         checks["stage"] = "values"
         if name == _CHIP:
-            for side, rows in (("published", archived), ("incoming", requested)):
-                failures = _chip_issues(rows)
-                if failures:
-                    checks[side + "_invalid"] = failures
+            invalid = _isolate_chips(source, archived, requested, checks)
+            if invalid.any():
+                _partial_chips(fetch, source, archived, requested, invalid, result)
+                return result
         if _differences(name, archived, requested) != report["changed_fields"]:
             return result
         checks["stage"] = "recheck"

@@ -270,7 +270,10 @@ def _eligible(name, row):
         except (ValueError, TypeError, KeyError):
             raise _Hold("inconsistent_receipt") from None
         return False
-    sources = {_BULK[name], _DETAIL[name], f"tushare.{_BULK[name]}", f"tushare.{_DETAIL[name]}"}
+    # Historical FullA rows can carry the provider name without an endpoint.
+    # They still need the exact archive projection, documented unit ratio and
+    # independent issuer lookup. Preserve this original label in the receipt.
+    sources = {"tushare", _BULK[name], _DETAIL[name], f"tushare.{_BULK[name]}", f"tushare.{_DETAIL[name]}"}
     if pd.isna(row.get("_source")):
         raise _Hold("missing_source")
     if row["_source"] not in sources:
