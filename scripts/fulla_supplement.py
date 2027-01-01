@@ -561,21 +561,36 @@ class Refresh:
             # share_float reports individual shares and percentage points (Tushare
             # doc 160). The similarly named daily_basic.float_share uses 万股.
             keys = ["symbol", "release_date"]
-            if data[keys].isna().any().any() or data.duplicated().any():
-                raise ValueError("invalid release key or duplicate holders")
-            shares = pd.to_numeric(data.float_share, errors="raise")
-            ratio = pd.to_numeric(data.float_ratio, errors="raise")
-            if (
-                shares.isna().any()
-                or not (shares.gt(0) & shares.mod(1).eq(0)).all()
-                or not (ratio.isna() | ratio.between(0, 100)).all()
-            ):
-                raise ValueError("invalid share_float amounts")
-            grouped = data.assign(release_shares=shares, release_ratio=ratio).groupby(keys)
+            if data[keys].isna().any().any():
+                raise ValueError("missing release key")
+            shares = pd.to_numeric(data.float_share, errors="coerce")
+            ratio = pd.to_numeric(data.float_ratio, errors="coerce")
+            invalid = {
+                "missing_shares": shares.isna(),
+                "nonpositive_shares": shares.le(0),
+                "fractional_shares": shares.gt(0) & shares.mod(1).ne(0),
+                "invalid_ratio": data.float_ratio.notna() & ~ratio.between(0, 100),
+                "duplicate_holders": data.duplicated(keep=False),
+            }
+            rejected = pd.DataFrame(invalid).fillna(False)
+            bad = rejected.any(axis=1).groupby([data[c] for c in keys]).transform("any")
+            checks = {}
+            if bad.any():
+                from scripts.fulla_coverage import _quarantine
+
+                checks = {
+                    "rejected_components": rejected.sum().astype(int).to_dict(),
+                    "held_groups": len(data.loc[bad, keys].drop_duplicates()),
+                    "held_rows": int(bad.sum()),
+                    "file": _quarantine(self.source, name, "invalid_release", data.loc[bad]),
+                }
+            grouped = data.assign(release_shares=shares, release_ratio=ratio).loc[~bad].groupby(keys)
             totals = grouped[["release_shares", "release_ratio"]].sum(min_count=1)
             # A partial sum of known percentages is not a company-wide percentage.
             totals.loc[grouped.release_ratio.count().ne(grouped.size()), "release_ratio"] = None
             data = totals.reset_index()
+            if checks:
+                data.attrs["release_checks"] = checks
             return data, "share_float"
         if name in ("performance_forecast", "performance_express"):
             api = "forecast_vip" if name == "performance_forecast" else "express_vip"
@@ -1039,6 +1054,7 @@ def update(
     disclosures=None,
     cached_coverage=None,
 ):
+    from scripts.fulla_market_revisions import MARKET_WITNESSES, verify_market_changes
     from scripts.fulla_requirements import projections
 
     windows = refresh_plan(
@@ -1155,6 +1171,11 @@ def update(
                 from scripts.fulla_event_disclosures import verify_event_disclosures
 
                 report = verify_event_disclosures(fetch, name, frame, report)
+            if name == "restricted_release" and "release_checks" in frame.attrs:
+                checks = frame.attrs["release_checks"]
+                report.update(
+                    state="conflict", release_checks=checks, held=report.get("held", 0) + checks["held_rows"]
+                )
             if name == "shareholder" and "holder_count_checks" in frame.attrs:
                 report["holder_count_checks"] = frame.attrs["holder_count_checks"]
             if holder_checks:
@@ -1162,6 +1183,15 @@ def update(
                 if holder_checks.get("holder_held_rows"):
                     held = report.get("held", 0) + holder_checks["holder_held_rows"]
                     report.update(state="conflict", held=held)
+            if (
+                name in MARKET_WITNESSES
+                and origin == MARKET_WITNESSES[name]
+                and report.get("existing_key_changes")
+            ):
+                from scripts.fulla_confirmed_observations import accept_observation_version
+
+                report = verify_market_changes(fetch, source, name, frame, report)
+                accept_observation_version(source, name, report)
             if name in ("fund_nav", "etf_nav_premium") and report.get("existing_key_changes"):
                 from scripts.fulla_confirmed_observations import accept_observation_version
                 from scripts.fulla_nav_resolution import verify_nav_changes

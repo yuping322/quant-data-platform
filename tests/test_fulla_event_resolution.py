@@ -393,7 +393,29 @@ def test_share_float_uses_shares_not_daily_basic_units(tmp_path):
     assert result.release_ratio.tolist() == pytest.approx([2.7595])
     assert run(raw.assign(float_ratio=[None, 0.8554])).release_ratio.isna().all()
     for value in [None, -10, 0.1, float("inf")]:
-        with pytest.raises(ValueError, match="share_float"):
-            run(raw.assign(float_share=[value, 11265340]))
-    with pytest.raises(ValueError, match="duplicate"):
-        run(pd.concat([raw, raw]))
+        bad = raw.assign(float_share=[value, 11265340])
+        valid = raw.assign(ts_code="600000.SH")
+        mixed = run(pd.concat([valid, bad], ignore_index=True))
+        assert mixed.symbol.tolist() == ["600000.SH"]
+        assert mixed.attrs["release_checks"]["held_rows"] == 2
+    duplicate = run(pd.concat([raw, raw]))
+    assert duplicate.empty and duplicate.attrs["release_checks"]["held_groups"] == 1
+
+
+def test_invalid_release_preserves_the_whole_group_and_counts_conflict(tmp_path):
+    def fetch(*args, **kwargs):
+        return pd.DataFrame({
+            "ts_code": ["000998.SZ", "000998.SZ", "600000.SH"],
+            "float_date": "20261228",
+            "holder_name": ["A", "B", "C"],
+            "float_share": [101.25, 10, 50],
+            "float_ratio": [1.0, 0.5, 0.2],
+        })
+
+    root = tmp_path / "market_data"
+    result = extra.update(root, DAY, "weekly", DAY, fetch, datasets=["restricted_release"])
+    info = result["restricted_release"]
+    assert info["state"] == "conflict" and info["held"] == 2 and info["added"] == 1
+    assert info["release_checks"]["rejected_components"]["fractional_shares"] == 1
+    assert pd.read_parquet(tmp_path / info["release_checks"]["file"]).holder_name.tolist() == ["A", "B"]
+    assert lake.read(root, "restricted_release").release_shares.tolist() == [50]

@@ -22,7 +22,10 @@ OPTIONS = {"option_stats", "option_daily", "option_list"}
 OPTION_EVIDENCE = {"option_iv_evidence", "option_iv_restate"}
 SUPPORTED = (
     set(bf.ALL_TABLES)
-    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices", "price_members"} | set(VERIFIED_FIELDS)))
+    - (
+        set(bf.MAINTENANCE)
+        - (OPTION_EVIDENCE | {"official_indices", "price_members", "release_units"} | set(VERIFIED_FIELDS))
+    )
     - {
         "industry",
         "audit_opinion",
@@ -52,6 +55,8 @@ def plan(tables, start, stop, files):
             names = VERIFIED_FIELDS[name]
             if name == "verified_quotes":
                 names = names | MARKET_INPUTS
+        if name == "release_units":
+            names = {"performance_forecast", "restricted_release"}
         if name == "price_members":
             names = {"stock_daily", "adj_factor", "stk_limit_price"}
         if name == "official_indices":
@@ -180,6 +185,15 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "filled",
                                 "methods",
                                 "window_rows",
+                                "share_unit_checks",
+                                "capital_requests",
+                                "batch_requests",
+                                "company_requests",
+                                "converted_rows",
+                                "current_rows",
+                                "previously_converted",
+                                "unverified_unit_rows",
+                                "unit_unverified_reasons",
                                 "remaining_null",
                                 "recomputed_keys",
                                 "conflicting_rows_held",

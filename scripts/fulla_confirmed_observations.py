@@ -10,9 +10,10 @@ import pandas as pd
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_date_series, shanghai_now
 from scripts.fulla_coverage import _quarantine, keys_for
+from scripts.fulla_market_revisions import MARKET_WITNESSES, validate_market_observations
 
 _FILING_WITNESSES = {"fina_indicator": "fina_indicator", "financial_income": "income"}
-_WITNESSES = {**_FILING_WITNESSES, "fund_nav": "fund_nav", "etf_nav_premium": "fund_nav"}
+_WITNESSES = {**_FILING_WITNESSES, **MARKET_WITNESSES, "fund_nav": "fund_nav", "etf_nav_premium": "fund_nav"}
 
 
 def record_observations(source, name, pairs, witness, stats):
@@ -79,6 +80,9 @@ def read_observation_version(source, name, version, *, as_of):
     fields = [c for c in contract.field_names if c not in (*keys, "_source")]
     # A statement's report_type precedes pub_date in its storage key.
     period_col, pub_col = ("report_date", "pub_date") if name in _FILING_WITNESSES else ("date", "ann_date")
+    if name in MARKET_WITNESSES:
+        validate_market_observations(name, rows)
+        period_col = pub_col = "date" if name == "chip_distribution" else "announce_date"
     period = parse_date_series(rows[period_col], errors="raise")
     published = parse_date_series(rows[pub_col], errors="raise")
     if (
@@ -105,7 +109,8 @@ def accept_observation_version(source, name, report):
     info = report.get("confirmed_observations", {})
     count = report.get("existing_key_changes", 0)
     filing = name in _FILING_WITNESSES
-    checks = report.get("existing_filing_checks" if filing else "nav_checks", {})
+    key = "existing_filing_checks" if filing else "nav_checks"
+    checks = report.get("market_checks" if name in MARKET_WITNESSES else key, {})
     if (
         name not in _WITNESSES
         or not count
