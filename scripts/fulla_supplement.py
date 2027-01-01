@@ -17,6 +17,7 @@ from scripts.fulla_index_resolution import BenchmarkError, index_observations
 from scripts.fulla_intraday import fallback
 from scripts.fulla_macro import fetch_macro
 from scripts.fulla_optional import OPTIONAL, euro_cross_rates, optional
+from scripts.fulla_share_history import SHARE_MAX_PAGES, SHARE_PAGE_LIMIT
 from scripts.fulla_views import OTHER, STATEMENTS, derive_more, institutional_funds
 
 VIEWS = (
@@ -251,7 +252,9 @@ class Refresh:
             size = 100
         if api == "stk_surv":
             size = 400
-        for i in range(60):
+        if api == "fund_share":
+            size = SHARE_PAGE_LIMIT
+        for i in range(SHARE_MAX_PAGES if api == "fund_share" else 60):
             raw = self.call(api, limit=size, offset=i * size, **kwargs)
             if raw.empty:
                 break
@@ -276,8 +279,10 @@ class Refresh:
                 raise ValueError("ignored date")
             # Some intermediaries truncate at 1,000. Request the complete
             # day from offset zero before assigning any seat ranks.
-            if (api in ("fund_share", "top_inst") and len(part) >= 1000) or (
-                len(part) >= 5000 and len(part) % 1000 == 0
+            if (
+                (api == "fund_share" and len(part) >= SHARE_PAGE_LIMIT)
+                or (api == "top_inst" and len(part) >= 1000)
+                or (len(part) >= 5000 and len(part) % 1000 == 0)
             ):
                 head = part
                 part = self.pages(api, **{field: day}, **kwargs)
