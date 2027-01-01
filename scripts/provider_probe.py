@@ -48,6 +48,8 @@ def sample(binding: ProviderBinding, session: date, announcement: date) -> Provi
         codes = ("510300.SH",)
     elif table == "fund_nav":
         codes = ("110011",)
+    if binding.source_id == "akshare.option.option_stats":
+        params["require_trade_date"] = True
     if binding.source_id == TUSHARE_ETF_HIST_BINDING.source_id:
         params["reject_conflicting_prices"] = True
     if table.startswith("financial_") or table == "fina_indicator":
@@ -130,6 +132,15 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
             return {"status": "fetch_failed", "verified_premium_formula": 0}
         if response.data is None or response.data.empty:
             return {"status": "empty", "rows": 0, "verified_premium_formula": 0}
+    if binding.source_id == "akshare.option.option_stats" and response.error and request.end:
+        reason = response.metadata.get("failed_dates", {}).get(request.end.strftime("%Y%m%d"))
+        if reason in {"SSE_date", "SSE_volume", "SSE_identity", "timeout", "connection", "format", "sdk"} or (
+            isinstance(reason, str)
+            and len(reason) == 8
+            and reason.startswith("http_")
+            and reason[5:].isdigit()
+        ):
+            return {"status": "fetch_failed", "reason": reason}
     failures = response.metadata.get("failures", {})
     route = {}
     if binding.source_id in failures:
@@ -189,6 +200,9 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
         verified = _verified_premiums(response, request, prices)
         session_ok = verified == len(frame)
         route = {"session_valid": session_ok, "verified_premium_formula": verified}
+    if binding.source_id == "akshare.option.option_stats" and request.end:
+        session_ok = "date" in frame and parse_date_series(frame.date).eq(pd.Timestamp(request.end)).all()
+        route["session_valid"] = bool(session_ok)
     if binding.dataset == "etf_option_iv_surface" and request.end:
         session_ok = "date" in frame and bool(
             parse_date_series(frame.date).dt.strftime("%Y-%m-%d").eq(request.end.isoformat()[:10]).all()
@@ -226,7 +240,9 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("tushare", "free", "eastmoney-kline", "eastmoney-stock"))
+    parser.add_argument(
+        "source", choices=("tushare", "free", "eastmoney-kline", "eastmoney-stock", "sse-options")
+    )
     parser.add_argument("session", type=date.fromisoformat)
     parser.add_argument("announcement", type=date.fromisoformat)
     parser.add_argument(
@@ -234,7 +250,7 @@ def main() -> int:
         action="store_true",
         help="Allow one cooldown (360s max). The dedicated K-line probe may resume both "
         "legs of one ETF request within 600s total. Public probes can wait out a closed connection "
-        "before the next K-line route (up to 300s each) and space the stock SDK call "
+        "before the next K-line route (up to 300s each) and space all K-line calls "
         "at least 300s after a successful direct K-line request.",
     )
     args = parser.parse_args()
@@ -262,6 +278,7 @@ def main() -> int:
             if not isinstance(clock, KlineCooldown):
                 raise SystemExit("Missing shared public price request clock")
             probe_clock = clock
+            clock.pace_probe()
             if args.source == "eastmoney-kline":
                 clock.allow_paired_probe()
             else:
@@ -270,6 +287,10 @@ def main() -> int:
         bindings = tuple(b for b in bindings if b.endpoint in ("push2his_kline", "stock_zh_a_hist"))
         if len(bindings) != 3:
             raise SystemExit("Missing EastMoney market bindings")
+    if args.source == "sse-options":
+        bindings = tuple(b for b in bindings if b.source_id == "akshare.option.option_stats")
+        if len(bindings) != 1:
+            raise SystemExit("Missing SSE option statistics binding")
     failed = fallbacks = 0
     stock_ready = 0.0
     for index, binding in enumerate(bindings):

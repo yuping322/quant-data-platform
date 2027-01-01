@@ -65,6 +65,7 @@ class KlineCooldown:
     def __init__(self) -> None:
         self.until = 0.0
         self._next = 0.0
+        self._spacing = 5.0
         self._lock = threading.Lock()
         self._wait_budget = 0
         self._pair_recovery = False
@@ -74,6 +75,11 @@ class KlineCooldown:
         self.rejections = 0
         self.reason = ""
         self.leg = ""
+
+    def pace_probe(self) -> None:
+        """The manual audit can afford to leave a full cooldown between successful calls."""
+        with self._lock:
+            self._spacing = 300.0
 
     def allow_one_wait(self, seconds: int) -> None:
         """Only a dedicated probe opts in. Normal fetches fail over immediately."""
@@ -122,7 +128,7 @@ class KlineCooldown:
                 self.check()
                 remaining = self._next - time.monotonic()
                 if remaining <= 0:
-                    self._next = time.monotonic() + 5.0
+                    self._next = time.monotonic() + self._spacing
                     return
             # A previous request may complete with a rejection while we
             # wait. Leave the lock available so it can extend the deadline.

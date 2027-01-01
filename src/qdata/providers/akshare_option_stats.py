@@ -9,14 +9,17 @@ preserve the read-path zero-provider-SDK invariant.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
+import requests
 
-from qdata.time_utils import shanghai_now
+from qdata.time_utils import parse_date_series, shanghai_now
 
 from ._free_utils import normalize_cn_symbol, resolve_instruments
+from ._kline import retryable
 from .spi import ProviderBinding, ProviderRequest, ProviderResponse
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,40 @@ def _to_yyyymmdd(val: date | datetime | str | None, default: str) -> str:
     if isinstance(val, (datetime, date)):
         return val.strftime("%Y%m%d")
     return str(val).replace("-", "")[:8]
+
+
+def _read_sse(ak: Any, day: str) -> pd.DataFrame:
+    """Retry transport failures only. Never resubmit a rate limit or a rejected request."""
+    for attempt in range(3):
+        try:
+            return ak.option_daily_stats_sse(date=day)
+        except requests.RequestException as exc:
+            response = exc.response
+            if (
+                attempt == 2
+                or not retryable(exc)
+                or (
+                    response is not None and (response.status_code < 500 or "Retry-After" in response.headers)
+                )
+            ):
+                raise
+            time.sleep(2**attempt)
+    raise RuntimeError("SSE transport retry budget exhausted")
+
+
+def _reason(exc: Exception) -> str:
+    if isinstance(exc, requests.RequestException):
+        if exc.response is not None:
+            return f"http_{exc.response.status_code}"
+        if isinstance(exc, requests.Timeout):
+            return "timeout"
+        if isinstance(exc, requests.ConnectionError):
+            return "connection"
+    if isinstance(exc, ValueError) and str(exc) in {"SSE_date", "SSE_volume", "SSE_identity"}:
+        return str(exc)
+    if isinstance(exc, (ValueError, KeyError, AttributeError)):
+        return "format"
+    return "sdk"
 
 
 class AkShareOptionStatsProvider:
@@ -69,6 +106,8 @@ class AkShareOptionStatsProvider:
 
     @staticmethod
     def _normalize_day(raw: pd.DataFrame, trade_date: str) -> pd.DataFrame:
+        if "交易日" in raw and not parse_date_series(raw["交易日"]).eq(pd.Timestamp(trade_date)).all():
+            raise ValueError("SSE_date")
         rename_map = {
             "合约标的代码": "underlying_code",
             "合约标的名称": "underlying_name",
@@ -88,10 +127,17 @@ class AkShareOptionStatsProvider:
                 out[c] = pd.to_numeric(out[c], errors="coerce")
         if "underlying_code" in out.columns:
             out["underlying_code"] = out["underlying_code"].map(
-                lambda v: None
-                if v is None or pd.isna(v) or not str(v).strip()
-                else str(v).strip()
+                lambda v: None if v is None or pd.isna(v) or not str(v).strip() else str(v).strip()
             )
+        if "underlying_code" in out and out.underlying_code.duplicated().any():
+            raise ValueError("SSE_identity")
+        volumes = ["call_volume", "put_volume", "total_volume"]
+        if set(volumes) <= set(out) and (
+            not out[volumes].ge(0).all().all()
+            or not out[volumes].mod(1).eq(0).all().all()
+            or not (out.call_volume + out.put_volume).eq(out.total_volume).all()
+        ):
+            raise ValueError("SSE_volume")
         out["_source"] = "akshare.option_daily_stats_sse"
         return out.reset_index(drop=True)
 
@@ -119,12 +165,14 @@ class AkShareOptionStatsProvider:
             )
         for trade_date in trade_dates:
             try:
-                raw = ak.option_daily_stats_sse(date=trade_date)
+                raw = _read_sse(ak, trade_date)
                 if raw is not None and not raw.empty:
+                    if request.parameters.get("require_trade_date") and "交易日" not in raw:
+                        raise ValueError("SSE_date")
                     frames.append(self._normalize_day(raw, trade_date))
             except Exception as exc:
-                logger.warning("option_daily_stats_sse failed for %s: %s", trade_date, exc)
-                failed_dates[trade_date] = f"{type(exc).__name__}: {exc}"
+                logger.warning("option_daily_stats_sse failed for %s: %s", trade_date, _reason(exc))
+                failed_dates[trade_date] = _reason(exc)
         meta: dict[str, Any] = {
             "dataset": "option_stats",
             "provider": "akshare_option_stats",

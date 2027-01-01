@@ -113,3 +113,57 @@ def test_register_etf_macro_providers_includes_option_stats() -> None:
     bindings = register_etf_macro_providers(reg, tushare_token="dummy")
     assert "option_stats" in {b.dataset for b in bindings}
     assert reg.get("akshare.option.option_stats") is not None
+
+
+@pytest.mark.parametrize(
+    "case", ["timeout", "503", "429", "denied", "wrong_date", "no_date", "volume", "duplicate"]
+)
+def test_live_session_evidence_and_safe_diagnostics(case, monkeypatch):
+    import requests
+
+    from qdata.providers import akshare_option_stats as module
+    from scripts import provider_probe
+
+    calls = []
+    sleeps = []
+
+    def fetch(date):
+        calls.append(date)
+        if len(calls) == 1:
+            if case == "timeout":
+                raise requests.Timeout("private info")
+            if case in {"503", "429", "denied"}:
+                r = requests.Response()
+                r.status_code = 403 if case == "denied" else int(case)
+                raise requests.HTTPError("private info", response=r)
+        raw = {
+            "合约标的代码": "510050",
+            "合约标的名称": "50ETF",
+            "合约数量": 24,
+            "总成交量": 201 if case == "volume" else 200,
+            "认购成交量": 123,
+            "认沽成交量": 77,
+        }
+        if case != "no_date":
+            raw["交易日"] = "2026-12-30" if case == "wrong_date" else "2026-12-31"
+        return pd.DataFrame([raw] * (2 if case == "duplicate" else 1))
+
+    monkeypatch.setattr(module, "_ak", lambda: SimpleNamespace(option_daily_stats_sse=fetch))
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    registry = ProviderRegistry()
+    binding = register_akshare_option_stats_provider(registry)[0]
+    request = provider_probe.sample(binding, date(2026, 12, 31), date(2026, 10, 30))
+    result = provider_probe.check(registry, binding, request)
+    assert "private" not in str(result)
+    if case in {"timeout", "503"}:
+        assert calls == ["20261231"] * 2 and sleeps == [1]
+        assert result["status"] == "ok" and result["session_valid"]
+    else:
+        assert calls == ["20261231"] and not sleeps
+        assert result["status"] == "fetch_failed" and result["reason"] in {
+            "http_403",
+            "http_429",
+            "SSE_date",
+            "SSE_volume",
+            "SSE_identity",
+        }

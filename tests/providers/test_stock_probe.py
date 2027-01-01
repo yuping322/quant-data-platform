@@ -126,7 +126,8 @@ def test_combined_probe_spaces_sdk_after_last_direct_success(monkeypatch, capsys
     monkeypatch.setattr(requests, "get", direct)
     status, results, _ = run(monkeypatch, capsys, group, sdk, wait=wait)
     assert status == 0 and all(result["status"] == "ok" for result in results)
-    assert calls == [("510300", 0), ("510300", 5), ("000300", 10), ("600519", 310 if wait else 15)]
+    gap = 300 if wait else 5
+    assert calls == [("510300", 0), ("510300", gap), ("000300", 2 * gap), ("600519", 3 * gap)]
     assert results[-1].get("sdk_spacing_wait", 0) == (298 if wait else 0)
     assert "cooldown_waited" not in results[-1]
 

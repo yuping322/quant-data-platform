@@ -6,7 +6,7 @@ on:
         description: "Provider group"
         type: choice
         default: tushare
-        options: [tushare, free, eastmoney-kline, eastmoney-stock]
+        options: [tushare, free, eastmoney-kline, eastmoney-stock, sse-options]
       session:
         description: "Completed trading day (YYYY-MM-DD)"
         required: true
@@ -21,7 +21,7 @@ jobs:
   probe:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.source == 'tushare' && 15 || 35 }}
+    timeout-minutes: ${{ inputs.source == 'tushare' && 15 || 45 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -32,10 +32,10 @@ jobs:
           cache: pip
       - if: inputs.source == 'tushare'
         run: python -m pip install -q -c scripts/fulla-constraints.txt -e '.[tushare]'
-      - if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock'
+      - if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock' || inputs.source == 'sse-options'
         run: python -m pip install -q -e '.[akshare]'
       - name: Check public responses without credentials
-        if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock'
+        if: inputs.source == 'free' || inputs.source == 'eastmoney-kline' || inputs.source == 'eastmoney-stock' || inputs.source == 'sse-options'
         env:
           SOURCE: ${{ inputs.source }}
           SESSION: ${{ inputs.session }}
