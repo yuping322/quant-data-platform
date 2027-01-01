@@ -1,4 +1,4 @@
-"""Append missing IV keys only after verifying complete dated SSE/SZSE sessions.
+"""Append verified IV keys, or explicitly restate a partial derived session.
 
 The numeric tail of an adjusted trading code is the ORIGINAL strike. Both
 exchanges publish the new strike in that session's marked short name. Require
@@ -13,10 +13,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import local
 from xml.etree import ElementTree
 
@@ -32,9 +35,11 @@ from scripts.fulla_derived import recent
 from scripts.fulla_gaps import calendar, check_reference
 from scripts.fulla_option_events import active_terms
 from scripts.fulla_panels import _append, _metadata
+from scripts.fulla_snapshot import digest as file_digest
 from scripts.fulla_views import aggregate_options
 
 TABLE = "etf_option_iv_surface"
+RESTATE_SOURCE = "option_daily+option_stats+sse.szse.dated_contracts.restate.v1"
 SURFACE_METRICS = tuple(
     field.name for field in DEFAULT_CONTRACTS.get(TABLE).fields if field.dtype in ("int64", "float64")
 )
@@ -293,14 +298,115 @@ def _daily_groups(source, name, start, stop):
     return dict(iter(data.groupby(parse_date_series(data.date).dt.strftime("%Y-%m-%d"))))
 
 
+def _keyed(data):
+    keys = list(DEFAULT_CONTRACTS.get(TABLE).storage_key)
+    data = data.copy()
+    data["date"] = parse_date_series(data.date, errors="raise").dt.date
+    if data[keys].isna().any().any() or data.duplicated(keys).any():
+        raise ValueError("Invalid IV restatement identity")
+    return data.set_index(keys).sort_index()
+
+
+def _originals(source):
+    return {p: file_digest(p) for p in files_for(source, TABLE)}
+
+
+def _write_restatement(source, fresh, originals, result):
+    """Stage affected shards only. Keep old bytes outside the active tree.
+
+    fulla_release independently archives and verifies the original remote
+    files, receipts and pointer before a candidate can become current.
+    """
+    from scripts.fulla_backfill import _table_schema, _write_by_year
+
+    incoming = _keyed(fresh.assign(_source=RESTATE_SOURCE))
+    dates = set(incoming.index.get_level_values("date"))
+    affected = {}
+    for path in originals:
+        frame = pd.read_parquet(path)
+        if parse_date_series(frame.date, errors="raise").dt.date.isin(dates).any():
+            affected[path] = frame
+    if not affected:
+        raise ValueError("Missing original IV shards")
+    prior = _keyed(pd.concat(affected.values(), ignore_index=True))
+    revise = prior.index.get_level_values("date").isin(dates)
+    old = prior.loc[revise]
+    for day in dates:
+        before = set(old.xs(day, level="date").index)
+        after = set(incoming.xs(day, level="date").index)
+        if not before or not before < after:
+            raise ValueError("Restatement requires a strict subset of existing keys")
+    for field in old.columns.difference(incoming.columns):
+        incoming[field] = old[field].reindex(incoming.index)
+    combined = pd.concat([prior.loc[~revise], incoming], verify_integrity=True).sort_index()
+    if not prior.index.difference(combined.index).empty:
+        raise ValueError("IV restatement dropped an original key")
+    archive = source.parent / "disclosure_review" / "option_iv_restate"
+    if not archive.resolve().is_relative_to(source.parent.resolve() / "disclosure_review"):
+        raise ValueError("Unsafe IV restatement archive")
+    backups = {}
+    with TemporaryDirectory(dir=source.parent, prefix=".iv-restate-") as work:
+        staged = Path(work) / "market_data"
+        _write_by_year(staged, TABLE, combined.reset_index(), "date", _table_schema(TABLE))
+        replay = _keyed(read(staged, TABLE))
+        pd.testing.assert_frame_equal(combined, replay, check_dtype=False, check_exact=True, check_names=True)
+        if _originals(source) != originals:
+            raise ValueError("IV archive changed during verification")
+        archive.mkdir(parents=True, exist_ok=True)
+        for path in affected:
+            checksum = originals[path]
+            backup = archive / f"{checksum}.parquet"
+            if not backup.exists():
+                os.link(path, backup)
+            if backup.is_symlink() or file_digest(backup) != checksum:
+                raise ValueError("IV original backup mismatch")
+            backups[path] = backup
+        folder = source / result["table_path"]
+        folder.mkdir(parents=True, exist_ok=True)
+        installed = []
+        removed = []
+        try:
+            for path in files_for(staged, TABLE):
+                target = folder / f"restated_{path.stem}_{file_digest(path)[:24]}.parquet"
+                os.link(path, target)
+                installed.append(target)
+            for path in affected:
+                path.unlink()
+                removed.append(path)
+        except OSError:
+            for path in removed:
+                os.link(backups[path], path)
+            for path in installed:
+                path.unlink()
+            raise
+    added = len(incoming) - len(old)
+    result.update(
+        recomputed_keys=len(old),
+        added_rows=added,
+        rows_after=result["rows_before"] + added,
+        replaced_files=[path.relative_to(source).as_posix() for path in affected],
+        original_sha256={path.relative_to(source).as_posix(): originals[path] for path in affected},
+    )
+
+
 def run(source, start, stop, client=None):
     """Historical jobs may fill complete missing sessions independently."""
+    return _history(source, start, stop, restating=False)
+
+
+def restate(source, start, stop, client=None):
+    """Explicit, all-or-nothing recomputation of partial sessions in a candidate workspace."""
+    return _history(source, start, stop, restating=True)
+
+
+def _history(source, start, stop, *, restating):
     if start > stop:
         raise ValueError("Invalid IV evidence interval")
     deadline = time.monotonic() + 70 * 60
     days = calendar(source, start, stop)
     if not days:
         raise ValueError("Expected at least one exchange session")
+    originals = _originals(source) if restating else {}
     sealed = _daily_groups(source, TABLE, start, stop) if files_for(source, TABLE) else {}
     stats = _daily_groups(source, "option_stats", start, stop)
     bars = _daily_groups(source, "option_daily", start, stop)
@@ -309,6 +415,7 @@ def run(source, start, stop, client=None):
     evidence: dict[str, str] = {}
     expiry_by_day: dict[str, int] = {}
     conflicts: dict[str, dict[str, int]] = {}
+    restated = {}
     partial_sessions = checked_rows = partial_rows = 0
     additions = []
     try:
@@ -328,6 +435,9 @@ def run(source, start, stop, client=None):
                 pending[day] = "missing_history"
                 continue
             existing = sealed.get(day)
+            if restating and existing is None:
+                pending[day] = "missing_existing"
+                continue
             if existing is not None:
                 old = existing.underlying_code
                 expected = stats[day].underlying_code
@@ -355,10 +465,22 @@ def run(source, start, stop, client=None):
                     differences = _existing_conflicts(existing, surface)
                     if differences:
                         conflicts[day] = differences
-                        raise Pending("partial_conflict")
-                    surface = surface.loc[~surface.underlying_code.isin(existing.underlying_code)]
-                    if len(surface) + len(existing) != len(stats[day]) or surface.empty:
+                        if not restating:
+                            raise Pending("partial_conflict")
+                    missing = surface.loc[~surface.underlying_code.isin(existing.underlying_code)]
+                    if len(missing) + len(existing) != len(stats[day]) or missing.empty:
                         raise Pending("partial_coverage")
+                    if restating:
+                        restated[day] = {
+                            "source": RESTATE_SOURCE,
+                            "sha256": digest,
+                            "prior_rows": len(existing),
+                            "added_rows": len(missing),
+                            "changed_fields": differences,
+                            "expiry_contracts": excluded,
+                        }
+                    else:
+                        surface = missing
             except Pending as error:
                 failures = 0
                 pending[day] = str(error)
@@ -380,22 +502,33 @@ def run(source, start, stop, client=None):
                 failures = 0
                 if existing is not None:
                     checked_rows += len(existing)
-                    partial_rows += len(surface)
+                    partial_rows += len(missing)
                     partial_sessions += 1
                 if excluded:
                     expiry_by_day[day] = excluded
                 additions.append(surface)
                 evidence[day] = digest
     result = _metadata(source, TABLE)
-    if additions:
+    if restating and pending:
+        pending.update(dict.fromkeys(evidence, "restate_batch_blocked"))
+        restated.clear()
+        evidence.clear()
+        expiry_by_day.clear()
+        partial_sessions = checked_rows = partial_rows = 0
+        result["status"] = "conflict"
+    elif restating and additions:
+        _write_restatement(source, pd.concat(additions, ignore_index=True), originals, result)
+    elif additions:
         data = pd.concat(additions, ignore_index=True)
         result = _append(source, TABLE, data, "option_daily+sse.szse.dated_contracts.v1")
         if result["status"] != "ok" or result["added_rows"] != len(data):
             raise ValueError("Incomplete verified surface append")
     elif pending:
         result["status"] = "empty"
+    if restating:
+        result.update(restated_by_day=restated, restated_sessions=len(restated))
     result.update(
-        maintenance="option_iv_evidence",
+        maintenance="option_iv_restate" if restating else "option_iv_evidence",
         sessions=len(days),
         added_sessions=len(evidence),
         complete=not pending,

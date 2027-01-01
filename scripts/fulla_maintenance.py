@@ -38,6 +38,7 @@ MAINTENANCE = (
     "halt_evidence",
     "hygiene",
     "option_iv_evidence",
+    "option_iv_restate",
     "official_indices",
     "etf_evidence",
 )
@@ -132,6 +133,10 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         from scripts.fulla_option_evidence import run as dated_options
 
         return dated_options(source, start, stop, client)
+    if operation == "option_iv_restate":
+        from scripts.fulla_option_evidence import restate
+
+        return restate(source, start, stop, client)
     if operation == "halt_evidence":
         from scripts.fulla_halts import run as halts
 

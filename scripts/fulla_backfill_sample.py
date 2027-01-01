@@ -17,9 +17,10 @@ from scripts import fulla_baseline, fulla_release, fulla_snapshot
 from scripts.fulla_index_resolution import BenchmarkError
 
 OPTIONS = {"option_stats", "option_daily", "option_list"}
+OPTION_EVIDENCE = {"option_iv_evidence", "option_iv_restate"}
 SUPPORTED = (
     set(bf.ALL_TABLES)
-    - (set(bf.MAINTENANCE) - {"option_iv_evidence", "official_indices"})
+    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices"}))
     - {
         "industry",
         "audit_opinion",
@@ -31,18 +32,19 @@ SUPPORTED = (
 
 
 def plan(tables, start, stop, files):
+    options_only = set(tables) <= (OPTIONS | OPTION_EVIDENCE | set(bf.OPTION_REBUILDS))
     if (
         not tables
         or set(tables) - SUPPORTED
         or not start <= stop
         or start.year != stop.year
-        or (stop - start).days > (61 if set(tables) <= (OPTIONS | set(bf.OPTION_REBUILDS)) else 30)
+        or (stop - start).days > (61 if options_only else 30)
     ):
         raise ValueError("Select sources within 31 days (62 for options only) and one year")
     groups = {}
     for name in tables:
         names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
-        if name in ("option_iv_rebuild", "etf_option_iv_surface", "option_iv_evidence"):
+        if name in ("option_iv_rebuild", "etf_option_iv_surface", *OPTION_EVIDENCE):
             names = OPTIONS | {"etf_option_iv_surface"}
         if name == "official_indices":
             names = {"index_weight", "index_components", "stock_info", "stock_daily", "stock_suspend"}
@@ -57,7 +59,7 @@ def plan(tables, start, stop, files):
             "option_stats",
             *bf.OPTION_REBUILDS,
             "etf_option_iv_surface",
-            "option_iv_evidence",
+            *OPTION_EVIDENCE,
             "stock_suspend",
             *bf.PRIMARY,
         ):
@@ -148,6 +150,8 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "partial_added_rows",
                                 "partial_conflicts",
                                 "surface_paths",
+                                "restated_sessions",
+                                "restated_by_day",
                                 "benchmarks",
                                 "benchmark_gaps",
                                 "benchmark_lag",

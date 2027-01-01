@@ -132,9 +132,10 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 | [bse_aliases](../scripts/fulla_member_repair.py) | 北交所新旧代码 | 根据[新旧代码对照表](https://tushare.pro/document/2?doc_id=375)复核另一侧代码。仅在一一对应、上市日及以后、两侧无重复经济记录且原日线收盘核实时接受。保留原始证券日键，证据另记来源代码和映射摘要。与[北交所公告](https://www.bse.cn/service/code_mapping.html)对照，不能仅凭 920 前缀推断旧代码 |
 | [halt_evidence](../scripts/fulla_halts.py) | 停牌原因和复牌日期 | 停牌原因来自与证券及停牌日期匹配的公开记录。复牌日期只写入同时有复牌标识和真实成交的记录。不向停牌日回填未来复牌时间 |
 | [field_repair](../scripts/fulla_field_repair.py) | PCF、PEG、应付账款周转率 | 先补财报与计算基期。按披露时间计算，保留原值。新值同时写入对应的 `_字段名_source` 和 `_字段名_pub_date` |
-| [history_metrics](../scripts/fulla_metrics.py) | 历史换手率、大宗交易和互联互通单位 | 跳过已核定版本。按同一证券和日期交叉核对。大宗交易复核价格、席位及量额。拒绝按数值大小推断单位。查看 `unit_unverified_reasons` 和 `unit_unverified_by_year` |
+| [history_metrics](../scripts/fulla_metrics.py) | 历史换手率、大宗交易和互联互通单位 | 跳过已核定版本。按同一证券和日期交叉核对。大宗交易复核价格、席位及量额。`market_spot` 对照同日已核定估值，`block_deal_summary` 对照同日全体已核定明细。同一行各金额必须支持相同换算。拒绝按数值大小推断单位。查看 `unit_unverified_reasons` 和 `unit_unverified_by_year` |
 | [hygiene](../scripts/fulla_hygiene.py) | 股东、分红、估值、转债与期货 | 对有证据的缺失或错误值定向修正。只有同一报告、同一组实际数值且唯一可证的公告日才可使用 |
-| [option_iv_evidence](../scripts/fulla_option_evidence.py) | 按交易日重建隐含波动率 | 对齐沪深交易所当日合约名单、调整标志、行权价、到期日、实际行情和已发布统计。逐日完整才追加。检查 `pending_by_day`，可用同一区间安全重跑，已封存的交易日不重复写入 |
+| [option_iv_evidence](../scripts/fulla_option_evidence.py) | 按交易日重建隐含波动率 | 对齐沪深交易所当日合约名单、调整标志、行权价、到期日、实际行情和已发布统计。当日行情和统计须完整。交易所收盘风险名单若恰好只少了所有当日到期合约，短期限剔除仍按原公式。部分日仅在既有指标和缺值位置相符时补缺键。检查 `pending_by_day`，已完整日不重复写入 |
+| [option_iv_restate](../scripts/fulla_option_evidence.py) | 显式重算部分日的历史期权派生指标 | 在只读历史抽查核实差异后，单独指定区间。仅对原有键为完整键真子集的日期整日重算。原件留档并保留旧快照，核对原键、未触及数据、证据摘要与回读。完整日跳过，整日缺失由 `option_iv_evidence` 补。任一日校验失败停止整批。检查 `restated_by_day` 和 `recomputed_keys` |
 | [official_indices](../scripts/fulla_official_indices.py) | 7 个指数的名单与权重 | 各自读取文件中的真实日期并核对当日交易、完整样本量、证券身份、同日成分和权重合计。国证名单仅披露部分权重时仅使用名单。按表、日期和指数保留下载时间、来源与摘要 |
 | [etf_evidence](../scripts/fulla_etf_evidence.py) | ETF 份额可见时间 | 核对已提交清单、当前分片摘要及历史快照收录时间。没有公告的历史行，只能从最早可证收录日的次日 08:00 起使用。真实公告与接收证据分列，重跑不前移时点 |
 
@@ -164,6 +165,6 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 [基金份额](https://tushare.pro/document/2?doc_id=207)按日分批请求，检查重复代码与日期。常规收录没有公告日的份额，从首次实际采集次日 08:00 起可见。实采跨午夜时按该批最后一页完成的北京时间确定收录日。同日公告也遵守交易日次日 08:00 的下限。净值按市场、基金代码、净值日及公告日核对，异常逐只重查，结果见 `nav_diagnostics`。场内净值和 ETF 溢价共享同一次源观测。
 
-[美股收盘观测工作流](../.github/workflows/fulla-us-observations.yml)在北京时间周二至周六 07:10 和 08:40 采集 [SPY 收盘价](https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy)与 [VIX 收盘值](https://www.cboe.com/tradable_products/vix/vix_historical_data/)。以实际请求和收到时间为准，计划时间不能证明已经收录。独立文件保存在私有库的 `observations/us`，不会切换行情快照。手动执行默认只读。纽约交易日历超出已核实年份时停止。
+[美股收盘观测工作流](../.github/workflows/fulla-us-observations.yml)在北京时间周二至周六 07:10、08:40 和 15:30 采集 [SPY 收盘价](https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy)与 [VIX 收盘值](https://www.cboe.com/tradable_products/vix/vix_historical_data/)。若发行人仅落后一个美股交易日，要求腾讯 SPY.AM 未复权日线和新浪日线在连续两个交易日的开高低收一致，并用发行人前一日收盘价交叉核对。Cboe 迟一个交易日时早班标明 `pending_vix` 并暂停写入，末班或手动采集仍缺会报错。以实际请求和收到时间为准，计划时间不能证明已经收录。独立文件保存在私有库的 `observations/us`，不会切换行情快照。手动执行默认只读。纽约交易日历超出已核实年份时停止。
 
 将该私有目录同步至本地后，运行 `python -m scripts.fulla_us_observations preopen "$QDATA_ROOT/observations/us" --date YYYY-MM-DD`，日期填写拟使用数据的上海交易日。只选择 09:30 前实收、两源日期一致且对应最近已收盘美股交易日的版本。缺证据时报错。旧年份只有终值的记录不能用于证明当时开盘前已经可见。

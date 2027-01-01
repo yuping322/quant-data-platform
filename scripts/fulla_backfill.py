@@ -1423,6 +1423,23 @@ def run_backfill(
     if "money_flow" in tables:
         results.append(backfill_money_flow(source, client, start, stop))
     if tables[0] in MAINTENANCE:
+        if tables == ["option_iv_restate"]:
+            # Restate only against the exact sealed inputs, including the
+            # original sparse surface. Refuse any untracked or missing shard.
+            required = {
+                "trading_calendar", "stock_daily", "option_list", "option_daily",
+                "option_stats", "etf_option_iv_surface",
+            }
+            baseline = fulla_snapshot.read_manifest(root, base_sid)["metadata"]["fulla_files"]
+            expected = {
+                path: sha for path, sha in baseline.items()
+                if path.split("/")[1].removesuffix(".parquet") in required
+            }
+            if any(not files_for(source, name) for name in required) or expected != {
+                path.relative_to(source).as_posix(): fulla_snapshot.digest(path)
+                for name in required for path in files_for(source, name)
+            }:
+                raise ValueError("Restatement requires sealed IV inputs")
         results.extend(run_maintenance(source, tables[0], start, stop, client=client))
         if not results:
             raise ValueError("Nothing to maintain")
@@ -1549,7 +1566,7 @@ def run_backfill(
     refresh_manifest(source, manifest_path, snapshot_id=new_sid)
     updated_manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     routine = dict(prior_manifest.get("routine") or {})
-    if routine:
+    if routine or tables == ["option_iv_restate"]:
         routine["snapshot"] = new_sid
         cov = dict(routine.get("coverage") or {})
         for tname, count in verification["by_table"].items():
@@ -1585,12 +1602,17 @@ def run_backfill(
             }
             scopes["bse_aliases"] = alias_checks
             routine["historical_scopes"] = scopes
-        if tables == ["option_iv_evidence"]:
+        if tables in (["option_iv_evidence"], ["option_iv_restate"]):
             scopes = dict(routine.get("historical_scopes") or {})
             history = dict(scopes.get("option_iv_evidence") or {})
             for day, sha in results[0]["evidence_sha256"].items():
                 history[day] = {"sha256": sha, "snapshot": new_sid}
             scopes["option_iv_evidence"] = history
+            if tables == ["option_iv_restate"] and results[0]["restated_by_day"]:
+                versions = dict(scopes.get("option_iv_restate") or {})
+                for day, evidence in results[0]["restated_by_day"].items():
+                    versions[day] = {**evidence, "snapshot": new_sid, "base_snapshot": base_sid}
+                scopes["option_iv_restate"] = versions
             routine["historical_scopes"] = scopes
         if option_ranges:
             scopes = dict(routine.get("historical_scopes") or {})

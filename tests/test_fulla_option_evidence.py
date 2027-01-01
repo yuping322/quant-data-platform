@@ -365,3 +365,222 @@ def test_existing_invalid_keys_or_schema_do_not_publish(tmp_path, monkeypatch, c
         "partial_conflict" if case == "absent_metric" else "existing_coverage"
     )
     assert iv.files_for(tmp_path, iv.TABLE) == [original]
+
+
+def _legacy_sessions(source, monkeypatch):
+    _fixture(source)
+    monkeypatch.setattr(iv, "_shanghai", lambda day: SH)
+    monkeypatch.setattr(iv, "_shenzhen", lambda day: SZ)
+    fresh, _ = iv.dated_surfaces(source, DAYS)
+    old = fresh.loc[(fresh.date == pd.Timestamp(DAYS[-1])) | fresh.underlying_code.eq("159919.SZ")].copy()
+    # Two partial days with conflicting metrics, one already complete.
+    old["atm_iv"] = 0.123
+    old["n_contracts"] = 99
+    old["_source"] = "legacy"
+    old["annotation"] = [f"note-{i}" for i in range(len(old))]
+    path = source / "daily/etf_option_iv_surface.parquet"
+    old.to_parquet(path, index=False)
+    return path, fresh
+
+
+def test_restate_only_partial_days_retains_keys_columns_and_private_original(tmp_path, monkeypatch):
+    path, expected = _legacy_sessions(tmp_path, monkeypatch)
+    old = pd.read_parquet(path)
+    before = path.read_bytes()
+    checksum = iv.file_digest(path)
+    calls = []
+
+    def shanghai(day):
+        calls.append(day)
+        return SH
+
+    monkeypatch.setattr(iv, "_shanghai", shanghai)
+    (report,) = iv.restate(tmp_path, DAYS[0], DAYS[-1])
+    assert calls == list(map(str, DAYS[:2]))
+    assert report["restated_sessions"] == report["recomputed_keys"] == report["added_rows"] == 2
+    assert report["sealed_sessions"] == 1 and report["complete"]
+    assert report["original_sha256"] == {path.relative_to(tmp_path).as_posix(): checksum}
+    assert (
+        tmp_path.parent / "disclosure_review/option_iv_restate" / f"{checksum}.parquet"
+    ).read_bytes() == before
+    assert not path.exists()
+    sealed = iv._keyed(old)
+    target = iv._keyed(read(tmp_path, iv.TABLE))
+    pd.testing.assert_frame_equal(
+        target.loc[[("159919.SZ", DAYS[-1]), ("510050.SH", DAYS[-1])]].sort_index(),
+        sealed.loc[[("159919.SZ", DAYS[-1]), ("510050.SH", DAYS[-1])]].sort_index(),
+        check_dtype=False,
+    )
+    assert target.loc[sealed.index, "annotation"].tolist() == sealed["annotation"].tolist()
+    for day in DAYS[:2]:
+        proof = report["restated_by_day"][str(day)]
+        assert proof["changed_fields"] == {"atm_iv": 1, "n_contracts": 1}
+        assert proof["sha256"] == report["evidence_sha256"][str(day)]
+        actual = target.xs(day, level="date")
+        assert actual["_source"].eq(iv.RESTATE_SOURCE).all()
+        assert actual.atm_iv.tolist() == iv._keyed(expected).xs(day, level="date").atm_iv.tolist()
+    hashes = iv._originals(tmp_path)
+    monkeypatch.setattr(iv, "_shanghai", lambda day: pytest.fail("complete days are sealed"))
+    (second,) = iv.restate(tmp_path, DAYS[0], DAYS[-1])
+    assert second["restated_sessions"] == second["added_rows"] == 0
+    assert second["sealed_sessions"] == 3 and iv._originals(tmp_path) == hashes
+
+
+@pytest.mark.parametrize("case", ["missing", "unknown", "duplicate", "report", "history", "wrong_date"])
+def test_invalid_restatement_rejects_whole_batch_before_write(tmp_path, monkeypatch, case):
+    active, _ = _legacy_sessions(tmp_path, monkeypatch)
+    original = pd.read_parquet(active)
+    if case == "missing":
+        original = original.drop(index=1)
+    elif case == "unknown":
+        original.loc[1, "underlying_code"] = "000000.SH"
+    elif case == "duplicate":
+        original = pd.concat([original, original.iloc[[1]]], ignore_index=True)
+    elif case == "report":
+        monkeypatch.setattr(iv, "_shanghai", lambda day: SH[:1] if day == str(DAYS[1]) else SH)
+    elif case == "history":
+        path = tmp_path / "daily/option_daily.parquet"
+        frame = pd.read_parquet(path)
+        frame.loc[frame.date == DAYS[1], "volume"] = 123
+        frame.to_parquet(path)
+    elif case == "wrong_date":
+        generate = TushareETFProvider.option_surface_from_bars
+        monkeypatch.setattr(
+            iv.TushareETFProvider,
+            "option_surface_from_bars",
+            lambda terms, quotes: generate(terms, quotes).assign(date=DAYS[0]),
+        )
+    original.to_parquet(active, index=False)
+    before = iv._originals(tmp_path)
+    (report,) = iv.restate(tmp_path, DAYS[0], DAYS[-1])
+    assert report["status"] == "conflict" and not report["complete"]
+    assert not report["added_rows"] and not report["restated_by_day"] and not report["evidence_sha256"]
+    assert iv._originals(tmp_path) == before
+
+
+def test_restate_preserves_original_when_install_is_interrupted(tmp_path, monkeypatch):
+    active, _ = _legacy_sessions(tmp_path, monkeypatch)
+    before = iv._originals(tmp_path)
+    unlink = type(active).unlink
+
+    def interrupt(path, *args, **kwargs):
+        if path == active:
+            raise OSError("simulated interrupted install")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(active), "unlink", interrupt)
+    with pytest.raises(OSError, match="simulated interrupted install"):
+        iv.restate(tmp_path, DAYS[0], DAYS[-1])
+    assert iv._originals(tmp_path) == before
+
+
+def test_restate_is_standalone_and_pins_snapshot_and_receipts(tmp_path, monkeypatch):
+    import json
+
+    from scripts import fulla_backfill as bf
+    from scripts import fulla_backfill_sample as sample
+    from scripts import fulla_snapshot as snapshot
+
+    source = tmp_path / "market_data"
+    source.mkdir()
+    active, _ = _legacy_sessions(source, monkeypatch)
+    base = snapshot.build(tmp_path, source, minimum=1)
+    doc = snapshot.read_manifest(tmp_path, base)
+    hashes = doc["metadata"]["fulla_files"]
+    groups = sample.plan(["option_iv_restate"], DAYS[0], DAYS[-1], hashes)
+    assert set(groups["option_iv_restate"]) == set(hashes)
+    opts = {
+        "start_year": 2025,
+        "end_year": 2025,
+        "observed": DAYS[-1],
+        "start_date": DAYS[0],
+        "end_date": DAYS[-1],
+        "minimum_tables": 1,
+    }
+    with pytest.raises(ValueError, match="separate verified"):
+        bf.run_backfill(tmp_path, None, tables=["option_iv_restate", "option_iv_evidence"], **opts)
+    assert iv.file_digest(active) == hashes[active.relative_to(source).as_posix()]
+    result = bf.run_backfill(tmp_path, None, tables=["option_iv_restate"], **opts)
+    assert result["publishable"] and result["new_snapshot"] != result["base_snapshot"] == base
+    assert result["replaced_tables"] == [iv.TABLE]
+    assert snapshot.read_manifest(tmp_path, base) == doc
+    assert snapshot.verify(tmp_path, source, minimum=1)["by_table"][iv.TABLE] == 6
+    scopes = json.loads((tmp_path / "manifest.json").read_text())["routine"]["historical_scopes"]
+    for day in map(str, DAYS[:2]):
+        proof = scopes["option_iv_restate"][day]
+        assert proof["base_snapshot"] == base and proof["snapshot"] == result["new_snapshot"]
+        assert proof["sha256"] == scopes["option_iv_evidence"][day]["sha256"]
+        assert proof["source"] == iv.RESTATE_SOURCE
+    assert str(DAYS[-1]) not in scopes["option_iv_restate"]
+
+
+def test_restate_rejects_unsealed_input_before_replay(tmp_path, monkeypatch):
+    from scripts import fulla_backfill as bf
+    from scripts.fulla_snapshot import build
+
+    source = tmp_path / "market_data"
+    source.mkdir()
+    active, _ = _legacy_sessions(source, monkeypatch)
+    build(tmp_path, source, minimum=1)
+    before = active.read_bytes()
+    pd.read_parquet(active).assign(atm_iv=9).to_parquet(active)
+    with pytest.raises(ValueError, match="sealed IV inputs"):
+        bf.run_backfill(
+            tmp_path,
+            None,
+            tables=["option_iv_restate"],
+            start_year=2025,
+            end_year=2025,
+            start_date=DAYS[0],
+            end_date=DAYS[-1],
+            observed=DAYS[-1],
+            minimum_tables=1,
+        )
+    assert active.read_bytes() != before and iv.files_for(source, iv.TABLE) == [active]
+
+
+@pytest.mark.parametrize("operation", ["option_iv_evidence", "option_iv_restate"])
+def test_option_replay_accepts_32_day_partial_window_but_respects_62_day_cap(operation):
+    from scripts.fulla_backfill_sample import plan
+
+    paths = [
+        f"daily/{name}/base.parquet"
+        for name in (
+            "trading_calendar",
+            "stock_daily",
+            "option_daily",
+            "option_list",
+            "option_stats",
+            iv.TABLE,
+        )
+    ]
+    assert plan([operation], date(2026, 11, 27), date(2026, 12, 28), paths)[operation] == sorted(paths)
+    assert plan([operation], date(2026, 10, 31), date(2026, 12, 31), paths)[operation] == sorted(paths)
+    with pytest.raises(ValueError, match="62 for options"):
+        plan([operation], date(2026, 10, 30), date(2026, 12, 31), paths)
+    with pytest.raises(ValueError, match="31 days"):
+        plan([operation, "stock_daily"], date(2026, 11, 27), date(2026, 12, 28), paths)
+
+
+def test_restatement_sample_rebuilds_only_its_disposable_copy(tmp_path, monkeypatch):
+    from scripts import fulla_backfill_sample as sample
+    from scripts import fulla_snapshot as snapshot
+
+    source = tmp_path / "market_data"
+    source.mkdir()
+    original, _ = _legacy_sessions(source, monkeypatch)
+    base = snapshot.build(tmp_path, source, minimum=1)
+    doc = snapshot.read_manifest(tmp_path, base)
+    groups = sample.plan(["option_iv_restate"], DAYS[0], DAYS[-1], doc["metadata"]["fulla_files"])
+    report = sample.replay(tmp_path, doc, groups, DAYS[0], DAYS[-1], DAYS[-1], None)
+    assert report["publishable"] is False
+    group = report["groups"]["option_iv_restate"]
+    assert group["scope_accepted"] and group["complete"]
+    assert group["tables"][0]["restated_sessions"] == 2
+    assert group["tables"][0]["restated_by_day"][str(DAYS[0])]["changed_fields"] == {
+        "atm_iv": 1,
+        "n_contracts": 1,
+    }
+    assert iv._originals(source) == {
+        original: doc["metadata"]["fulla_files"][original.relative_to(source).as_posix()]
+    }
