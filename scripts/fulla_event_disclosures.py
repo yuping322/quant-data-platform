@@ -1,5 +1,8 @@
 """Recheck legacy event projections against whole, independently queried disclosures."""
 
+import re
+from decimal import Decimal
+
 import numpy as np
 import pandas as pd
 
@@ -45,12 +48,85 @@ def _same(left, right, fields):
     return ordered(left).equals(ordered(right))
 
 
-def _reason_panel(group, summaries, checks):
-    """Each reported reason must carry the exact same full set of ten seats.
+def _named_branch(name):
+    """Never collapse omnibus channels or try to match abbreviated aliases."""
+    if name.count("营业部") != 1 or re.search(
+        r"专用|交易单元|机构|股通|匿名|不详|其他|未知|未披露|合计|某|席位|总部", name
+    ):
+        return False
+    match = re.fullmatch(
+        r"[\u4e00-\u9fff]{2,}?证券(?:股份有限公司|有限责任公司|有限公司)?([\u4e00-\u9fff\d]*)营业部", name
+    )
+    return match is not None and len(match[1].removesuffix("证券")) >= 2
 
-    A projection onto the former, reason-free grain is then unique. Never
-    assign any one of these reasons to an old row or count a repeated trade.
-    """
+
+def _branch_totals(panel):
+    """Count an identical, two-sided branch once for summary arithmetic only."""
+    named = panel.loc[panel.broker.map(_named_branch)]
+    repeated = named.loc[named.broker.duplicated(keep=False)]
+    if repeated.empty:
+        return panel
+    for _, pair in repeated.groupby("broker"):
+        if (
+            len(pair) != 2
+            or set(pair.type) != {"0", "1"}
+            or not pair[["buy_amount", "sell_amount"]].gt(0).all().all()
+            or len(pair[MONEY].drop_duplicates()) != 1
+        ):
+            return None
+    # Preserve every original row (including its side) in the proof and the
+    # archive comparison. Only the independent summary uses this projection.
+    return panel.loc[~(panel.broker.isin(repeated.broker) & panel.type.eq("1"))]
+
+
+def _exact_totals(panel, summary):
+    """Reconcile each published amount, with no inferred zero stored in its place."""
+    for col in MONEY:
+        amounts = panel[col].dropna()
+        if amounts.empty or not np.isfinite(summary[col]):
+            return False
+        total = sum(Decimal(str(value)) for value in amounts)
+        if total != Decimal(str(summary[col])) or (col != "net_amount" and total <= 0):
+            return False
+    return True
+
+
+def _confirm_issuer(fetch, group, checks):
+    """Confirm the complete per-stock, per-day multiset, including noncandidate seats."""
+    if checks.get("issuer_requests", 0) >= 50 or checks.get("issuer_errors", 0) >= 3:
+        return False
+    checks["issuer_requests"] = checks.get("issuer_requests", 0) + 1
+    checks["requests"] += 1
+    try:
+        raw = fetch.pages(
+            "top_inst", trade_date=group.date.iloc[0].strftime("%Y%m%d"), ts_code=group.symbol.iloc[0]
+        )
+        issuer = raw.rename(
+            columns={
+                "trade_date": "date",
+                "ts_code": "symbol",
+                "exalter": "broker",
+                "side": "type",
+                "buy": "buy_amount",
+                "sell": "sell_amount",
+                "net_buy": "net_amount",
+            }
+        )
+        # Tushare omits the synthetic rank. Keep the original rank check
+        # across reasons and compare all provider fields by multiplicity.
+        fields = [field for field in _SEAT if field != "rank" or "rank" in issuer]
+        return (
+            len(issuer) == len(group)
+            and set(fields) <= set(issuer)
+            and _same(group, _standard(issuer, fields), fields)
+        )
+    except Exception:
+        checks["issuer_errors"] = checks.get("issuer_errors", 0) + 1
+        return False
+
+
+def _reason_panel(group, summaries, checks, fetch):
+    """Reconcile all reasons. A differing panel can prove only a common named branch."""
 
     def reject(reason):
         rejected = checks.setdefault("rejected_panels", {})
@@ -73,22 +149,48 @@ def _reason_panel(group, summaries, checks):
     projection = [col for col in _SEAT if col != "reason"]
     if any(panel.type.value_counts().to_dict() != {"0": 5, "1": 5} for panel in panels):
         return reject("seat_counts")
-    if not all(_same(base, panel, projection) for panel in panels[1:]):
-        return reject("different_seats")
+    identical = all(_same(base, panel, projection) for panel in panels[1:])
     if (
-        base[["buy_amount", "sell_amount"]].isna().all(axis=1).any()
-        or base[["buy_amount", "sell_amount"]].lt(0).any().any()
+        group[["buy_amount", "sell_amount"]].isna().all(axis=1).any()
+        or group[["buy_amount", "sell_amount"]].lt(0).any().any()
     ):
         return reject("invalid_amount")
-    # An absent side is not a quoted zero. Require the signed net to
-    # corroborate every reported side and the independent totals to agree.
-    discrepancy = base.buy_amount.fillna(0) - base.sell_amount.fillna(0) - base.net_amount
+    discrepancy = group.buy_amount.fillna(0) - group.sell_amount.fillna(0) - group.net_amount
     totals = base[MONEY].sum(min_count=1).to_numpy(float)
     if discrepancy.abs().gt(0.01).any() or not np.isfinite(totals).all() or not (totals[:2] > 0).all():
         return reject("invalid_net_or_total")
-    if not np.allclose(summaries[MONEY].to_numpy(float), totals, rtol=0, atol=0.01):
+    summary_rows = [_branch_totals(panel) for panel in panels]
+    if any(rows is None for rows in summary_rows):
+        return reject("ambiguous_branch")
+    netted = any(len(rows) != len(panel) for rows, panel in zip(summary_rows, panels, strict=True))
+    # Preserve a direct ten-row match when the published summary itself
+    # includes both sides. Never choose a subset based on the desired total.
+    if identical and np.allclose(summaries[MONEY].to_numpy(float), totals, rtol=0, atol=0.01):
+        return base
+    if identical and not netted:
         return reject("summary_amounts")
-    return base
+
+    # No reason is selected for an old seat. Only exact named branches
+    # occurring with the same sides and amounts in every reason may qualify.
+    common = [
+        broker
+        for broker, claims in base.groupby("broker")
+        if _named_branch(broker)
+        and all(_same(claims, panel.loc[panel.broker.eq(broker)], projection) for panel in panels[1:])
+    ]
+    if not common:
+        return reject("different_seats")
+    by_reason = summaries.set_index("reason")
+    for rows in summary_rows:
+        if not _exact_totals(rows, by_reason.loc[rows.reason.iloc[0]]):
+            return reject("summary_amounts")
+    if not _confirm_issuer(fetch, group, checks):
+        return reject("issuer_unconfirmed")
+    if netted:
+        checks["dual_side_panels"] = checks.get("dual_side_panels", 0) + 1
+    if not identical:
+        checks["common_branch_panels"] = checks.get("common_branch_panels", 0) + 1
+    return base.loc[base.broker.isin(common)]
 
 
 def _seats(fetch, frame, prior, disputed, checks):
@@ -120,7 +222,7 @@ def _seats(fetch, frame, prior, disputed, checks):
             if not is_valid_secucode(symbol):
                 continue
             all_seats = frame.loc[frame.date.eq(day) & frame.symbol.eq(symbol)]
-            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)], checks)
+            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)], checks, fetch)
             if panel is None:
                 continue
             checks["verified_panels"] += 1
@@ -134,7 +236,8 @@ def _seats(fetch, frame, prior, disputed, checks):
                 projected = panel.loc[panel.broker.eq(broker)]
                 fields = [*GROUP, "type", *MONEY]
                 if (
-                    previous[["reason", "rank"]].notna().any().any()
+                    projected.empty
+                    or previous[["reason", "rank"]].notna().any().any()
                     or previous.duplicated(fields).any()
                     or not projected[MONEY].fillna(0).ne(0).any(axis=1).all()
                     or not _same(previous, projected, fields)
@@ -251,6 +354,8 @@ def verify_event_disclosures(fetch, name, frame, report):
             return audit
         checks["verified_rows"] = len(confirmed)
         checks["witness"] = "top_list" if seats else "repurchase.ann_date+issuer"
+        if checks.get("common_branch_panels") or checks.get("dual_side_panels"):
+            checks["witness"] = "top_list+top_inst.ts_code"
         verified = original.loc[sorted(confirmed)]
         checks["evidence"] = _quarantine(source, name, "verified_disclosures", verified)
         remaining = original.drop(index=confirmed)

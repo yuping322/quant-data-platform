@@ -181,3 +181,150 @@ def test_same_seats_under_all_independent_listing_reasons(tmp_path, case):
             assert report["disclosure_checks"]["rejected_panels"] == {"summary_amounts": 1}
         if case == "different":
             assert report["disclosure_checks"]["rejected_panels"] == {"different_seats": 1}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "both_sides",
+        "different",
+        "different_with_overlap",
+        "changed_total",
+        "bad_net",
+        "no_witness",
+        "wrong_day",
+        "wrong_stock",
+        "missing",
+        "repeated",
+        "changed",
+        "anonymous",
+        "ambiguous",
+        "channel",
+        "unnamed",
+        "different_overlap",
+        "gross_summary",
+        "duplicate_archive",
+    ],
+)
+def test_named_branch_requires_each_summary_and_full_issuer_multiset(tmp_path, case):
+    dual = case != "different"
+    changed = case in ("different", "different_with_overlap", "changed_total", "bad_net")
+    names = [f"示例证券股份有限公司上海第{i}证券营业部" for i in range(10)]
+    if dual:
+        names[0] = names[5] = {
+            "anonymous": "机构专用",
+            "ambiguous": "某某证券上海证券营业部",
+            "channel": "沪股通专用",
+            "unnamed": "示例证券股份有限公司营业部",
+        }.get(case, names[0])
+    prior = pd.DataFrame(
+        {
+            "symbol": CODE,
+            "date": DAY,
+            "broker": names,
+            "type": ["0"] * 5 + ["1"] * 5,
+            "buy_amount": 100.0,
+            "sell_amount": 50.0,
+            "net_amount": 50.0,
+        }
+    )
+    if case == "different_overlap":
+        prior.loc[5, ["buy_amount", "net_amount"]] = [101.0, 51.0]
+    second = prior.assign(reason="second")
+    if changed:
+        second.loc[6, ["buy_amount", "net_amount"]] = [101.0, 51.0]
+    if case == "bad_net":
+        second.loc[6, "net_amount"] = 52.0
+    fresh = pd.concat([prior.assign(reason="first"), second], ignore_index=True)
+    # Include a repeated pandas index and reverse the input independently of the issuer.
+    fresh.index = [0] * len(fresh)
+    seen = []
+
+    def pages(api, **params):
+        seen.append((api, params))
+        if api == "top_list":
+            size = 9 if dual and case != "gross_summary" else 10
+            return pd.DataFrame(
+                {
+                    "trade_date": "20261228",
+                    "ts_code": CODE,
+                    "reason": ["first", "second"],
+                    "l_buy": [100.0 * size, 100.0 * size + int(changed)],
+                    "l_sell": 50.0 * size,
+                    "net_amount": [
+                        50.0 * size,
+                        50.0 * size + int(changed) + (0.01 if case == "changed_total" else 0.0),
+                    ],
+                }
+            )
+        if case == "no_witness":
+            raise TimeoutError
+        witness = fresh.rename(
+            columns={
+                "symbol": "ts_code",
+                "date": "trade_date",
+                "broker": "exalter",
+                "type": "side",
+                "buy_amount": "buy",
+                "sell_amount": "sell",
+                "net_amount": "net_buy",
+            }
+        ).reset_index(drop=True)
+        if case == "wrong_day":
+            witness.loc[4, "trade_date"] = date(2026, 12, 27)
+        if case == "wrong_stock":
+            witness.loc[4, "ts_code"] = "600001.SH"
+        if case == "missing":
+            return witness.iloc[:-1]
+        if case == "repeated":
+            witness.loc[4] = witness.loc[3]
+        if case == "changed":
+            witness.loc[4, ["buy", "net_buy"]] = [101.0, 51.0]
+        return witness
+
+    result = _verify(tmp_path, NAME, fresh.iloc[::-1], prior, pages, case == "duplicate_archive")
+    checks = result["disclosure_checks"]
+    assert seen[0] == ("top_list", {"trade_date": "20261228"})
+    assert len(seen) <= 2
+    if len(seen) == 2:
+        assert seen[1] == ("top_inst", {"trade_date": "20261228", "ts_code": CODE})
+    if case == "gross_summary":
+        assert len(seen) == 1 and checks["verified_rows"] == 20
+        assert checks["witness"] == "top_list" and not checks.get("dual_side_panels")
+        assert result["state"] == "ok" and result["added"] == 0
+    elif case in ("both_sides", "different", "different_with_overlap"):
+        assert len(seen) == 2 and checks["issuer_requests"] == 1
+        assert checks["verified_rows"] == (18 if changed else 20)
+        assert checks.get("dual_side_panels", 0) == int(dual)
+        assert checks.get("common_branch_panels", 0) == int(changed)
+        proof = pd.read_parquet(tmp_path / checks["evidence"])
+        if dual:
+            overlap = proof.loc[proof.broker.eq(names[0])]
+            assert len(overlap) == 4 and set(overlap.type) == {"0", "1"}
+        if changed:
+            assert result["state"] == "conflict" and result["existing_key_changes"] == 2
+            assert set(pd.read_parquet(tmp_path / result["review_file"]).broker) == {names[6]}
+        else:
+            assert result["state"] == "ok" and result["added"] == 0
+    else:
+        assert result["state"] == "conflict" and not checks.get("verified_rows")
+        if case in (
+            "anonymous",
+            "ambiguous",
+            "channel",
+            "bad_net",
+            "changed_total",
+            "unnamed",
+            "different_overlap",
+        ):
+            assert len(seen) == 1
+
+
+@pytest.mark.parametrize("exhausted", [{"issuer_errors": 3}, {"issuer_requests": 50}])
+def test_issuer_budget_is_independent_of_the_daily_summary(exhausted):
+    from scripts.fulla_event_disclosures import _confirm_issuer
+
+    checks = {"requests": 7, **exhausted}
+    fetch = SimpleNamespace(pages=lambda *a, **kw: pytest.fail("issuer budget exhausted"))
+    assert not _confirm_issuer(fetch, pd.DataFrame({"symbol": [CODE], "date": [DAY]}), checks)
+    assert checks == {"requests": 7, **exhausted}

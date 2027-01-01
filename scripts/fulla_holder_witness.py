@@ -1,6 +1,9 @@
 """Corroborate tied rankings and unreported counts using public shareholder disclosures."""
 
+import hashlib
+import re
 import time
+from io import BytesIO
 
 import pandas as pd
 import requests
@@ -85,12 +88,6 @@ def _ranks(fetch, group, identity, lookup):
     ranked = _holder_payload(witness, [*columns, "rank"])
     if not ranked[columns].equals(_holder_payload(group, columns)):
         raise _NoWitness("public_holdings")
-    ordered = ranked.sort_values("rank")
-    if (
-        ordered["rank"].tolist() != list(range(1, len(group) + 1))
-        or not ordered.holding_shares.is_monotonic_decreasing
-    ):
-        raise _NoWitness("public_ranks")
     if "HOLD_NUM_CHANGE" in witness:
         changes = _holder_payload(
             witness.rename(columns={"HOLD_NUM_CHANGE": "change"}), ["shareholder_name", "change"]
@@ -99,7 +96,58 @@ def _ranks(fetch, group, identity, lookup):
         both = incoming.change.notna() & changes.change.notna()
         if not changes.change[both].equals(incoming.change[both]):
             raise _NoWitness("public_change")
+    ordered = ranked.sort_values("rank")
+    if (
+        ordered["rank"].tolist() != list(range(1, len(group) + 1))
+        or not ordered.holding_shares.is_monotonic_decreasing
+    ):
+        # Both sources can report a true tie. A rank is then unsuitable as a
+        # unique identifier. Retain the original tied ranks under named keys.
+        expected = ranked.holding_shares.rank(method="min", ascending=False)
+        if len(ranked) >= 10 and expected.duplicated().any() and ranked["rank"].eq(expected).all():
+            return None
+        raise _NoWitness("public_ranks")
     return group.shareholder_name.map(ranked.set_index("shareholder_name")["rank"])
+
+
+def read_confirmed_ties(source, receipt, *, as_of):
+    """Read an explicit, verified whole-filing receipt by holder name, never by position."""
+    path = receipt["file"]
+    stamp, cutoff = pd.Timestamp(receipt["observed_at"]), pd.Timestamp(as_of)
+    if (
+        not re.fullmatch(r"disclosure_review/named_ties/top_shareholders/[a-f0-9]{64}\.parquet", path)
+        or not (source.parent / path).resolve().is_relative_to(source.parent.resolve())
+        or stamp.tzinfo is None
+        or cutoff.tzinfo is None
+        or stamp > shanghai_now()
+    ):
+        raise ValueError("Invalid named filing receipt")
+    raw = (source.parent / path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+        raise ValueError("Named filing digest mismatch")
+    rows = pd.read_parquet(BytesIO(raw))
+    groups = rows.groupby(_FILING, sort=False)
+    ranks = groups.holding_shares.rank(method="min", ascending=False)
+    dates = parse_date_series(rows.pub_date, errors="raise")
+    names = rows.shareholder_name.astype("string").str.strip()
+    if (
+        not len(rows) == receipt["rows"] > 0
+        or not groups.ngroups == receipt["filings"] > 0
+        or rows[[*_FILING, "rank", "holding_shares", "shareholder_name"]].isna().any().any()
+        or not names.str.len().gt(0).all()
+        or rows.assign(shareholder_name=names).duplicated([*_FILING, "shareholder_name"]).any()
+        or groups.size().lt(10).any()
+        or not rows.holding_shares.between(1, 2**53).all()
+        or not rows.holding_shares.mod(1).eq(0).all()
+        or not rows["rank"].eq(ranks).all()
+        or not groups["rank"].nunique().lt(groups.size()).all()
+        or not dates.ge(parse_date_series(rows.report_date, errors="raise")).all()
+        or not dates.dt.date.le(stamp.tz_convert("Asia/Shanghai").date()).all()
+        or not rows.observed_at.eq(stamp).fillna(False).all()
+        or not rows.witness.eq(_RANKS).fillna(False).all()
+    ):
+        raise ValueError("Invalid named filing evidence")
+    return rows.loc[rows.observed_at <= cutoff].reset_index(drop=True)
 
 
 def _count(fetch, group, identity, lookup):
@@ -146,6 +194,7 @@ def check_holder_witnesses(fetch, name, rows, filing, reasons):
     witness = _RANKS if ranked else "+".join(_COUNTS)
     deadline = time.monotonic() + 60
     evidence = []
+    ties = []
     with requests.Session() as session:
         for identity, group in candidates.groupby(_FILING, sort=False):
             symbol, period, pub = identity
@@ -177,10 +226,34 @@ def check_holder_witnesses(fetch, name, rows, filing, reasons):
             except Exception:
                 checks["errors"] += 1
                 continue
+            if ranked and value is None:
+                ties.append(group.copy())
+                continue
             proof = group.copy()
             proof["verified_" + field] = value
             evidence.append(proof)
             checks["verified"] += 1
+    if ties:
+        # Keep these out of the fixed rank-key table. Store the complete
+        # declaration and require a caller-supplied point in time.
+        seen = shanghai_now()
+        named = pd.concat(ties, ignore_index=True).assign(witness=_RANKS, observed_at=seen)
+        path = _quarantine(fetch.source, name, "named_ties", named)
+        receipt = {
+            "file": path,
+            "observed_at": seen.isoformat(),
+            "rows": len(named),
+            "filings": len(ties),
+            "sha256": hashlib.sha256((fetch.source.parent / path).read_bytes()).hexdigest(),
+        }
+        try:
+            saved = read_confirmed_ties(fetch.source, receipt, as_of=seen)
+            pd.testing.assert_frame_equal(saved, named, check_dtype=False, check_exact=True)
+        except (AssertionError, KeyError, TypeError, ValueError, OverflowError):
+            # A bad receipt must not suppress a valid filing elsewhere in the batch.
+            checks["errors"] += 1
+        else:
+            checks["named_ties"] = receipt
     if evidence:
         verified = pd.concat(evidence).assign(witness=witness, observed_at=shanghai_now())
         checks["witness"] = witness

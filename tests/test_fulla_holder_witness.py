@@ -161,3 +161,71 @@ def test_count_requires_both_public_views_and_an_undisputed_absence(tmp_path, mo
         assert checks["public_holder_checks"]["verified"] == 1
     else:
         assert result.empty and checks["holder_held_rows"] == 1
+
+
+@pytest.mark.parametrize("case", ["tie", "incomplete", "wrong_rank", "change"])
+def test_confirmed_public_ties_preserve_names_without_occupying_a_unique_rank(tmp_path, monkeypatch, case):
+    source = tmp_path / "market_data"
+    amounts = [2000, 1900, 1800, 1700, 1600, 1500, 1400, 1300, 1200, 1200, 1200]
+    names = [f"owner {i}" for i in range(len(amounts))]
+    ranks = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9]
+    fresh = pd.DataFrame(
+        {
+            "symbol": CODE,
+            "report_date": PERIOD,
+            "pub_date": PUB,
+            "rank": ranks,
+            "shareholder_name": names,
+            "holding_shares": amounts,
+            "change": 1.0,
+        }
+    )
+
+    def pages(api, **params):
+        return pd.DataFrame(
+            {
+                "ts_code": CODE,
+                "ann_date": "20261228",
+                "end_date": "20261220",
+                "holder_name": names,
+                "hold_amount": amounts,
+                "hold_change": 1.0,
+            }
+        )
+
+    def get(session, url, params, deadline):
+        rows = pd.DataFrame(
+            {
+                "SECURITY_CODE": "600000",
+                "END_DATE": "2026-12-20",
+                "NOTICE_DATE": "2026-12-28",
+                "HOLDER_NAME": names,
+                "HOLD_NUM": amounts,
+                "RANK": ranks,
+                "HOLD_NUM_CHANGE": 1.0,
+            }
+        )
+        if case == "wrong_rank":
+            rows.loc[9, "RANK"] = 8
+        if case == "change":
+            rows.loc[9, "HOLD_NUM_CHANGE"] = 20
+        if case == "incomplete":
+            rows = rows.iloc[:10]
+        return _response(rows.iloc[::-1])
+
+    monkeypatch.setattr(proof, "_request", get)
+    fetch = SimpleNamespace(source=source, pages=pages, start=PERIOD, end=PUB)
+    result, checks = prepare_holder_batch(source, "top_shareholders", fresh, fetch=fetch)
+    assert result.empty and checks["holder_held_rows"] == 11
+    receipt = checks["public_holder_checks"].get("named_ties")
+    if case != "tie":
+        assert receipt is None
+        return
+    stamp = pd.Timestamp(receipt["observed_at"])
+    assert proof.read_confirmed_ties(source, receipt, as_of=stamp - pd.Timedelta(1, "s")).empty
+    saved = proof.read_confirmed_ties(source, receipt, as_of=stamp)
+    assert saved.shareholder_name.tolist() == names and saved["rank"].tolist() == ranks
+    with pytest.raises(ValueError, match="digest"):
+        proof.read_confirmed_ties(source, {**receipt, "sha256": "f" * 64}, as_of=stamp)
+    with pytest.raises(ValueError, match="evidence"):
+        proof.read_confirmed_ties(source, {**receipt, "rows": 10}, as_of=stamp)
