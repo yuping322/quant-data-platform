@@ -285,6 +285,10 @@ def weekly(
             from scripts.fulla_confirmed_observations import accept_observation_version
 
             accept_observation_version(root, name, report[name])
+        if report[name].get("confirmed_field_observations"):
+            from scripts.fulla_confirmed_observations import accept_field_observation_version
+
+            accept_field_observation_version(root, name, report[name])
     return report
 
 

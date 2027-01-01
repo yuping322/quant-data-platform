@@ -44,3 +44,5 @@ option_stats@2025-03-31/2025-05-28;option_stats_rebuild@2026-11-27/2026-12-29
 同一公告中的并列名次不会被重新编号。股东名称、持股数和并列名次经整份公告及独立来源核对后，`public_holder_checks.named_ties` 提供以股东名称区分的整份记录回执。按名次存储的主表仍保留待复核状态。具备原始证据目录的读者可用 `scripts.fulla_holder_witness.read_confirmed_ties(source, receipt, as_of=...)` 核对回执及读取当时已观测的并列名单。试跑只保留汇总，临时文件不会发布。
 
 财务指标、基金净值和溢价的历史更正若没有明确生效时刻，原始发布时间保持不变。经独立查询及双向核验通过，`observation_version` 记录新观测的时间和文件摘要。使用 `scripts.fulla_confirmed_observations.read_observation_version(source, name, version, as_of=...)` 按回执单独读取。两个入口的 `source` 都指向兼容副本的 `market_data` 目录，`as_of` 须带时区。早于复核时刻的查询不会看到这些后续观测。
+
+如果旧财报另含无法单独复核的历史指标，`field_observation_version` 仅保存可逐项复验的字段变更。批量与单公司两次查询须覆盖相同的新值并逐项一致，且所有争议项都要有证据。通过 `scripts.fulla_confirmed_observations.read_field_observation_version(source, name, version, as_of=...)` 按指定时刻读取变更明细。旧指标和整版报表不会被这些明细替换。

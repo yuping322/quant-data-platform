@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers._disclosures import resolve_revisions
 from qdata.providers._free_utils import is_valid_secucode
+from qdata.providers.registry import default_bindings
 from qdata.providers.tushare import (
     FINA_FIELDS,
     _normalize_fina_indicator,
@@ -159,6 +160,45 @@ _INCOME_EXTRAS = {
 }
 
 
+# Only these archival measures may be absent from BOTH current endpoints.
+# They are never included in a new filing or treated as corroborated values.
+_ARCHIVE_MEASURES = {
+    "financial_income": {"adjusted_net_profit", "interest_expense", "interest_income", "operate_net_income"},
+    "fina_indicator": {"equity_to_asset", "free_cash_flow"},
+}
+_ARCHIVE_IDENTITIES = {
+    "ts_code": "symbol",
+    "end_date": "report_date",
+    "ann_date": "pub_date",
+    "announce_date": "pub_date",
+    "f_ann_date": "pub_date",
+}
+# Diagnostic labels are restricted to known schema/endpoint names. Never print
+# arbitrary archive headers, provenance values, or issuer response contents.
+_LEGACY_LABELS = (
+    "_revision_flag update_flag comp_type end_type statDate pubDate report_year report_quarter "
+    "year quarter updated_at created_at _updated_at _fetched_at provider _provider report_period "
+    "report_type source source_id source_name id currency data_source fiscal_year fiscal_quarter "
+    "index __index_level_0__ stock_code secucode n_income n_income_attr_p int_exp int_income "
+    "net_income operating_income revenue oper_cost operate_profit _source_id _schema_version "
+    "version _version _ingested_at _ingest_time _as_of _asof _pub_date _report_date _ann_date "
+    "report_kind statement_type date_type report_name report_year_quarter report_end_date "
+    "announcement_date publication_date trade_code stock_name security_name _origin _method"
+)
+_DIAGNOSTIC_COLUMNS = {
+    *(field for contract in DEFAULT_CONTRACTS.list() for field in contract.field_names),
+    *_ARCHIVE_IDENTITIES,
+    *FINA_FIELDS.split(","),
+    *_LEGACY_LABELS.split(),
+}
+
+
+_ARCHIVE_SOURCES = {
+    name: {binding.source_id for binding in default_bindings() if binding.dataset == name}
+    for name in _ARCHIVE_MEASURES
+}
+
+
 def _count_field(checks, category, field):
     counts = checks.setdefault(category, {})
     counts[field] = counts.get(field, 0) + 1
@@ -171,6 +211,15 @@ def _provider_pair(name, pair, direct, changed, checks):
     old, incoming = pair.iloc[0], pair.iloc[1]
     skip = []
     contract = DEFAULT_CONTRACTS.get(name)
+    known = (
+        {"ap_turnover": METHODS["ap_turnover"], "ocf_to_or": "fina_indicator_vip.ocf_to_or"}
+        if name == "fina_indicator"
+        else {
+            **_INCOME_EXTRAS,
+            "net_profit": "income_vip.n_income",
+            "credit_impairment_loss": "income_vip.credit_impa_loss",
+        }
+    )
     for field in contract.field_names:
         origin, stamp = f"_{field}_source", f"_{field}_pub_date"
         if field in contract.storage_key or origin not in pair or pd.isna(old[origin]):
@@ -188,8 +237,11 @@ def _provider_pair(name, pair, direct, changed, checks):
             old.pub_date
         ):
             continue
-        # The provenance columns are never company metrics. A value, however,
-        # is still checked unless its exact independent source is recognized.
+        if old[origin] != known.get(field):
+            _count_field(checks, "unrecognized_origin", field)
+            continue
+        # A recognized provenance column is not itself a company metric.
+        # The underlying measure is still checked unless independently derived.
         skip.append(origin)
         if dated:
             skip.append(stamp)
@@ -217,14 +269,25 @@ def _provider_pair(name, pair, direct, changed, checks):
 
 
 def _existing_witness(name, pair, direct, keys, changed, checks):
-    """Require a single whole matching version and expose only aggregate field diagnostics."""
+    """Check a whole filing and separately test complete agreement on supplied fields."""
     if direct is None:
         checks["unresolved_identity"] = checks.get("unresolved_identity", 0) + 1
-        return None
+        return None, False
     pair = _provider_pair(name, pair, direct, changed, checks)
     fields = set(DEFAULT_CONTRACTS.get(name).field_names)
-    metrics = pair.columns.union(direct.columns).difference([*keys, "_source", "_revision_flag"])
+    labels = _DIAGNOSTIC_COLUMNS | {f"_{field}_{tag}" for field in fields for tag in ("source", "pub_date")}
+    metrics = pair.columns.union(direct.columns).difference([*keys, "_source"])
     possible = {0, 1}
+    # Separately track the much narrower claim that every supplied cell
+    # is identical to the issuer-specific response. This is not a whole row.
+    corroborated = True
+    if "_source" in pair and pair._source.notna().any():
+        api = _COMPANY[name][0]
+        allowed = _ARCHIVE_SOURCES[name] | {"tushare", api, f"{api}_vip", f"tushare.{api}_vip"}
+        if pd.notna(pair._source.iloc[1]) or pair._source.iloc[0] not in allowed:
+            checks["unrecognized_archive_source"] = checks.get("unrecognized_archive_source", 0) + 1
+            corroborated = False
+            possible.clear()
     has_dispute = False
     candidates = pair.reindex(columns=metrics)
     observed = direct.iloc[0]
@@ -235,25 +298,39 @@ def _existing_witness(name, pair, direct, keys, changed, checks):
             has_dispute = True
         if values.isna().all() and pd.isna(actual):
             continue
-        label = field if field in fields else "other_archive_column"
+        label = field if field in labels else "other_archive_column"
         if pd.isna(actual):
             _count_field(checks, "missing_company_fields", label)
             possible.clear()
+            archive_only = pd.isna(values.iloc[1]) and field not in changed
+            if archive_only and field in _ARCHIVE_MEASURES[name] and np.isfinite(values.iloc[0]):
+                _count_field(checks, "archive_only_measures", field)
+            elif archive_only and field in _ARCHIVE_IDENTITIES:
+                target = _ARCHIVE_IDENTITIES[field]
+                reference = pair.iloc[0][target]
+                if target == "symbol":
+                    corroborated &= values.iloc[0] == reference
+                else:
+                    aliases = parse_date_series(pd.Series([values.iloc[0], reference]), errors="raise")
+                    corroborated &= aliases.iloc[0] == aliases.iloc[1]
+            else:
+                corroborated = False
             continue
         if not np.isfinite(actual) or values.isin([np.inf, -np.inf]).any():
             _count_field(checks, "nonfinite_fields", label)
+            corroborated = False
             possible.clear()
             continue
         matches = values.eq(actual).fillna(False)
+        corroborated &= field in fields and matches.iloc[1]
         possible.intersection_update(values.index[matches])
         if not matches.any():
             _count_field(checks, "unmatched_fields", label)
         elif not matches.all():
             category = "published_fields" if matches.iloc[0] else "incoming_fields"
             _count_field(checks, category, label)
-    if not has_dispute or len(possible) != 1:
-        return None
-    return pair.loc[list(possible)]
+    whole = pair.loc[list(possible)] if has_dispute and len(possible) == 1 else None
+    return whole, has_dispute and corroborated
 
 
 def check_existing_changes(source, name, keys, pages, through, stats):
@@ -274,7 +351,7 @@ def check_existing_changes(source, name, keys, pages, through, stats):
     old = old.loc[~old.index.duplicated(keep=False)]
     api, normalize = _COMPANY[name]
     checks = {"published": 0, "incoming": 0, "unconfirmed": len(changed)}
-    revisions = []
+    revisions, field_pairs = [], []
     failures = 0
     for identity, (_, row) in zip(incoming, changed.iterrows(), strict=True):
         if (
@@ -297,7 +374,13 @@ def check_existing_changes(source, name, keys, pages, through, stats):
         try:
             if name in ("fina_indicator", "financial_income"):
                 direct = _direct_filing(raw, normalize, keys, pair)
-                match = _existing_witness(name, pair, direct, keys, stats.get("changed_fields", {}), checks)
+                match, verified = _existing_witness(
+                    name, pair, direct, keys, stats.get("changed_fields", {}), checks
+                )
+                if verified:
+                    field_pairs.append((archived, direct))
+                    if match is None:
+                        checks["field_only"] = checks.get("field_only", 0) + 1
             else:
                 match = _witness(raw, normalize, keys, pair)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
@@ -316,6 +399,10 @@ def check_existing_changes(source, name, keys, pages, through, stats):
 
         record_observations(source, name, revisions, api, stats)
     stats["existing_filing_checks"] = checks
+    if checks.get("field_only") and len(field_pairs) == len(changed) == stats["existing_key_changes"]:
+        from scripts.fulla_confirmed_observations import record_field_observations
+
+        record_field_observations(source, name, changed, field_pairs, stats)
     # A later return of different values under the *same* PIT identity has no
     # independently dated amendment. Preserve it for review, never overwrite.
     if checks["published"] == len(changed) == stats["existing_key_changes"]:

@@ -147,3 +147,177 @@ def accept_observation_version(source, name, report):
         versioned_fields=report.pop("changed_fields"),
         existing_key_changes=0,
     )
+
+
+def _filing_cells(name, frame):
+    """One long row per supplied measure, never fill values from another source."""
+    contract = DEFAULT_CONTRACTS.get(name)
+    keys = list(contract.storage_key)
+    fields = [f.name for f in contract.fields if f.dtype == "float64"]
+    if (
+        frame[keys].isna().any().any()
+        or keys_for(frame, keys).has_duplicates
+        or frame[frame.columns.difference(keys + fields)].notna().any().any()
+    ):
+        raise ValueError("Invalid filing identity or unrecognized input")
+    measures = frame.reindex(columns=fields)
+    i, j = np.nonzero(measures.notna().to_numpy())
+    cells = frame.iloc[i][keys].reset_index(drop=True)
+    cells["field"] = np.asarray(fields)[j]
+    cells["observed_value"] = measures.to_numpy(dtype=float, na_value=np.nan)[i, j]
+    if not np.isfinite(cells.observed_value).all():
+        raise ValueError("Nonfinite filing")
+    return cells
+
+
+def _field_changes(cells):
+    # Exactly the same historical tolerance as fulla_coverage.unseen. The two
+    # new endpoints must agree exactly, including on otherwise unchanged cells.
+    same = np.isclose(cells.observed_value, cells.published_value, rtol=1e-10, atol=1e-12)
+    return cells.loc[cells.published_value.notna() & ~same]
+
+
+def record_field_observations(source, name, reviewed, pairs, stats):
+    """Retain both current claims for all cells. Never build a replacement statement."""
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    old = pd.concat([prior for prior, _ in pairs], ignore_index=True)
+    direct = pd.concat([issuer for _, issuer in pairs], ignore_index=True)
+    try:
+        cells = _filing_cells(name, reviewed)
+        company = _filing_cells(name, direct)
+        if (
+            not keys_for(old, keys).equals(keys_for(reviewed, keys))
+            or not keys_for(cells, [*keys, "field"]).equals(keys_for(company, [*keys, "field"]))
+            or not cells.observed_value.eq(company.observed_value).all()
+        ):
+            return
+        old.index = keys_for(old, keys)
+        prior = old.reindex(columns=cells.field.unique()).stack()
+        cells["published_value"] = prior.reindex(keys_for(cells, [*keys, "field"])).to_numpy(
+            dtype=float, na_value=np.nan
+        )
+        cells["company_value"] = company.observed_value
+        changes = _field_changes(cells)
+        if changes.field.value_counts().to_dict() != stats["changed_fields"] or keys_for(
+            changes, keys
+        ).nunique() != len(reviewed):
+            return
+        seen = shanghai_now()
+        cells = cells.assign(observed_at=seen, verification_source=_FILING_WITNESSES[name])
+        path = _quarantine(source, name, "confirmed_field_observations", cells)
+        evidence = (source.parent / path).read_bytes()
+        saved = pd.read_parquet(BytesIO(evidence))
+        if (
+            not cells.columns.equals(saved.columns)
+            or not (cells.eq(saved).fillna(False) | (cells.isna() & saved.isna())).all().all()
+        ):
+            return
+        stats["confirmed_field_observations"] = {
+            "rows": len(reviewed),
+            "cells": len(cells),
+            "changes": changes.field.value_counts().to_dict(),
+            "observed_at": seen.isoformat(),
+            "file": path,
+            "sha256": hashlib.sha256(evidence).hexdigest(),
+            "review_file": stats["review_file"],
+            "review_sha256": hashlib.sha256((source.parent / stats["review_file"]).read_bytes()).hexdigest(),
+        }
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        stats["existing_filing_checks"]["invalid_field_evidence"] = True
+
+
+def _verified_table(source, label, name, path, digest):
+    if not re.fullmatch(rf"disclosure_review/{label}/{name}/[a-f0-9]{{64}}\.parquet", path) or not (
+        source.parent / path
+    ).resolve().is_relative_to(source.parent.resolve()):
+        raise ValueError("Invalid field evidence path")
+    payload = (source.parent / path).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("Field evidence checksum mismatch")
+    return pd.read_parquet(BytesIO(payload))
+
+
+def read_field_observation_version(source, name, version, *, as_of):
+    """Return only corrected cells in long form, visible at the actual observation time."""
+    cutoff, seen = pd.Timestamp(as_of), pd.Timestamp(version["observed_at"])
+    if (
+        name not in _FILING_WITNESSES
+        or version.get("dataset") != name
+        or version.get("scope") != "field_changes"
+        or version.get("availability") != "observed_at_only"
+        or seen.tzinfo is None
+        or cutoff.tzinfo is None
+        or seen > shanghai_now()
+    ):
+        raise ValueError("Invalid field observation receipt")
+    reviewed = _verified_table(
+        source, "existing_keys", name, version["review_file"], version["review_sha256"]
+    )
+    cells = _verified_table(source, "confirmed_field_observations", name, version["file"], version["sha256"])
+    keys = list(DEFAULT_CONTRACTS.get(name).storage_key)
+    supplied = _filing_cells(name, reviewed)
+    period = parse_date_series(reviewed.report_date, errors="raise")
+    pub = parse_date_series(reviewed.pub_date, errors="raise")
+    if (
+        not len(reviewed) == version["rows"] > 0
+        or not len(supplied) == len(cells) == version["cells"] > 0
+        or not keys_for(supplied, [*keys, "field"]).equals(keys_for(cells, [*keys, "field"]))
+        or not period.le(pub).all()
+        or not pub.dt.date.le(seen.tz_convert("Asia/Shanghai").date()).all()
+        or (
+            "report_type" in keys
+            and not reviewed.report_type.astype("string").str.fullmatch(r"[1-9]\d*(?:\.0+)?", na=False).all()
+        )
+        or not cells.observed_at.eq(seen).fillna(False).all()
+        or not cells.verification_source.eq(_FILING_WITNESSES[name]).fillna(False).all()
+        or not cells.observed_value.eq(supplied.observed_value).fillna(False).all()
+        or not cells.company_value.eq(supplied.observed_value).fillna(False).all()
+        or cells.published_value.isin([np.inf, -np.inf]).any()
+    ):
+        raise ValueError("Incomplete filing evidence")
+    changes = _field_changes(cells)
+    if (
+        keys_for(changes, keys).nunique() != len(reviewed)
+        or changes.field.value_counts().to_dict() != version["changes"]
+    ):
+        raise ValueError("Incomplete dispute coverage")
+    return changes.loc[
+        changes.observed_at <= cutoff,
+        [*keys, "field", "published_value", "observed_value", "observed_at", "verification_source"],
+    ]
+
+
+def accept_field_observation_version(source, name, report):
+    """Require a timed round trip covering every dispute, including mixed full/field batches."""
+    count = report.get("existing_key_changes", 0)
+    checks = report.get("existing_filing_checks", {})
+    info = report.get("confirmed_field_observations", {})
+    if (
+        name not in _FILING_WITNESSES
+        or not count
+        or report.get("state", "conflict") != "conflict"
+        or not checks.get("field_only")
+        or checks.get("field_only") != checks.get("unconfirmed")
+        or checks.get("incoming", 0) + checks["field_only"] != count
+        or checks.get("published") != 0
+        or any(report.get(k) for k in ("held", "conflicting_rows_held", "ambiguous_review_file", "warning"))
+        or info.get("rows") != count
+        or info.get("review_file") != report.get("review_file")
+        or not report.get("changed_fields")
+        or info.get("changes") != report["changed_fields"]
+    ):
+        return
+    version = dict(info, dataset=name, availability="observed_at_only", scope="field_changes")
+    try:
+        changes = read_field_observation_version(source, name, version, as_of=shanghai_now())
+        if changes.field.value_counts().to_dict() != report["changed_fields"]:
+            return
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return
+    report.update(
+        state="checked",
+        field_observation_version=version,
+        versioned_key_changes=count,
+        versioned_fields=report.pop("changed_fields"),
+        existing_key_changes=0,
+    )
