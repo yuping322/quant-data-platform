@@ -137,11 +137,25 @@ def verify_nav_changes(fetch, source, name, frame, report):
         codes = changed[keys[0]].unique().tolist()
         prior = _select(source, name, keys[0], codes)
         prices = _select(source, "etf_hist", keys[0], codes) if name == "etf_nav_premium" else None
+        revisions = []
         for _, row in changed.iterrows():
             outcome = _verify_one(fetch, name, frame, prior, prices, row, keys, fields, checks)
             if outcome:
                 checks[outcome] += 1
                 checks["unconfirmed"] -= 1
+                if outcome == "incoming":
+                    old = _dated(
+                        prior,
+                        keys[0],
+                        pd.Timestamp(row.date).date(),
+                        row[keys[0]],
+                        pd.Timestamp(row.ann_date).date(),
+                    )
+                    revisions.append((pd.DataFrame([old]), pd.DataFrame([row])))
+        if revisions:
+            from scripts.fulla_confirmed_observations import record_observations
+
+            record_observations(source, name, revisions, "fund_nav", result)
     except Exception:
         # Provider errors may contain credentials. Preserve every original conflict and file.
         checks["errors"] += 1

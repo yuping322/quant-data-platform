@@ -280,4 +280,11 @@ def test_enriched_filing_checks_all_supplier_measures(tmp_path, case, classifica
     check_existing_changes(source, name, columns, company, DAY, stats)
     assert stats["existing_filing_checks"][classification] == 1
     assert stats["existing_key_changes"] == int(classification != "published")
+    if classification == "incoming":
+        reading = pd.read_parquet(tmp_path / stats["confirmed_observations"]["file"])
+        assert reading.roe.item() == 9.0 and reading.published_roe.item() == 8.0
+        assert reading.observed_at.dt.tz is not None
+        assert reading.verification_source.item() == "fina_indicator"
+    else:
+        assert "confirmed_observations" not in stats
     pd.testing.assert_frame_equal(pd.read_parquet(folder / "old.parquet"), old)

@@ -187,6 +187,7 @@ def check_existing_changes(source, name, keys, pages, through, stats):
     old = old.loc[~old.index.duplicated(keep=False)]
     api, normalize = _COMPANY[name]
     checks = {"published": 0, "incoming": 0, "unconfirmed": len(changed)}
+    revisions = []
     failures = 0
     for identity, (_, row) in zip(incoming, changed.iterrows(), strict=True):
         if (
@@ -215,6 +216,11 @@ def check_existing_changes(source, name, keys, pages, through, stats):
             checks["published"] += 1
         else:
             checks["incoming"] += 1
+            revisions.append((archived, pd.DataFrame([row])))
+    if revisions:
+        from scripts.fulla_confirmed_observations import record_observations
+
+        record_observations(source, name, revisions, api, stats)
     stats["existing_filing_checks"] = checks
     # A later return of different values under the *same* PIT identity has no
     # independently dated amendment. Preserve it for review, never overwrite.

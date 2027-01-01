@@ -94,3 +94,71 @@ def prepare_holder_batch(source, name, frame):
     accepted = rows.loc[reasons.loc[rows.index].isna(), columns].copy()
     accepted.attrs.update(frame.attrs)
     return accepted, report
+
+
+def verify_holder_counts(fetch, frame):
+    """Recover a missing/zero count only from two matching, dated lookups of a unique filing."""
+    from qdata.providers._free_utils import is_valid_secucode
+    from qdata.time_utils import parse_date_series
+
+    if frame.empty or not {*_FILING, "num_shareholders"} <= set(frame):
+        return frame
+    raw = frame.num_shareholders
+    invalid = raw.isna() | pd.to_numeric(raw, errors="coerce").eq(0).fillna(False)
+    if not invalid.any():
+        return frame
+    data = frame.reset_index(drop=True).copy()
+    dated = data.assign(
+        report_date=parse_date_series(data.report_date), pub_date=parse_date_series(data.pub_date)
+    )
+    keys = keys_for(dated, _FILING)
+    allowed = invalid.to_numpy(dtype=bool) & ~keys.duplicated(keep=False)
+    repairs = {}
+    checks = {"checked": 0, "recovered": 0, "errors": 0}
+    for i in data.index[allowed][:10]:
+        symbol, period, published = keys[i]
+        if not is_valid_secucode(str(symbol)) or pd.isna(period) or pd.isna(published):
+            continue
+        day = pd.Timestamp(published).date()
+        if not (pd.Timestamp(period).date() <= day and fetch.start <= day <= fetch.end):
+            continue
+        checks["checked"] += 1
+        try:
+            date = day.strftime("%Y%m%d")
+            company = fetch.pages("stk_holdernumber", ts_code=symbol)
+            session = fetch.pages("stk_holdernumber", start_date=date, end_date=date)
+            if (
+                company.empty
+                or session.empty
+                or not company.ts_code.eq(symbol).fillna(False).all()
+                or not parse_date_series(session.ann_date).eq(pd.Timestamp(day)).all()
+            ):
+                continue
+            readings = []
+            for lookup in (company, session):
+                reported = parse_date_series(lookup.end_date).eq(pd.Timestamp(period))
+                announced = parse_date_series(lookup.ann_date).eq(pd.Timestamp(day))
+                values = lookup.loc[lookup.ts_code.eq(symbol) & reported & announced, "holder_num"]
+                if len(values) != 1:
+                    break
+                count = float(values.item())
+                if not 0 < count <= 2**53 or not count.is_integer():
+                    break
+                readings.append(int(count))
+            if len(readings) == 2 and readings[0] == readings[1]:
+                repairs[i] = readings[0]
+        except Exception:
+            checks["errors"] += 1
+            if checks["errors"] >= 3:
+                break
+    if repairs:
+        prior = data.loc[list(repairs)].copy()
+        prior["verified_holder_num"] = pd.Series(repairs)
+        prior["observed_at"] = pd.Timestamp.now(tz="Asia/Shanghai")
+        checks["evidence"] = _quarantine(fetch.source, "shareholder", "original_holder_counts", prior)
+        data["num_shareholders"] = data.num_shareholders.astype(object)
+        for i, value in repairs.items():
+            data.at[i, "num_shareholders"] = value
+        checks["recovered"] = len(repairs)
+    data.attrs["holder_count_checks"] = checks
+    return data

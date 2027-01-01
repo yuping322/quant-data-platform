@@ -105,6 +105,51 @@ def trial(root, mode="weekly", datasets=None, manifest=None, *, disclosures=None
         return _run(stage, root, mode, datasets, manifest, disclosures, announcement_date)
 
 
+def _seat_counts(prior, incoming):
+    """Count candidates per disputed row, without assigning historical seats."""
+    from scripts.fulla_seats import DETAIL, MONEY
+
+    keys = list(incoming.index.names)
+    sizes = incoming.groupby(level=keys, dropna=False).size()
+    old_sizes = prior.groupby(level=keys, dropna=False).size().reindex(sizes.index, fill_value=0)
+    pairs = (
+        prior.assign(_old=range(len(prior)))
+        .reset_index()
+        .merge(incoming.assign(_new=range(len(incoming))).reset_index(), on=keys, suffixes=("", "_new"))
+    )
+
+    def candidates(mask):
+        hits = pairs.loc[mask, ["_old", "_new"]]
+        counts = hits._new.value_counts()
+        return {
+            "none": len(incoming) - len(counts),
+            "one": int(counts.eq(1).sum()),
+            "multiple": int(counts.gt(1).sum()),
+            "one_to_one": int((~hits._old.duplicated(keep=False) & ~hits._new.duplicated(keep=False)).sum()),
+        }
+
+    # Missing sides are never equal to zero. Count a separate set
+    # of candidates that agree with all recorded amounts and seat details.
+    exact = pairs[MONEY].notna().all(axis=1)
+    compatible = pairs[MONEY].notna().sum(axis=1).ge(2) & pairs[MONEY].fillna(0).ne(0).any(axis=1)
+    for col in MONEY + DETAIL:
+        same = pairs[col].eq(pairs[col + "_new"]).fillna(False)
+        if col in MONEY:
+            exact &= same
+        compatible &= pairs[col].isna() | same
+    return {
+        "groups": len(sizes),
+        "old_rows": len(prior),
+        "review_rows": len(incoming),
+        "old_larger_groups": int(old_sizes.gt(sizes).sum()),
+        "new_larger_groups": int(old_sizes.lt(sizes).sum()),
+        "missing_old": {col: int(prior[col].isna().sum()) for col in DETAIL + MONEY},
+        "missing_new": {col: int(incoming[col].isna().sum()) for col in DETAIL + MONEY},
+        "exact_amount_candidates": candidates(exact),
+        "compatible_seat_candidates": candidates(compatible),
+    }
+
+
 def review_counts(root, source, name, item):
     """Measure unresolved discrepancies before the temporary shards disappear.
 
@@ -127,13 +172,18 @@ def review_counts(root, source, name, item):
         fields = [c for c in fulla_coverage.replay_metrics(name) if c in rows]
     if not fields:
         return stats
+    columns = fields
+    if name == "dragon_tiger_detail":
+        from scripts.fulla_seats import DETAIL, MONEY
+
+        columns = MONEY + DETAIL
     source_rows = []
     current = fulla_coverage.keys_for(rows, keys)
     for path in fulla_coverage.files_for(source, name):
         schema = pq.read_schema(path)
         if not set(keys) <= set(schema.names):
             continue
-        cols = [*keys, *(c for c in fields if c in schema.names)]
+        cols = [*keys, *(c for c in columns if c in schema.names)]
         filters = None
         for field in keys:
             if field.endswith("date") and str(schema.field(field).type).startswith("date"):
@@ -143,10 +193,12 @@ def review_counts(root, source, name, item):
                     break
         old = pd.read_parquet(path, columns=cols, filters=filters)
         old.index = fulla_coverage.keys_for(old, keys)
-        source_rows.append(old.loc[old.index.isin(current), cols].reindex(columns=fields))
+        source_rows.append(old.loc[old.index.isin(current), cols].reindex(columns=columns))
     if not source_rows:
         return stats
     prior = pd.concat(source_rows)
+    if name == "dragon_tiger_detail":
+        stats["seats"] = _seat_counts(prior, rows.reindex(columns=columns).set_index(current))
     stats["no_match"] = int((~current.isin(prior.index)).sum())
     unique = prior.loc[~prior.index.duplicated(keep=False)]
     hit = current.isin(unique.index) & ~current.duplicated(keep=False)

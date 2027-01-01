@@ -204,3 +204,20 @@ def test_mixed_witnesses_and_other_quarantine_stay_held(tmp_path):
     ):
         assert _check(root, name, new, bad, pages)["state"] == "conflict"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("name", ["fund_nav", "etf_nav_premium"])
+def test_confirmed_change_separately_timed_and_never_substituted(tmp_path, name):
+    source, frame, report = _setup(tmp_path, name)
+    result = _check(source, name, frame, report, lambda *a, **kw: _lookup(name, 1.1))
+    assert result["state"] == "conflict" and result["existing_key_changes"] == 1
+    info = result["confirmed_observations"]
+    data = pd.read_parquet(tmp_path / info["file"])
+    assert len(data) == info["rows"] == 1
+    assert data.observed_at.dt.tz is not None
+    assert data.observed_at.item() == pd.Timestamp(info["observed_at"])
+    assert data.verification_source.item() == "fund_nav"
+    field = "nav" if name == "fund_nav" else "unit_nav"
+    assert data[field].item() == 1.1 and data[f"published_{field}"].item() == 1.0
+    assert pd.read_parquet(files_for(source, name)[0])[field].item() == 1.0
+    assert data.ann_date.item() == ANN

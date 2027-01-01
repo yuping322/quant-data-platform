@@ -185,3 +185,53 @@ def test_routine_never_publishes_partial_rankings(tmp_path, name, issue):
         assert checked["state"] == "conflict" and checked["held"] == 3
         assert checked["holder_reasons"] == {issue: 3}
         assert set(stored.symbol) == {"600001.SH"}
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_day", "disagree", "duplicate", "invalid", "failed"])
+def test_zero_holder_count_requires_complete_company_and_session_agreement(tmp_path, case):
+    from types import SimpleNamespace
+
+    from scripts.fulla_holder_resolution import verify_holder_counts
+
+    claim = pd.DataFrame(
+        {"symbol": ["600000.SH"], "report_date": PERIOD, "pub_date": PUB, "num_shareholders": 0}
+    )
+    direct = pd.DataFrame(
+        {"ts_code": ["600000.SH"], "end_date": "20260930", "ann_date": "20261030", "holder_num": 2400}
+    )
+
+    def pages(api, **params):
+        if "ts_code" in params:
+            return direct
+        if case == "failed":
+            raise ValueError("unavailable")
+        return {
+            "wrong_day": direct.assign(ann_date="20261029"),
+            "disagree": direct.assign(holder_num=2401),
+            "duplicate": pd.concat([direct, direct]),
+            "invalid": direct.assign(holder_num=0),
+        }.get(case, direct)
+
+    fetch = SimpleNamespace(source=tmp_path / "market_data", pages=pages, start=PERIOD, end=PUB)
+    result = verify_holder_counts(fetch, claim)
+    assert claim.num_shareholders.item() == 0
+    assert result.num_shareholders.item() == (2400 if case == "valid" else 0)
+    checks = result.attrs["holder_count_checks"]
+    assert checks["recovered"] == int(case == "valid")
+    if case == "valid":
+        evidence = pd.read_parquet(tmp_path / checks["evidence"])
+        assert evidence.num_shareholders.item() == 0 and evidence.verified_holder_num.item() == 2400
+
+
+def test_unreadable_holder_date_is_retained_without_attempting_repair(tmp_path):
+    from types import SimpleNamespace
+
+    from scripts.fulla_holder_resolution import verify_holder_counts
+
+    fetch = SimpleNamespace(source=tmp_path, start=PERIOD, end=PUB)
+    frame = pd.DataFrame(
+        {"symbol": ["600000.SH"], "report_date": "unknown", "pub_date": PUB, "num_shareholders": 0}
+    )
+    result = verify_holder_counts(fetch, frame)
+    assert result.attrs["holder_count_checks"]["checked"] == 0
+    assert result.report_date.item() == "unknown"

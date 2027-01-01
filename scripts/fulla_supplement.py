@@ -537,13 +537,15 @@ class Refresh:
             ), "dividend"
         if name == "shareholder":
             from scripts.fulla_filing_resolution import verify_holder_dates
+            from scripts.fulla_holder_resolution import verify_holder_counts
 
             api = "stk_holdernumber"
             data = normalized(
                 self.pages(api, **self.window),
                 {"end_date": "report_date", "ann_date": "pub_date", "holder_num": "num_shareholders"},
             )
-            return verify_holder_dates(self.source, name, api, data, self.pages, self.start, self.end), api
+            data = verify_holder_dates(self.source, name, api, data, self.pages, self.start, self.end)
+            return verify_holder_counts(self, data), api
         if name == "restricted_release":
             data = normalized(self.pages("share_float", **self.window), {"float_date": "release_date"})
             if data.empty:
@@ -1124,6 +1126,8 @@ def update(
 
                 frame, holder_checks = prepare_holder_batch(source, name, frame)
             report = append(source, name, frame, origin)
+            if name == "shareholder" and "holder_count_checks" in frame.attrs:
+                report["holder_count_checks"] = frame.attrs["holder_count_checks"]
             if holder_checks:
                 report.update(holder_checks)
                 if holder_checks.get("holder_held_rows"):
