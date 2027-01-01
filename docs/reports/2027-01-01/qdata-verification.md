@@ -78,3 +78,24 @@
 [分页探针](https://github.com/yuping322/quant-data-platform/actions/runs/53116944886)确认 2026-09-30 一次交易日实际有 26,640 条基金规模记录，其中仅 2,235 条为沪深代码。[修复后核对](https://github.com/yuping322/quant-data-platform/actions/runs/53119572482)在 9 月 29、30 日保留 4,014 条场内份额、排除 24,412 条场外记录。场内代码只表示所在市场，消费端仍需按自己的 ETF 清单筛选。[原生抽查](https://github.com/yuping322/quant-data-platform/actions/runs/53120702393)有 24 个样本直接通过，不代表所有外部接口持续可用。
 
 [审计首次失败](https://github.com/yuping322/quant-data-platform/actions/runs/53112077480)由 DuckDB 查询未读完导致。[9d4a431](https://github.com/yuping322/quant-data-platform/commit/9d4a431)修复后[复查](https://github.com/yuping322/quant-data-platform/actions/runs/53119067852)已能生成汇总，但末次指针对比发现另一批写入已发布。全库审计改用生产互斥队列，保留最后的指针对比。按表抽查仍可独立执行。
+
+
+## 单位、期权与发布版本
+
+[指标发布](https://github.com/yuping322/quant-data-platform/actions/runs/53097449770)生成 `snap_20270101105924_355636b1f7`，共 95,467,860 行。[独立回放](https://github.com/yuping322/quant-data-platform/actions/runs/53132373616)在 50,183 条行情快照样本和对应大宗交易汇总上未再报告字段冲突。
+
+| 表 | 单位已验证 | 其中已换算 | 尚无一致依据 |
+|---|---:|---:|---|
+| 行情快照 | 139,422 | 128,265 | 0 |
+| 大宗交易汇总 | 25 | 23 | 0 |
+| 股票估值 | 本轮未新增 | 0 | 198 条，缺同日参照 73，值冲突 125 |
+| 大宗交易明细 | 本轮未新增 | 0 | 12,687 条，旧成交身份冲突 |
+| 互联互通 | 本轮未新增 | 0 | 482 条，值冲突 396，源值缺失 86 |
+
+[完整三模式演练](https://github.com/yuping322/quant-data-platform/actions/runs/53123762878)从该快照分别构建三个临时副本，日更、周更、月更均为 0 缺表、0 待重试、0 原件替换。待复核分别为 8、15、20 张，月更股票公告使用备用来源。日更待核为龙虎榜明细、ETF 溢价、财务指标、基金净值、回购、股东户数、证券目录及前十大股东。各模式均验回同一正式指针。
+
+[发布提交](https://github.com/yuping322/quant-data-platform/commit/50cc84f)将例行和补跑固定在 [r7](https://github.com/yuping322/quant-data-platform/tree/routine-lake-v2-r7) 对应的 `be24b9963339324a18e3573a706098b4bd0ad8bf`。调度证据只计同一提交、同一已核回执，按实际日历核对，存入私有 `routine-evidence`。独立历史任务使用各自启动时的提交，不能从最新主线推断生产写入版本。
+
+[期权正式重算及补录](https://github.com/yuping322/quant-data-platform/actions/runs/53134871759)生成 `snap_20270101142215_a49563be17`，115 表、525 个分区、1,350 个兼容文件，共 95,468,380 行。22 个部分日保留并重算 176 个已有键，补 22 行。另 71 个到期日补 498 行，核对 17,042 份当日到期合约。共 1,454 个交易日、10,201 行，待补天数为 0。此前[组内外日期重复](https://github.com/yuping322/quant-data-platform/actions/runs/53099333474)曾引起任务在下载后停止，[72c38b2](https://github.com/yuping322/quant-data-platform/commit/72c38b2)将参数检查提前到数据下载前。
+
+[早期份额核对](https://github.com/yuping322/quant-data-platform/actions/runs/53158384290)对 2015 年 1 月 20 个交易日的合规沪深范围核实了 3,700 行，另排除 123 条普通场外代码。19 条场外旧标识及 3 条不规范场内标识另留原件。范围可用，完整性检查仍标为未通过。未根据后缀猜测现代代码。
