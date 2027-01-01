@@ -700,7 +700,17 @@ def coverage(source: Path, feed, weekly, extra, rows):
             age = 0
         # A historical rebuild may already include disclosures beyond the market cutoff.
         cutoff = through if column == "pub_date" and name in WEEKLY_EXTRA_DATASETS else None
-        latest = max_day(source, name, column, through=cutoff)
+        if name == "north_holdings":
+            from scripts.fulla_connect_direction import archive_counts
+
+            markets = archive_counts(source, through)
+            item["archive_markets"] = markets
+            valid_day = markets["latest_northbound"]
+            latest = date.fromisoformat(valid_day) if valid_day else None
+            if latest is None and item.get("state") in {None, "ok", "cached", "checked", "empty"}:
+                item.update(state="unverified", error="no_usable_northbound_records")
+        else:
+            latest = max_day(source, name, column, through=cutoff)
         item["as_of_field"] = column
         item["latest"] = str(latest) if latest else None
         item["freshness"] = (

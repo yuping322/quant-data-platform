@@ -755,6 +755,10 @@ class Refresh:
         return data
 
     def cross_section(self, name):
+        if name == "north_holdings":
+            from scripts.fulla_connect_direction import north_holdings
+
+            return north_holdings(self)
         endpoints = {
             "daily_basic": ("daily_basic", {}),
             "call_auction": ("stk_auction_o", {"vol": "volume", "close": "price"}),
@@ -762,7 +766,6 @@ class Refresh:
             "stock_suspend": ("suspend_d", {}),
             "chip_distribution": ("cyq_perf", {}),
             "option_daily": ("opt_daily", {"vol": "volume", "oi": "open_interest"}),
-            "north_holdings": ("hk_hold", {"vol": "holding_shares", "ratio": "holding_ratio"}),
             "commodity_futures_daily": ("fut_daily", {"vol": "volume", "oi": "open_interest"}),
             "dragon_tiger_detail": (
                 "top_inst",
@@ -1173,6 +1176,10 @@ def update(
                 if witness:
                     origin = f"{origin}+eastmoney.{witness}"
             report = append(source, name, frame, origin)
+            if name == "north_holdings":
+                from scripts.fulla_connect_direction import report_connect
+
+                report_connect(frame, report)
             if name in ("dragon_tiger_detail", "repurchase") and report.get("existing_key_changes"):
                 from scripts.fulla_event_disclosures import verify_event_disclosures
 
