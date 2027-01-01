@@ -10,6 +10,7 @@ import os
 from functools import lru_cache, partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import duckdb
@@ -26,6 +27,7 @@ from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for
 from scripts.fulla_filing_resolution import _company_holders, _holder_payload
 from scripts.fulla_panels import _metadata
+from scripts.fulla_prefetch import ordered_pages
 from scripts.fulla_snapshot import digest
 
 HOLDER_APIS = {
@@ -129,27 +131,44 @@ def _holder_dates(raw, name, rows, report):
 
 
 def _lookup(client):
+    """Cache by actual request shape, not by the report being checked.
+
+    A stock's holder count and dividend queries return all report periods.
+    Only the top-holder endpoints require a period in each company query.
+    """
     failures = 0
 
-    @lru_cache(maxsize=64)
-    def fetch(name, symbol, period):
-        nonlocal failures
-        if client is None or failures >= 3 or not is_valid_secucode(symbol):
+    @lru_cache(maxsize=8192)
+    def fetch(name, *, symbol, period):
+        if client is None or not is_valid_secucode(symbol):
             return pd.DataFrame()
         try:
             if name in DIVIDENDS:
-                data = client.pages("dividend", ts_code=symbol, limit=1000)
-            else:
-                data = _company_holders(
-                    name, HOLDER_APIS[name], partial(client.pages, limit=1000), symbol, period
-                )
+                return client.pages("dividend", ts_code=symbol, limit=1000)
+            return _company_holders(
+                name, HOLDER_APIS[name], partial(client.pages, limit=1000), symbol, period
+            )
         except Exception:
-            failures += 1
-            return pd.DataFrame()
-        failures = 0
-        return data
+            return None
 
-    return fetch
+    reader = SimpleNamespace(pages=fetch, parallel_pages=getattr(client, "parallel_pages", False) is True)
+
+    def lookup(name, requests):
+        nonlocal failures
+        if failures >= 3:
+            return
+        params = ({"symbol": symbol, "period": period} for symbol, period in requests)
+        for key, raw in zip(requests, ordered_pages(reader, name, params), strict=True):
+            if raw is None:
+                failures += 1
+                if failures >= 3:
+                    break
+                continue
+            failures = 0
+            if not raw.empty:
+                yield key, raw
+
+    return lookup
 
 
 def _announcements(name, data, mask, field, stop, lookup):
@@ -157,11 +176,19 @@ def _announcements(name, data, mask, field, stop, lookup):
     keys = ["symbol", "report_date", field]
     if name in DIVIDENDS:
         keys.append("ex_date")
-    for _, rows in data.loc[mask].groupby(keys, dropna=False):
+    candidates = data.loc[mask]
+    reports = parse_date_series(candidates.report_date)
+    per_period = name in ("top_shareholders", "top10_float_shareholders")
+    requests = list(dict.fromkeys(
+        (str(symbol), period if per_period else "")
+        for symbol, period in zip(candidates.symbol, reports.dt.strftime("%Y%m%d"), strict=True)
+    ))
+    inputs = dict(lookup(name, requests))
+    for _, rows in candidates.groupby(keys, dropna=False):
         row = rows.iloc[0]
-        report = parse_date_series([row.report_date]).iloc[0]
-        raw = lookup(name, str(row.symbol), report.strftime("%Y%m%d"))
-        if raw.empty:
+        report = reports.loc[rows.index[0]]
+        raw = inputs.get((str(row.symbol), report.strftime("%Y%m%d") if per_period else ""))
+        if raw is None:
             continue
         try:
             if name in DIVIDENDS:

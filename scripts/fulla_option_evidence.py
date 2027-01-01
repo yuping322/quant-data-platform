@@ -1,4 +1,4 @@
-"""Append complete missing IV sessions from dated SSE/SZSE contract bulletins.
+"""Append missing IV keys only after verifying complete dated SSE/SZSE sessions.
 
 The numeric tail of an adjusted trading code is the ORIGINAL strike. Both
 exchanges publish the new strike in that session's marked short name. Require
@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.providers.tushare_etf import TushareETFProvider, match_option_underlying
 from qdata.time_utils import parse_date_series
 from scripts.fulla_coverage import files_for, read
@@ -34,6 +35,9 @@ from scripts.fulla_panels import _append, _metadata
 from scripts.fulla_views import aggregate_options
 
 TABLE = "etf_option_iv_surface"
+SURFACE_METRICS = tuple(
+    field.name for field in DEFAULT_CONTRACTS.get(TABLE).fields if field.dtype in ("int64", "float64")
+)
 SZSE = "https://www.szse.cn/api/report/ShowReport"
 CODES = {
     "SSE": re.compile(r"(5\d{5})([CP])(\d{4})([MAB])(\d{5})"),
@@ -201,19 +205,55 @@ def _checked_panel(active, bars, stats):
         raise Pending("statistics")
 
 
+def _risk_quotes(day, active, bars, rows):
+    """A closing risk bulletin may omit exactly the contracts expiring today.
+
+    On 2025-04-23 both SSE QQFXZB and SZSE option_hyfxzb published only
+    May, June and September terms. April expirations were still traded:
+    https://www.szse.cn/option/notice/notify/t20250417_612948.html
+    The provider excludes terms with five or fewer days left from every
+    IV metric. This exception applies only at zero days, after full bar
+    and statistics reconciliation. No term is borrowed from another date.
+    """
+    seen = {row[0] for row in rows}
+    expected = set(active.ts_code)
+    if not seen or len(rows) != len(seen) or not seen <= expected:
+        raise Pending("exchange_coverage")
+    if seen == expected:
+        return bars
+    stamp = pd.Timestamp(day)
+    expiring = active.loc[active.maturity_date.eq(stamp) & active.expiry.eq(stamp), "ts_code"]
+    if expected - seen != set(expiring):
+        raise Pending("exchange_coverage")
+    # The IV builder normally validates these before filtering short maturities.
+    mask = bars.ts_code.isin(expiring)
+    excluded = bars.loc[mask]
+    price = pd.to_numeric(excluded.close, errors="coerce")
+    required = price.loc[price.notna() | excluded.volume.ne(0)]
+    if (
+        not np.isfinite(excluded[["volume", "open_interest", "amount"]].to_numpy(float)).all()
+        or not np.isfinite(required.to_numpy(float, na_value=np.nan)).all()
+    ):
+        raise Pending("bars")
+    return bars.loc[~mask]
+
+
 def _surface(day, active, bars, stats, pool):
+    if not all(parse_date_series(panel.date).eq(pd.Timestamp(day)).all() for panel in (bars, stats)):
+        raise Pending("panel_date")
     _checked_panel(active, bars, stats)
     jobs = [pool.submit(fetch, day) for fetch in (_shanghai, _shenzhen)]
     rows = jobs[0].result() + jobs[1].result()
+    eligible = _risk_quotes(day, active, bars, rows)
     master = {row.ts_code: row for row in active.itertuples(index=False)}
-    if len(rows) != len(master) or {r[0] for r in rows} != set(master):
-        raise Pending("exchange_coverage")
     terms = pd.DataFrame([_terms(day, r, master[r[0]]) for r in rows])
-    quotes = bars.rename(columns={"date": "trade_date", "volume": "vol", "open_interest": "oi"})
+    quotes = eligible.rename(columns={"date": "trade_date", "volume": "vol", "open_interest": "oi"})
     result = TushareETFProvider.option_surface_from_bars(terms, quotes)
     if (
         result.empty
         or len(result) != len(stats)
+        or not parse_date_series(result.date).eq(pd.Timestamp(day)).all()
+        or result.underlying_code.duplicated().any()
         or set(result.underlying_code) != set(stats.underlying_code)
         or not np.isfinite(result.atm_iv).all()
         or not result.atm_iv.gt(0).all()
@@ -221,7 +261,31 @@ def _surface(day, active, bars, stats, pool):
         raise Pending("iv_coverage")
     raw = json.dumps(sorted(rows), separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(raw.encode()).hexdigest()
+    result.attrs["expiry_contracts"] = len(bars) - len(eligible)
     return result, digest
+
+
+def _existing_conflicts(existing, surface):
+    """Compare every published measurement and null mask, ignoring only provenance."""
+    previous = existing.set_index("underlying_code")
+    replay = surface.set_index("underlying_code").loc[previous.index]
+    conflicts = {}
+    for col in SURFACE_METRICS:
+        if col not in previous or col not in replay:
+            conflicts[col] = len(previous)
+            continue
+        old, new = previous[col], replay[col]
+        left = pd.to_numeric(old, errors="coerce").to_numpy(float, na_value=np.nan)
+        right = pd.to_numeric(new, errors="coerce").to_numpy(float, na_value=np.nan)
+        # Quotes and counts are exact. Derived ratios and IV may differ only
+        # in floating point rounding, e.g. a different summation order.
+        tolerance = 0.0 if col in {"total_oi", "total_vol", "n_contracts"} else 1e-12
+        same = np.isfinite(left) & np.isfinite(right)
+        same &= np.isclose(left, right, rtol=tolerance, atol=tolerance)
+        same |= old.isna().to_numpy() & new.isna().to_numpy()
+        if not same.all():
+            conflicts[col] = int((~same).sum())
+    return conflicts
 
 
 def _daily_groups(source, name, start, stop):
@@ -243,6 +307,9 @@ def run(source, start, stop, client=None):
     master = _contracts(source)
     pending: dict[str, str] = {}
     evidence: dict[str, str] = {}
+    expiry_by_day: dict[str, int] = {}
+    conflicts: dict[str, dict[str, int]] = {}
+    partial_sessions = checked_rows = partial_rows = 0
     additions = []
     try:
         check_reference(source, start, stop)
@@ -260,10 +327,20 @@ def run(source, start, stop, client=None):
             if day not in stats or day not in bars:
                 pending[day] = "missing_history"
                 continue
-            if day in sealed:
-                if sorted(sealed[day].underlying_code) != sorted(stats[day].underlying_code):
-                    pending[day] = "partial_existing"
-                continue
+            existing = sealed.get(day)
+            if existing is not None:
+                old = existing.underlying_code
+                expected = stats[day].underlying_code
+                if expected.isna().any() or expected.duplicated().any():
+                    pending[day] = "statistics"
+                    continue
+                invalid = old.isna() | old.duplicated(keep=False) | ~old.isin(expected)
+                if invalid.any():
+                    pending[day] = "existing_coverage"
+                    conflicts[day] = {"underlying_code": int(invalid.sum())}
+                    continue
+                if len(old) == len(expected):
+                    continue
             if failures >= 6 or time.monotonic() >= deadline:
                 pending[day] = "transport_unavailable" if failures >= 6 else "time_budget"
                 continue
@@ -273,6 +350,15 @@ def run(source, start, stop, client=None):
                     check_reference(source, stamp.date(), stamp.date())
                 active = master.loc[(master.list_date <= stamp) & (master.expiry >= stamp)]
                 surface, digest = _surface(day, active, bars[day], stats[day], pool)
+                excluded = surface.attrs["expiry_contracts"]
+                if existing is not None:
+                    differences = _existing_conflicts(existing, surface)
+                    if differences:
+                        conflicts[day] = differences
+                        raise Pending("partial_conflict")
+                    surface = surface.loc[~surface.underlying_code.isin(existing.underlying_code)]
+                    if len(surface) + len(existing) != len(stats[day]) or surface.empty:
+                        raise Pending("partial_coverage")
             except Pending as error:
                 failures = 0
                 pending[day] = str(error)
@@ -292,6 +378,12 @@ def run(source, start, stop, client=None):
                 pending[day] = type(error).__name__
             else:
                 failures = 0
+                if existing is not None:
+                    checked_rows += len(existing)
+                    partial_rows += len(surface)
+                    partial_sessions += 1
+                if excluded:
+                    expiry_by_day[day] = excluded
                 additions.append(surface)
                 evidence[day] = digest
     result = _metadata(source, TABLE)
@@ -307,7 +399,18 @@ def run(source, start, stop, client=None):
         sessions=len(days),
         added_sessions=len(evidence),
         complete=not pending,
-        sealed_sessions=len((set(days) & set(sealed)) - set(pending)),
+        sealed_sessions=len((set(days) & set(sealed)) - set(pending) - set(evidence)),
+        partial_sessions=partial_sessions,
+        partial_checked_rows=checked_rows,
+        partial_added_rows=partial_rows,
+        partial_conflicts=conflicts,
+        expiry_sessions=len(expiry_by_day),
+        expiry_contracts=sum(expiry_by_day.values()),
+        expiry_by_day=expiry_by_day,
+        surface_paths={
+            "full_dated_bulletins": len(evidence) - len(expiry_by_day),
+            "dated_bulletins_excluding_same_day_expirations": len(expiry_by_day),
+        },
         pending_sessions=len(pending),
         pending_by_day=pending,
         evidence_sha256=evidence,

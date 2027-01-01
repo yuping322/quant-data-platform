@@ -247,3 +247,49 @@ def test_detect_concurrent_replacement_before_install(tmp_path):
     with pytest.raises(ValueError, match="changed"):
         hygiene.run(source, START, END, SimpleNamespace(pages=lookup))
     assert pd.read_parquet(path).symbol.item() == "000003.SZ"
+
+
+def test_one_company_response_is_reused_across_periods_and_shards(tmp_path):
+    source = tmp_path / "market_data"
+    dates = [(date(2024, 3, 31), date(2024, 4, 20)), (date(2024, 5, 31), date(2024, 6, 10))]
+    calls = []
+    for period, _ in dates:
+        _write(
+            source,
+            "shareholder",
+            pd.DataFrame(
+                {"symbol": [CODE], "report_date": period, "pub_date": EARLY, "num_shareholders": 90}
+            ),
+            str(period),
+            "quarterly",
+        )
+
+    def pages(api, **kwargs):
+        calls.append((api, kwargs))
+        return pd.DataFrame(
+            [
+                {"ts_code": CODE, "end_date": str(period), "ann_date": str(pub), "holder_num": 90}
+                for period, pub in dates
+            ]
+        )
+
+    [info] = hygiene.run(source, START, END, SimpleNamespace(pages=pages, parallel_pages=True))
+    assert calls == [("stk_holdernumber", {"ts_code": CODE, "limit": 1000})]
+    assert info["totals"]["pit_corrected"] == 2
+    for period, pub in dates:
+        assert pd.read_parquet(source / f"quarterly/shareholder/{period}.parquet").pub_date.item() == pub
+
+
+def test_witness_errors_are_not_reinterpreted_as_dates(tmp_path):
+    source = tmp_path / "market_data"
+    frame = pd.concat([_holders().iloc[2:3].assign(symbol=f"{i:06d}.SZ") for i in range(1, 12)])
+    _write(source, "shareholder", frame, "2024", "quarterly")
+    calls = []
+
+    def pages(api, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("outage")
+
+    [info] = hygiene.run(source, START, END, SimpleNamespace(pages=pages))
+    assert len(calls) == 3
+    assert info["files_changed"] == 0 and info["conflicting_rows_held"] == 11

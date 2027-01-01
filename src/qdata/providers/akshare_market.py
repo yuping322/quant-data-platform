@@ -70,9 +70,13 @@ class AkShareMarketProvider:
                         )
                         break
                     except requests.RequestException as exc:
-                        if self.cooldown.rejected(exc):
+                        if self.cooldown.rejected(exc, "sdk"):
+                            if attempt < 2 and self.cooldown.wait_once():
+                                self.cooldown.acquire()
+                                continue
                             return ProviderResponse(
-                                error="EastMoney price request rejected", metadata={"rate_limited": True}
+                                error="EastMoney price request rejected",
+                                metadata={"rate_limited": self.cooldown.reason == "rate_limited"},
                             )
                         if not retryable(exc) or attempt == 2:
                             raise

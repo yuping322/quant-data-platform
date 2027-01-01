@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from http.client import RemoteDisconnected
 from typing import Any
 
@@ -64,37 +66,91 @@ class KlineCooldown:
         self.until = 0.0
         self._next = 0.0
         self._lock = threading.Lock()
+        self._wait_budget = 0
+        self.waited = 0
+        self.rejections = 0
+        self.reason = ""
+        self.leg = ""
+
+    def allow_one_wait(self, seconds: int) -> None:
+        """Only a dedicated probe opts in. Normal fetches fail over immediately."""
+        if not 0 <= seconds <= 360:
+            raise ValueError("Invalid public provider wait budget")
+        with self._lock:
+            if not self.waited:
+                self._wait_budget = seconds
+
+    def remaining(self) -> int:
+        return max(0, math.ceil(self.until - time.monotonic()))
+
+    def wait_once(self) -> bool:
+        """Never shorten a server delay, retry a denial, or consume a second wait."""
+        with self._lock:
+            seconds = self.remaining()
+            if (
+                self.reason not in {"rate_limited", "connection_closed"}
+                or not 0 < seconds <= self._wait_budget
+            ):
+                return False
+            self._wait_budget = 0
+            self.waited = seconds
+        time.sleep(seconds)
+        # Another rejection can extend this deadline during the wait.
+        return self.remaining() == 0
 
     def acquire(self) -> None:
         """Space successful requests across adapters, including the ETF adjustment leg."""
-        with self._lock:
-            self.check()
-            remaining = self._next - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
+        while True:
+            with self._lock:
                 self.check()
-            self._next = time.monotonic() + 5.0
+                remaining = self._next - time.monotonic()
+                if remaining <= 0:
+                    self._next = time.monotonic() + 5.0
+                    return
+            # A previous request may complete with a rejection while we
+            # wait. Leave the lock available so it can extend the deadline.
+            time.sleep(remaining)
 
     def check(self) -> None:
         if time.monotonic() < self.until:
             raise RuntimeError("EastMoney price feed cooling down")
 
-    def rejected(self, exc: Exception) -> bool:
+    def rejected(self, exc: Exception, leg: str = "raw") -> bool:
         response = getattr(exc, "response", None)
-        if not (
-            type(exc).__name__ == "Push2RateLimitError"
-            or getattr(response, "status_code", None) == 429
-            or _remote_close(exc)
+        status = getattr(response, "status_code", None)
+        if status in (401, 403, 407, 451):
+            reason = "access_denied"
+        elif status == 429 or type(exc).__name__ == "Push2RateLimitError":
+            reason = "rate_limited"
+        elif isinstance(exc, requests.exceptions.SSLError):
+            return False
+        elif (
+            _remote_close(exc)
             or "RemoteDisconnected" in str(exc)
             or "Remote end closed connection without response" in str(exc)
         ):
+            reason = (
+                "proxy_closed" if isinstance(exc, requests.exceptions.ProxyError) else "connection_closed"
+            )
+        else:
             return False
         wait = 300
         if response is not None:
-            seconds = response.headers.get("Retry-After", "")
-            if seconds.isdecimal() and len(seconds) < 10:
-                wait = max(wait, int(seconds))
-        self.until = max(self.until, time.monotonic() + wait)
+            header = response.headers.get("Retry-After", "").strip()
+            if header.isdecimal():
+                wait = max(wait, int(header) if len(header) <= 10 else 10**10)
+            elif header:
+                try:
+                    deadline = parsedate_to_datetime(header)
+                    if deadline.tzinfo is not None:
+                        wait = max(wait, math.ceil(deadline.timestamp() - time.time()))
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        with self._lock:
+            self.until = max(self.until, time.monotonic() + wait)
+            self.rejections += 1
+            self.reason = reason
+            self.leg = leg
         return True
 
 

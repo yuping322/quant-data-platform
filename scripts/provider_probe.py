@@ -17,7 +17,9 @@ from qdata.providers import (
     register_tushare_etf_provider,
     register_tushare_provider,
 )
+from qdata.providers._kline import ROUTES, KlineCooldown
 from qdata.quality import contract_gate, dataset_gate
+from qdata.time_utils import parse_date_series
 
 
 def sample(binding: ProviderBinding, session: date, announcement: date) -> ProviderRequest:
@@ -54,13 +56,24 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
     provider = registry.get(binding.source_id)
     if provider is None:
         return {"status": "unsupported"}
+    clock = getattr(provider, "cooldown", None) if binding.source_id in ROUTES else None
+    before = clock.rejections if isinstance(clock, KlineCooldown) else 0
     response = registry.fetch(binding.source_id, request)
     failures = response.metadata.get("failures", {})
     route = {}
     if binding.source_id in failures:
         route["primary_status"] = failures[binding.source_id]
-        if not response.error:
-            route["actual_source"] = response.metadata["actual_source"]
+    actual = response.metadata.get("actual_source")
+    if actual and actual != binding.source_id:
+        route["actual_source"] = actual
+    if isinstance(clock, KlineCooldown) and (clock.rejections > before or clock.remaining()):
+        route.update(
+            rejection=clock.reason,
+            rejected_leg=clock.leg,
+            cooldown_remaining=clock.remaining(),
+            cooldown_waited=clock.waited,
+            new_rejections=clock.rejections - before,
+        )
     if response.error:
         for reason in (
             "Repeated or overlapping provider page",
@@ -85,9 +98,19 @@ def check(registry: ProviderRegistry, binding: ProviderBinding, request: Provide
     if binding.dataset == "financial_balance" and "balance_checks" in frame.attrs:
         route["balance_checks"] = frame.attrs["balance_checks"]
     partition = dataset_gate(frame, partition_field=contract.partition_spec)
+    session_ok = True
+    if binding.source_id in ROUTES and request.end:
+        # This is a completed-session probe. A historical prefix alone is not
+        # evidence that the requested daily bar is available.
+        key = ROUTES[binding.source_id][1]
+        session_ok = False
+        if {"date", key} <= set(frame):
+            target = parse_date_series(frame.date).dt.strftime("%Y-%m-%d").eq(request.end.isoformat()[:10])
+            session_ok = bool(target.any() and set(frame.loc[target, key]) == set(frame[key]))
+        route["session_valid"] = session_ok
     return {
         "status": ("fallback" if "actual_source" in route else "ok")
-        if gate.passed and partition.passed
+        if gate.passed and partition.passed and session_ok
         else "invalid",
         **route,
         "rows": len(frame),
@@ -108,6 +131,11 @@ def main() -> int:
     parser.add_argument("source", choices=("tushare", "free", "eastmoney-kline"))
     parser.add_argument("session", type=date.fromisoformat)
     parser.add_argument("announcement", type=date.fromisoformat)
+    parser.add_argument(
+        "--wait-for-cooldown",
+        action="store_true",
+        help="Allow one public K-line request to resume after a cooldown of at most 360 seconds.",
+    )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     registry = ProviderRegistry()
@@ -117,6 +145,12 @@ def main() -> int:
         )
     else:
         bindings = register_free_providers(registry)
+        if args.wait_for_cooldown:
+            # All K-line adapters share this single per-probe budget.
+            clock = getattr(registry.get("eastmoney.kline.etf_hist"), "cooldown", None)
+            if not isinstance(clock, KlineCooldown):
+                raise SystemExit("Missing shared public price request clock")
+            clock.allow_one_wait(360)
     if args.source == "eastmoney-kline":
         bindings = tuple(b for b in bindings if b.endpoint in ("push2his_kline", "stock_zh_a_hist"))
         if len(bindings) != 3:

@@ -1,7 +1,8 @@
 """Private SPY/VIX revision evidence, outside the market lake and its CURRENT pointer.
 
-Use the issuer's official exchange close for SPY and Cboe's VIX daily close. Trade dates identify US
-sessions only. An observation becomes visible after both responses have
+Use the issuer's official SPY close or two corroborated unadjusted daily
+quotes when the issuer is one session behind. Require Cboe's VIX close.
+Trade dates identify US sessions only. A revision becomes visible after all responses have
 arrived and passed validation. Preopen reads are offline and never rewrite
 files or backdate a newly discovered historical correction.
 """
@@ -28,8 +29,11 @@ from qdata.time_utils import SHANGHAI_TZ, shanghai_now
 
 NEW_YORK = ZoneInfo("America/New_York")
 SOURCE = "ssga.spy.primary_close+cboe.vix.close.v1"
+CORROBORATED = "tencent.spy.raw_day+sina.spy.daily+ssga.spy.prior_close+cboe.vix.close.v1"
 SPY = "https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy"
 VIX = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+TENCENT = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=usSPY.AM,day,,,5,"
+SINA = "https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getDailyK?symbol=SPY"
 # NYSE cash-equity holidays, including the national day of mourning in January 2025.
 # https://ir.theice.com/press/news-details/2025/NYSE-Group-Announces-2026-2027-and-2028-Holiday-and-Early-Closings-Calendar/default.aspx
 # https://www.nyse.com/trade/hours-calendars
@@ -45,6 +49,14 @@ CLOSED = {
 # https://www.nyse.com/trade/hours-calendars
 # https://cdn.cboe.com/resources/indices/governance/Volatility_Index_Methodology_Cboe_Volatility_Index.pdf
 AFTER_CLOSE = time(17, 0)
+# NYSE Arca regular session closing auctions on shortened days.
+EARLY_CLOSE = {
+    2025: {"0703", "1128", "1224"},
+    2026: {"1127", "1224"},
+    2027: {"1126"},
+    2028: {"0703", "1124"},
+    2029: {"0703", "1123", "1224"},
+}
 
 
 def _last_close(at: datetime) -> date:
@@ -63,6 +75,14 @@ def _fetch(url):
     response = requests.get(url, timeout=(10, 30))
     response.raise_for_status()
     return response.content
+
+
+def _previous_session(day):
+    return _last_close(datetime.combine(day, time(12), NEW_YORK))
+
+
+def _sha(payload):
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _spy(payload):
@@ -96,6 +116,58 @@ def _vix(payload):
     return days.iloc[-1].date(), float(data.CLOSE.iloc[-1])
 
 
+def _bar(values):
+    if len(values) != 5 or any(isinstance(x, bool) for x in values):
+        raise ValueError("Invalid SPY daily fields")
+    op, close, high, low, volume = map(float, values)
+    if not np.isfinite([op, close, high, low, volume]).all() or not (
+        volume > 0 and 0 < low <= min(op, close) <= max(op, close) <= high
+    ):
+        raise ValueError("Invalid SPY daily bar")
+    return op, close, high, low
+
+
+def _corroborate(day, prior, prior_close, tencent, sina):
+    """Refuse adjusted histories, extended hours, a missing anchor or a disputed daily bar."""
+    primary = json.loads(tencent)
+    history = json.loads(sina)
+    if primary.get("code") != 0:
+        raise ValueError("Missing Tencent SPY quote")
+    security = primary["data"]["usSPY.AM"]
+    quotes = security.get("day", [])
+    snapshot = security["qt"]["usSPY.AM"]
+    if (
+        not isinstance(history, list)
+        or len(history) < 2
+        or len(quotes) < 2
+        or len(snapshot) < 36
+        or snapshot[2] != "SPY.AM"
+        or snapshot[35] != "USD"
+    ):
+        raise ValueError("Invalid SPY instrument or currency")
+    # The snapshot is a regular-session cross-check only. Never read its
+    # after-hours fields or treat the vendor timestamp as a receipt time.
+    market_time = datetime.strptime(snapshot[30], "%Y-%m-%d %H:%M:%S").replace(tzinfo=NEW_YORK)
+    hour = 13 if day.strftime("%m%d") in EARLY_CLOSE[day.year] else 16
+    if market_time.date() != day or (market_time.hour, market_time.minute) != (hour, 0):
+        raise ValueError("Unexpected SPY closing auction timestamp")
+    expected = [prior.isoformat(), day.isoformat()]
+    for dates in ([r[0] for r in quotes], [r["d"] for r in history]):
+        if dates[-2:] != expected or any(dates.count(d) != 1 for d in expected):
+            raise ValueError("Missing or ambiguous SPY trading dates")
+    bars = [_bar(r[1:]) for r in quotes[-2:]]
+    other = [_bar([r[k] for k in ("o", "c", "h", "l", "v")]) for r in history[-2:]]
+    if bars != other or bars[0][1] != prior_close or float(snapshot[4]) != prior_close:
+        raise ValueError("SPY history or prior issuer close disagrees")
+    if bars[1] != _bar([snapshot[i] for i in (5, 3, 33, 34, 6)]):
+        raise ValueError("SPY closing quote disagrees with daily bar")
+    return bars[1][1]
+
+
+class AwaitingVix(ValueError):
+    """Only a one-session lag can be deferred by an early scheduled attempt."""
+
+
 def _validate(data):
     required = {
         "trade_date",
@@ -107,31 +179,64 @@ def _validate(data):
         "spy_sha256",
         "vix_sha256",
     }
-    if set(data) != required or data.empty or data.isna().any().any() or data.trade_date.duplicated().any():
+    if len(data) != 1 or "source" not in data or data.isna().any().any():
         raise ValueError("Invalid US observation schema or keys")
-    if not data.source.eq(SOURCE).all():
+    hashes = {"spy_sha256", "vix_sha256"}
+    if data.source.item() == CORROBORATED:
+        hashes.update({"spy_sina_sha256", "spy_ssga_sha256"})
+        required.update(hashes | {"issuer_date", "issuer_close"})
+    elif data.source.item() != SOURCE:
         raise ValueError("Unexpected observation source")
-    if not all(data[k].str.fullmatch(r"[a-f0-9]{64}").all() for k in ("spy_sha256", "vix_sha256")):
+    if set(data) != required:
+        raise ValueError("Invalid US observation schema")
+    if not all(data[k].str.fullmatch(r"[a-f0-9]{64}").all() for k in hashes):
         raise ValueError("Missing quote evidence")
     for key in ("requested_at", "observed_at"):
         if data[key].nunique() != 1 or str(data[key].dt.tz) != "Asia/Shanghai":
             raise ValueError("Invalid observation time")
     requested = data.requested_at.iloc[0]
-    if requested > data.observed_at.iloc[0] or any(d != _last_close(requested) for d in data.trade_date):
+    observed = data.observed_at.iloc[0]
+    day = data.trade_date.item()
+    if requested > observed or day != _last_close(requested) or day != _last_close(observed):
         raise ValueError("Invalid US close chronology")
     values = data[["SPY", "VIX"]].to_numpy(float)
+    if data.source.item() == CORROBORATED:
+        if data.issuer_date.item() != _previous_session(day):
+            raise ValueError("Invalid issuer reference date")
+        values = data[["SPY", "VIX", "issuer_close"]].to_numpy(float)
     if not np.isfinite(values).all() or not (values > 0).all():
         raise ValueError("Invalid closing values")
 
 
 def collect(archive: Path):
     requested = shanghai_now()
+    us_day = _last_close(requested)
     spy_response = _fetch(SPY)
-    us_day, spy = _spy(spy_response)
+    issuer_day, spy = _spy(spy_response)
     vix_response = _fetch(VIX)
     vix_day, vix = _vix(vix_response)
-    if us_day != vix_day or us_day != _last_close(requested):
-        raise ValueError("Missing or mismatched last completed US session")
+    if not np.isfinite([spy, vix]).all() or min(spy, vix) <= 0:
+        raise ValueError("Invalid US closing values")
+    if issuer_day != us_day and issuer_day != _previous_session(us_day):
+        raise ValueError(f"Missing SPY session: expected={us_day} issuer={issuer_day}")
+    if vix_day != us_day:
+        details = f"expected={us_day} issuer={issuer_day} cboe={vix_day}"
+        if vix_day == _previous_session(us_day):
+            raise AwaitingVix(details)
+        raise ValueError(f"Missing Cboe session: {details}")
+    evidence = {"source": SOURCE, "spy_sha256": _sha(spy_response)}
+    if issuer_day != us_day:
+        tencent = _fetch(TENCENT)
+        sina = _fetch(SINA)
+        evidence = {
+            "source": CORROBORATED,
+            "spy_sha256": _sha(tencent),
+            "spy_sina_sha256": _sha(sina),
+            "spy_ssga_sha256": _sha(spy_response),
+            "issuer_date": issuer_day,
+            "issuer_close": spy,
+        }
+        spy = _corroborate(us_day, issuer_day, spy, tencent, sina)
     observed = shanghai_now()
     data = pd.DataFrame(
         [
@@ -141,9 +246,8 @@ def collect(archive: Path):
                 "VIX": vix,
                 "requested_at": requested,
                 "observed_at": observed,
-                "source": SOURCE,
-                "spy_sha256": hashlib.sha256(spy_response).hexdigest(),
-                "vix_sha256": hashlib.sha256(vix_response).hexdigest(),
+                **evidence,
+                "vix_sha256": _sha(vix_response),
             }
         ]
     )
@@ -163,10 +267,14 @@ def collect(archive: Path):
             if target.read_bytes() != staged.read_bytes():
                 raise ValueError("Observation collision") from None
     return {
+        "status": "recorded",
         "file": target.name,
         "rows": len(data),
         "last_us_session": str(us_day),
         "observed_at": observed.isoformat(),
+        "source": evidence["source"],
+        "issuer_date": str(issuer_day),
+        "before_shanghai_open": observed.time() < time(9, 30),
         "sha256": digest,
     }
 
@@ -200,11 +308,18 @@ def main(argv=None):
     for name in ("collect", "preopen"):
         sub = methods.add_parser(name)
         sub.add_argument("archive", type=Path)
-        if name == "preopen":
+        if name == "collect":
+            sub.add_argument("--defer-vix", action="store_true", help="Report a one-session Cboe delay")
+        else:
             sub.add_argument("--date", type=date.fromisoformat, required=True)
     args = parser.parse_args(argv)
     if args.mode == "collect":
-        report = collect(args.archive)
+        try:
+            report = collect(args.archive)
+        except AwaitingVix as exc:
+            if not args.defer_vix:
+                raise
+            report = {"status": "pending_vix", "rows": 0, "reason": str(exc)}
     else:
         data = preopen(args.archive, args.date)
         report = {

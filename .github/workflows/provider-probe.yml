@@ -40,7 +40,7 @@ jobs:
           SOURCE: ${{ inputs.source }}
           SESSION: ${{ inputs.session }}
           ANNOUNCEMENT: ${{ inputs.announcement }}
-        run: python -m scripts.provider_probe "$SOURCE" "$SESSION" "$ANNOUNCEMENT"
+        run: python -m scripts.provider_probe "$SOURCE" "$SESSION" "$ANNOUNCEMENT" --wait-for-cooldown
       - name: Check native responses and storage keys
         if: inputs.source == 'tushare'
         env:

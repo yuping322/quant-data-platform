@@ -438,7 +438,16 @@ def parse_eastmoney_kline_payload(
     source_id: str = EM_ETF_HIST_BINDING.source_id,
 ) -> list[dict[str, Any]]:
     """Parse EastMoney ``push2his`` kline JSON into canonical OHLCV rows."""
+    if isinstance(payload, dict) and payload.get("rc", 0) not in (0, "0"):
+        raise ValueError("EastMoney kline response error")
     data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, dict):
+        code, _, _ = normalize_cn_symbol(canonical_code)
+        market = _to_eastmoney_secid(canonical_code)[1].split(".")[0]
+        if ("code" in data and str(data["code"]) != code) or (
+            "market" in data and str(data["market"]) != market
+        ):
+            raise ValueError("EastMoney kline returned another security")
     klines = data.get("klines") if isinstance(data, dict) else None
     if not isinstance(klines, list):
         return []
@@ -537,14 +546,20 @@ class EastMoneyMarketProvider(Provider):
     def _get(
         self, url: str, params: dict[str, Any] | None = None, *, referer: str | None = None
     ) -> tuple[int, bytes]:
+        leg = "adjusted" if params and params.get("fqt") in {"1", "2"} else "raw"
         if url == EM_KLINE_URL:
             self.cooldown.check()
         if self._http_get is not None:
             try:
-                return self._http_get(url, params)
+                status, content = self._http_get(url, params)
+                if url == EM_KLINE_URL and not 200 <= status < 300:
+                    response = requests.Response()
+                    response.status_code = status
+                    raise requests.HTTPError("EastMoney price request failed", response=response)
+                return status, content
             except requests.RequestException as exc:
                 if url == EM_KLINE_URL:
-                    self.cooldown.rejected(exc)
+                    self.cooldown.rejected(exc, leg)
                 raise
         if url == EM_KLINE_URL:
             self.cooldown.acquire()
@@ -557,7 +572,12 @@ class EastMoneyMarketProvider(Provider):
                 resp.raise_for_status()
                 return resp.status_code, resp.content
             except requests.RequestException as exc:
-                if url == EM_KLINE_URL and self.cooldown.rejected(exc):
+                if url == EM_KLINE_URL and self.cooldown.rejected(exc, leg):
+                    if attempt < 2 and self.cooldown.wait_once():
+                        # Resume only the rejected call. In particular an HFQ
+                        # leg never triggers a second raw ETF download.
+                        self.cooldown.acquire()
+                        continue
                     raise
                 if not retryable(exc) or attempt == 2:
                     raise
@@ -590,6 +610,7 @@ class EastMoneyMarketProvider(Provider):
         instruments = resolve_instruments(request.instruments, request.parameters, ())
         if not instruments:
             return ProviderResponse(error="EastMoneyMarketProvider requires at least one instrument symbol")
+        rejections = self.cooldown.rejections
         for sym in instruments:
             canonical, secid = _to_eastmoney_secid(sym)
             if not is_valid_secucode(canonical):
@@ -639,6 +660,8 @@ class EastMoneyMarketProvider(Provider):
 
         meta: dict[str, Any] = {"endpoint": "push2his_kline", "count": len(rows)}
         if failed:
+            if self.cooldown.rejections > rejections and self.cooldown.reason == "rate_limited":
+                meta["rate_limited"] = True
             meta["failed_instruments"] = failed
             if not rows and len(failed) == len(instruments):
                 first_sym, first_err = next(iter(failed.items()))
