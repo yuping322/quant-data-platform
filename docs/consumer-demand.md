@@ -124,6 +124,8 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 ## 维护、证据与重试
 
+当其他进程正在发布时，长时间只读回放可选用 `dry_run=true`、`stable_baseline=true` 并留空 `checkpoint`。该回放与写入任务排同一个队列，开始后会独占当前版本直至验证结束。版本检查和备份要求不变。
+
 使用[历史回补工作流](../.github/workflows/fulla-backfill.yml)。先在临时副本检查 `dry_run=true` 的汇总，发布时仍要校验最新基线。操作名可作为单独的 `tables`，按顺序执行多个窗口时用 `;` 分隔，每段写成 `操作名@YYYY-MM-DD/YYYY-MM-DD`。组内自带日期，表单中的 `start_year` 保持默认 2015，其他日期、断点和单表选项留空或保持关闭。一个阶段失败不切换生产指针。只读[历史抽查](../.github/workflows/fulla-baseline.yml)支持按月核实 `official_indices`、`option_iv_evidence` 及常规历史组。
 
 | 操作 | 检查对象 | 核实与重跑 |

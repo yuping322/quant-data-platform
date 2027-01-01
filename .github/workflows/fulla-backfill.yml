@@ -55,6 +55,10 @@ on:
         description: "For large shard replacements. No checkpoints. Compute 69 min, publish 109 min, restore 65 min"
         type: boolean
         default: false
+      stable_baseline:
+        description: "Queue a long dry run with production writers to keep CURRENT unchanged. No publication."
+        type: boolean
+        default: false
       dry_run:
         description: "Never publish. Leave checkpoint blank for a fully read-only run"
         required: true
@@ -62,7 +66,7 @@ on:
         type: boolean
 
 concurrency:
-  group: ${{ inputs.dry_run && !inputs.checkpoint && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
+  group: ${{ inputs.dry_run && !inputs.checkpoint && !inputs.stable_baseline && format('fulla-verify-{0}', github.run_id) || 'routine-data-lake-update' }}
   cancel-in-progress: false
   queue: max
 

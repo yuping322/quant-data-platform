@@ -240,13 +240,20 @@ def test_workflows_guard_every_publication_and_share_writer_lock():
                 assert step["with"]["path"].endswith("_report.json")
     history = Path(__file__).parents[1] / ".github/workflows/fulla-history.yml"
     isolated = yaml.safe_load(history.read_text())["concurrency"]["group"]
-    assert groups["fulla-backfill"].replace(" && !inputs.checkpoint", "") == isolated
+    assert (
+        groups["fulla-backfill"].replace(" && !inputs.checkpoint && !inputs.stable_baseline", "") == isolated
+    )
     assert groups["routine-data-update"] == isolated.replace(
         "inputs.dry_run &&", "inputs.dry_run && inputs.mode != 'all' &&"
     )
     # Checkpoint saves and three-mode qualification both need one stable writer baseline.
     assert "inputs.dry_run && inputs.mode != 'all' && format(" in groups["routine-data-update"]
-    assert "inputs.dry_run && !inputs.checkpoint" in groups["fulla-backfill"]
+    assert "inputs.dry_run && !inputs.checkpoint && !inputs.stable_baseline &&" in groups["fulla-backfill"]
+    backfill = Path(__file__).parents[1] / ".github/workflows/fulla-backfill.yml"
+    doc = yaml.safe_load(backfill.read_text())
+    inp = doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]["stable_baseline"]
+    assert inp["type"] == "boolean" and inp["default"] is False
+    assert doc["concurrency"]["cancel-in-progress"] is False and doc["concurrency"]["queue"] == "max"
     assert "routine-data-lake-update" in groups["routine-data-update"]
 
 
