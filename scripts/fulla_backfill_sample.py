@@ -15,12 +15,14 @@ from zoneinfo import ZoneInfo
 from scripts import fulla_backfill as bf
 from scripts import fulla_baseline, fulla_release, fulla_snapshot
 from scripts.fulla_index_resolution import BenchmarkError
+from scripts.fulla_market_fields import INPUTS as MARKET_INPUTS
+from scripts.fulla_verified_fields import GROUPS as VERIFIED_FIELDS
 
 OPTIONS = {"option_stats", "option_daily", "option_list"}
 OPTION_EVIDENCE = {"option_iv_evidence", "option_iv_restate"}
 SUPPORTED = (
     set(bf.ALL_TABLES)
-    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices"}))
+    - (set(bf.MAINTENANCE) - (OPTION_EVIDENCE | {"official_indices"} | set(VERIFIED_FIELDS)))
     - {
         "industry",
         "audit_opinion",
@@ -46,6 +48,10 @@ def plan(tables, start, stop, files):
         names = OPTIONS if name in OPTIONS or name == "option_stats_rebuild" else {name}
         if name in ("option_iv_rebuild", "etf_option_iv_surface", *OPTION_EVIDENCE):
             names = OPTIONS | {"etf_option_iv_surface"}
+        if name in VERIFIED_FIELDS:
+            names = VERIFIED_FIELDS[name]
+            if name == "verified_quotes":
+                names = names | MARKET_INPUTS
         if name == "official_indices":
             names = {"index_weight", "index_components", "stock_info", "stock_daily", "stock_suspend"}
         if name in bf.DERIVED_STATEMENTS:
@@ -163,6 +169,10 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                                 "unresolved_by_day",
                                 "filled_rows",
                                 "filled_values",
+                                "filled",
+                                "methods",
+                                "window_rows",
+                                "remaining_null",
                                 "recomputed_keys",
                                 "conflicting_rows_held",
                                 "revisions_resolved",
@@ -199,6 +209,10 @@ def replay(root, doc, groups, start, stop, observed, client, *, confirmed_only=F
                         for item in result["results"]
                     ],
                 }
+                if name in VERIFIED_FIELDS:
+                    # Distinguish successful replay from a net coverage gain.
+                    group["filled_values"] = sum(r["filled_values"] for r in result["results"])
+                    group["coverage_improved"] = bool(group["filled_values"])
         except Exception as exc:
             frame = traceback.extract_tb(exc.__traceback__)[-1]
             group = {

@@ -111,6 +111,15 @@ def test_only_a_matching_issuer_and_public_complete_ranked_filing_can_break_ties
         assert evidence["rank"].tolist() == [1, 2, 2] and evidence.verified_rank.tolist() == [1, 3, 2]
     else:
         assert result.empty and checks["holder_held_rows"] == 3
+        if case in {"rank", "order", "shares", "change", "issuer"}:
+            reason = {
+                "rank": "public_ranks",
+                "order": "public_ranks",
+                "shares": "public_holdings",
+                "change": "public_change",
+                "issuer": "issuer_payload",
+            }[case]
+            assert checks["public_holder_checks"]["rejected_filings"] == {reason: 1}
 
 
 @pytest.mark.parametrize("case", ["valid", "issuer", "latest", "stale", "invalid", "archive", "early"])

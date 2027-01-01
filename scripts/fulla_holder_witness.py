@@ -38,7 +38,7 @@ def _report(session, report, identity, deadline):
     }
     response = _request(session, REPORT_URL, params, deadline)
     if response.get("code") == 9201:
-        raise _NoWitness("No public shareholder statement")
+        raise _NoWitness("missing_statement")
     payload = response.get("result") or {}
     rows = pd.DataFrame(payload.get("data") or [])
     if (
@@ -54,7 +54,7 @@ def _report(session, report, identity, deadline):
         or not parse_date_series(rows.END_DATE).dt.date.eq(period).all()
         or not parse_date_series(dates).dt.date.eq(pub).all()
     ):
-        raise _NoWitness("Unrelated public shareholder statement")
+        raise _NoWitness("other_date_or_security")
     return rows
 
 
@@ -65,15 +65,15 @@ def _ranks(fetch, group, identity, lookup):
         "top_shareholders", "top10_holders", fetch.pages, symbol, period.strftime("%Y%m%d")
     )
     if issuer.empty or not issuer.symbol.eq(symbol).fillna(False).all():
-        return None
+        raise _NoWitness("issuer_scope")
     dates = parse_date_series(issuer.pub_date).dt.date
     same_period = parse_date_series(issuer.report_date).dt.date.eq(period)
     if (same_period & dates.isna()).any():
-        return None
+        raise _NoWitness("issuer_undated")
     issuer = issuer.loc[same_period & dates.eq(pub)]
     fields = list(group.columns.difference(_FILING))
     if not _holder_payload(issuer, fields).equals(_holder_payload(group, fields)):
-        return None
+        raise _NoWitness("issuer_payload")
     witness = lookup(_RANKS).rename(
         columns={
             "HOLDER_NAME": "shareholder_name",
@@ -84,13 +84,13 @@ def _ranks(fetch, group, identity, lookup):
     columns = ["shareholder_name", "holding_shares"]
     ranked = _holder_payload(witness, [*columns, "rank"])
     if not ranked[columns].equals(_holder_payload(group, columns)):
-        return None
+        raise _NoWitness("public_holdings")
     ordered = ranked.sort_values("rank")
     if (
         ordered["rank"].tolist() != list(range(1, len(group) + 1))
         or not ordered.holding_shares.is_monotonic_decreasing
     ):
-        return None
+        raise _NoWitness("public_ranks")
     if "HOLD_NUM_CHANGE" in witness:
         changes = _holder_payload(
             witness.rename(columns={"HOLD_NUM_CHANGE": "change"}), ["shareholder_name", "change"]
@@ -98,14 +98,14 @@ def _ranks(fetch, group, identity, lookup):
         incoming = _holder_payload(group, ["shareholder_name", "change"])
         both = incoming.change.notna() & changes.change.notna()
         if not changes.change[both].equals(incoming.change[both]):
-            return None
+            raise _NoWitness("public_change")
     return group.shareholder_name.map(ranked.set_index("shareholder_name")["rank"])
 
 
 def _count(fetch, group, identity, lookup):
     """Only replace a confirmed absence. A conflicting positive number always blocks the repair."""
     if len(group) != 1 or not (group.num_shareholders.isna() | group.num_shareholders.eq(0)).all():
-        return None
+        raise _NoWitness("disputed_original_count")
     symbol, period, pub = identity
     day = pub.strftime("%Y%m%d")
     for params in ({"ts_code": symbol}, {"start_date": day, "end_date": day}):
@@ -113,23 +113,25 @@ def _count(fetch, group, identity, lookup):
         same_company = raw.ts_code.eq(symbol).fillna(False)
         same_pub = parse_date_series(raw.ann_date).dt.date.eq(pub)
         if not (same_company if "ts_code" in params else same_pub).all():
-            return None
+            raise _NoWitness("count_lookup_scope")
         matches = same_company & same_pub & parse_date_series(raw.end_date).dt.date.eq(period)
         values = pd.to_numeric(raw.loc[matches, "holder_num"], errors="raise")
         if len(values) != 1 or values.fillna(0).item() != 0:
-            return None
+            raise _NoWitness("count_lookup_disagrees")
     counts = []
     for report in _COUNTS:
         row = lookup(report)
         if len(row) != 1:
-            return None
+            raise _NoWitness("multiple_public_counts")
         value = float(row.HOLDER_NUM.item())
         if not 0 < value <= 2**53 or not value.is_integer():
-            return None
+            raise _NoWitness("invalid_public_count")
         if float(row.PRE_HOLDER_NUM.item()) + float(row.HOLDER_NUM_CHANGE.item()) != value:
-            return None
+            raise _NoWitness("unreconciled_count_change")
         counts.append(int(value))
-    return counts[0] if counts[0] == counts[1] else None
+    if counts[0] != counts[1]:
+        raise _NoWitness("different_public_counts")
+    return counts[0]
 
 
 def check_holder_witnesses(fetch, name, rows, filing, reasons):
@@ -164,13 +166,16 @@ def check_holder_witnesses(fetch, name, rows, filing, reasons):
 
             try:
                 value = (_ranks if ranked else _count)(fetch, group, identity, lookup)
-            except _NoWitness:
-                checks["unmatched"] = checks.get("unmatched", 0) + 1
+            except _NoWitness as exc:
+                # Report only fixed aggregate categories, never issuer identifiers.
+                reason = str(exc)
+                rejected = checks.setdefault("rejected_filings", {})
+                rejected[reason] = rejected.get(reason, 0) + 1
+                if reason in {"missing_statement", "other_date_or_security"}:
+                    checks["unmatched"] = checks.get("unmatched", 0) + 1
                 continue
             except Exception:
                 checks["errors"] += 1
-                continue
-            if value is None:
                 continue
             proof = group.copy()
             proof["verified_" + field] = value

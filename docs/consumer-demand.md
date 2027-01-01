@@ -132,6 +132,8 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 | [bse_aliases](../scripts/fulla_member_repair.py) | 北交所新旧代码 | 根据[新旧代码对照表](https://tushare.pro/document/2?doc_id=375)复核另一侧代码。仅在一一对应、上市日及以后、两侧无重复经济记录且原日线收盘核实时接受。保留原始证券日键，证据另记来源代码和映射摘要。与[北交所公告](https://www.bse.cn/service/code_mapping.html)对照，不能仅凭 920 前缀推断旧代码 |
 | [halt_evidence](../scripts/fulla_halts.py) | 停牌原因和复牌日期 | 停牌原因来自与证券及停牌日期匹配的公开记录。复牌日期只写入同时有复牌标识和真实成交的记录。不向停牌日回填未来复牌时间 |
 | [field_repair](../scripts/fulla_field_repair.py) | PCF、PEG、应付账款周转率 | 先补财报与计算基期。按披露时间计算，保留原值。新值同时写入对应的 `_字段名_source` 和 `_字段名_pub_date` |
+| [verified_filings](../scripts/fulla_verified_filings.py) | 合并报表及其视图的可空字段 | 以报告期选窗，按证券、报告期、实际公告日核对。明确请求[利润表](https://tushare.pro/document/2?doc_id=33)、[资产负债表](https://tushare.pro/document/2?doc_id=36)、[现金流量表](https://tushare.pro/document/2?doc_id=44)及[财务指标](https://tushare.pro/document/2?doc_id=79)明细。多版本、既有金额矛盾或缺少核对依据时不补 |
+| [verified_quotes](../scripts/fulla_verified_fields.py) | 同日行情、历史证券名称、利差、离岸汇率和完整周期换手率等 | 仅补缺值。证券名称取同日快照，周月换手率须先复核完整交易日和未复权量价。用前一个已核实的交易日对照人民币金价。离岸汇率单独查询 USDCNH |
 | [history_metrics](../scripts/fulla_metrics.py) | 历史换手率、大宗交易和互联互通单位 | 跳过已核定版本。按同一证券和日期交叉核对。大宗交易复核价格、席位及量额。`market_spot` 对照同日已核定估值，`block_deal_summary` 对照同日全体已核定明细。同一行各金额必须支持相同换算。拒绝按数值大小推断单位。查看 `unit_unverified_reasons` 和 `unit_unverified_by_year` |
 | [hygiene](../scripts/fulla_hygiene.py) | 股东、分红、估值、转债与期货 | 对有证据的缺失或错误值定向修正。只有同一报告、同一组实际数值且唯一可证的公告日才可使用 |
 | [option_iv_evidence](../scripts/fulla_option_evidence.py) | 按交易日重建隐含波动率 | 对齐沪深交易所当日合约名单、调整标志、行权价、到期日、实际行情和已发布统计。当日行情和统计须完整。交易所收盘风险名单若恰好只少了所有当日到期合约，短期限剔除仍按原公式。部分日仅在既有指标和缺值位置相符时补缺键。检查 `pending_by_day`，已完整日不重复写入 |
@@ -142,6 +144,8 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 `publishable` 表示本批符合切换要求。仍需检查 `complete`、`missing_days`、`benchmark_lag`、`unresolved`、`pending_by_day` 和争议行数。新增 0 行只说明本次未写入。可验证的完整交易日允许独立补齐，未确认的交易日仍保留缺口。相同来源生成两张表时，核实源数据影响范围要按底层事件去重。
 
 ### 隔离争议并验证其余公告
+
+这两组也支持在[历史抽查](../.github/workflows/fulla-baseline.yml)中以 `history_tables` 分别试跑。检查 `window_rows`、`filled`、`methods` 和 `remaining_null`。后者统计窗口内本次参与计算的字段在目标列上仍为空的行数。执行通过可以没有新增，实际改善以 `filled_values` 为准。物理文件的 `_字段名_source` 记录来源和推导方法，可用 `store.read_paths` 复核。发布前同时核对分区的类型和非空计数。
 
 历史回补和隔离试采均默认关闭 `confirmed_only`。此选项限于 `fund_nav`、`etf_nav_premium`、`shareholder`、`top_shareholders` 和 `top10_float_shareholders`。启用后，净值仅可隔离两次查询都明确无价格和公告、同一市场基金日唯一且其他指标一致的记录。正净值缺公告时，只有同一基金日、同价且原始指标一致的独立回执才可补入真实公告日。两次一致且都没有公告时单独隔离，无法复核的冲突仍阻断。股东披露按整份公告核验，单行存疑会保留整份原件。已有公告的存量键冲突仍会阻断本批发布。
 

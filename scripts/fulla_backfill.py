@@ -1501,6 +1501,12 @@ def run_backfill(
         name = result["table"]
         if verification["by_table"].get(name, 0) != result["rows_after"]:
             raise ValueError(f"Row count mismatch for {name}")
+        if result.get("physical_counts") and result.get("maintenance") in (
+            "verified_filings", "verified_quotes"
+        ):
+            from scripts.fulla_verified_fields import verify_payload
+
+            verify_payload(root, ro.catalog.snapshot_partitions(new_sid, name), result)
         if result["status"] == "ok" and (
             result.get("maintenance") or name in CONFIRMED_TABLES or name == "etf_share_flow"
         ):

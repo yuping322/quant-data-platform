@@ -31,7 +31,21 @@ def _verify(root, name, fresh, old, pages, duplicate=False):
 
 
 @pytest.mark.parametrize(
-    "case", ["exact", "issuer", "day", "missing", "amount", "price", "executed", "duplicate", "two", "failed"]
+    "case",
+    [
+        "exact",
+        "mixed",
+        "dated",
+        "issuer",
+        "day",
+        "missing",
+        "amount",
+        "price",
+        "executed",
+        "duplicate",
+        "two",
+        "failed",
+    ],
 )
 def test_unexecuted_proposal_needs_two_complete_additional_witnesses(tmp_path, case):
     old = pd.DataFrame(
@@ -50,6 +64,12 @@ def test_unexecuted_proposal_needs_two_complete_additional_witnesses(tmp_path, c
     if case == "price":
         old["price_high"] = None
     rows = old.assign(end_date=None)
+    if case in ("mixed", "dated"):
+        # Real batches include completed reports alongside undated proposals.
+        # In the per-issuer query all end dates can be missing.
+        done = old.assign(symbol="600001.SH", status="完成", repurchase_shares=2000.0)
+        old = pd.DataFrame([old.iloc[0].to_dict(), done.iloc[0].to_dict()])
+        rows = old.assign(end_date=[None, DAY])
     if case == "amount":
         rows["repurchase_amount"] = 30000.0
     order = []
@@ -73,7 +93,12 @@ def test_unexecuted_proposal_needs_two_complete_additional_witnesses(tmp_path, c
         )
         if case == "day" and "ann_date" in params:
             return raw.assign(ann_date="20261227")
+        if case in ("mixed", "dated") and "ann_date" in params:
+            done = raw.assign(ts_code="600001.SH", proc="完成", vol=2000.0, end_date="20261228")
+            return pd.DataFrame([raw.iloc[0].to_dict(), done.iloc[0].to_dict()])
         if "ts_code" in params:
+            if case == "dated":
+                return raw.assign(end_date="20261130")
             if case == "issuer":
                 return raw.assign(high_limit=9.0)
             if case == "missing":
@@ -83,7 +108,7 @@ def test_unexecuted_proposal_needs_two_complete_additional_witnesses(tmp_path, c
         return raw
 
     report = _verify(tmp_path, "repurchase", rows, old, pages, case == "duplicate")
-    if case == "exact":
+    if case in ("exact", "mixed"):
         assert report["state"] == "ok" and report["added"] == 0
         assert report["disclosure_checks"]["verified_rows"] == 1
         assert order == [
@@ -152,3 +177,7 @@ def test_same_seats_under_all_independent_listing_reasons(tmp_path, case):
     else:
         assert report["state"] == "conflict"
         assert not report["disclosure_checks"].get("verified_rows")
+        if case == "disagree":
+            assert report["disclosure_checks"]["rejected_panels"] == {"summary_amounts": 1}
+        if case == "different":
+            assert report["disclosure_checks"]["rejected_panels"] == {"different_seats": 1}

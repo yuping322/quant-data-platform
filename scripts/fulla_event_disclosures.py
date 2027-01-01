@@ -26,7 +26,9 @@ def _standard(rows, fields):
     data = rows.reindex(columns=fields).copy()
     for col in fields:
         if col.endswith("date"):
-            data[col] = parse_date_series(data[col], errors="raise").dt.date
+            # pandas retains datetime64 for an all-NaT column, while mixed
+            # batches produce object dates. Keep identical null masks comparable.
+            data[col] = parse_date_series(data[col], errors="raise").dt.date.astype(object)
         elif col in MONEY + _MEASURES + ["rank"]:
             data[col] = pd.to_numeric(data[col], errors="raise").astype(float)
         else:
@@ -43,44 +45,49 @@ def _same(left, right, fields):
     return ordered(left).equals(ordered(right))
 
 
-def _reason_panel(group, summaries):
+def _reason_panel(group, summaries, checks):
     """Each reported reason must carry the exact same full set of ten seats.
 
     A projection onto the former, reason-free grain is then unique. Never
     assign any one of these reasons to an old row or count a repeated trade.
     """
+
+    def reject(reason):
+        rejected = checks.setdefault("rejected_panels", {})
+        rejected[reason] = rejected.get(reason, 0) + 1
+
     reasons = group.reason.unique()
+    if len(reasons) < 2:
+        return reject("single_reason")
+    if set(reasons) != set(summaries.reason) or summaries.reason.duplicated().any():
+        return reject("summary_reasons")
     if (
-        len(reasons) < 2
-        or set(reasons) != set(summaries.reason)
-        or summaries.reason.duplicated().any()
-        or group[GROUP + DETAIL + ["net_amount"]].isna().any().any()
+        group[GROUP + DETAIL + ["net_amount"]].isna().any().any()
         or group.duplicated(GROUP + DETAIL).any()
         or group.duplicated([*GROUP, "type", "reason", *MONEY]).any()
         or group[MONEY].isin([np.inf, -np.inf]).any().any()
     ):
-        return None
+        return reject("invalid_seat")
     panels = [panel for _, panel in group.groupby("reason")]
     base = panels[0]
     projection = [col for col in _SEAT if col != "reason"]
+    if any(panel.type.value_counts().to_dict() != {"0": 5, "1": 5} for panel in panels):
+        return reject("seat_counts")
+    if not all(_same(base, panel, projection) for panel in panels[1:]):
+        return reject("different_seats")
     if (
-        base.type.value_counts().to_dict() != {"0": 5, "1": 5}
-        or not all(_same(base, panel, projection) for panel in panels[1:])
-        or base[["buy_amount", "sell_amount"]].isna().all(axis=1).any()
+        base[["buy_amount", "sell_amount"]].isna().all(axis=1).any()
         or base[["buy_amount", "sell_amount"]].lt(0).any().any()
     ):
-        return None
+        return reject("invalid_amount")
     # An absent side is not a quoted zero. Require the signed net to
     # corroborate every reported side and the independent totals to agree.
     discrepancy = base.buy_amount.fillna(0) - base.sell_amount.fillna(0) - base.net_amount
     totals = base[MONEY].sum(min_count=1).to_numpy(float)
-    if (
-        discrepancy.abs().gt(0.01).any()
-        or not np.isfinite(totals).all()
-        or not (totals[:2] > 0).all()
-        or not np.allclose(summaries[MONEY].to_numpy(float), totals, rtol=0, atol=0.01)
-    ):
-        return None
+    if discrepancy.abs().gt(0.01).any() or not np.isfinite(totals).all() or not (totals[:2] > 0).all():
+        return reject("invalid_net_or_total")
+    if not np.allclose(summaries[MONEY].to_numpy(float), totals, rtol=0, atol=0.01):
+        return reject("summary_amounts")
     return base
 
 
@@ -113,7 +120,7 @@ def _seats(fetch, frame, prior, disputed, checks):
             if not is_valid_secucode(symbol):
                 continue
             all_seats = frame.loc[frame.date.eq(day) & frame.symbol.eq(symbol)]
-            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)])
+            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)], checks)
             if panel is None:
                 continue
             checks["verified_panels"] += 1

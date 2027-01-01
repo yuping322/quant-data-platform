@@ -35,6 +35,8 @@ MAINTENANCE = (
     "member_repair",
     "bse_aliases",
     "field_repair",
+    "verified_filings",
+    "verified_quotes",
     "halt_evidence",
     "hygiene",
     "option_iv_evidence",
@@ -149,6 +151,10 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         from scripts.fulla_member_repair import run as member_repair
 
         return member_repair(source, start, stop, client)
+    if operation in ("verified_filings", "verified_quotes"):
+        from scripts.fulla_verified_fields import run as verified_fields
+
+        return verified_fields(source, operation, start, stop, client)
     if operation == "field_repair":
         from scripts.fulla_field_repair import run as field_repair
 
