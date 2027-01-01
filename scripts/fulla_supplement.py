@@ -1131,8 +1131,17 @@ def update(
             if name in ("shareholder", "top_shareholders", "top10_float_shareholders"):
                 from scripts.fulla_holder_resolution import prepare_holder_batch
 
-                frame, holder_checks = prepare_holder_batch(source, name, frame)
+                frame, holder_checks = prepare_holder_batch(
+                    source, name, frame, fetch=fetch if live else None
+                )
+                witness = holder_checks.get("public_holder_checks", {}).get("witness")
+                if witness:
+                    origin = f"{origin}+eastmoney.{witness}"
             report = append(source, name, frame, origin)
+            if name in ("dragon_tiger_detail", "repurchase") and report.get("existing_key_changes"):
+                from scripts.fulla_event_disclosures import verify_event_disclosures
+
+                report = verify_event_disclosures(fetch, name, frame, report)
             if name == "shareholder" and "holder_count_checks" in frame.attrs:
                 report["holder_count_checks"] = frame.attrs["holder_count_checks"]
             if holder_checks:
@@ -1141,9 +1150,11 @@ def update(
                     held = report.get("held", 0) + holder_checks["holder_held_rows"]
                     report.update(state="conflict", held=held)
             if name in ("fund_nav", "etf_nav_premium") and report.get("existing_key_changes"):
+                from scripts.fulla_confirmed_observations import accept_observation_version
                 from scripts.fulla_nav_resolution import verify_nav_changes
 
                 report = verify_nav_changes(fetch, source, name, frame, report)
+                accept_observation_version(source, name, report)
             if (
                 name == "stock_announcement"
                 and origin == "eastmoney.ann"

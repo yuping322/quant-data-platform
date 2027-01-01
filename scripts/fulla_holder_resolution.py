@@ -52,7 +52,7 @@ def _replay_ties(source, name, rows, filing, reasons):
     return confirmed
 
 
-def prepare_holder_batch(source, name, frame):
+def prepare_holder_batch(source, name, frame, *, fetch=None):
     """Keep whole, uncontested announcements and preserve every rejected row."""
     if frame.empty:
         return frame, {}
@@ -74,6 +74,10 @@ def prepare_holder_batch(source, name, frame):
         recovered = _replay_ties(source, name, rows, filing, reasons)
         if recovered:
             report["verified_rank_replays"] = recovered
+    if fetch is not None and name in ("top_shareholders", "shareholder"):
+        from scripts.fulla_holder_witness import check_holder_witnesses
+
+        report.update(check_holder_witnesses(fetch, name, rows, filing, reasons))
     candidates = rows.loc[reasons.loc[rows.index].isna()]
     if not candidates.empty:
         conflicts = _archived_holder_conflicts(source, name, candidates)
