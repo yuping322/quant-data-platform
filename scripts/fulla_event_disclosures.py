@@ -125,12 +125,29 @@ def _confirm_issuer(fetch, group, checks):
         return False
 
 
-def _reason_panel(group, summaries, checks, fetch):
+def _reason_panel(group, summaries, checks, fetch, public=None):
     """Reconcile all reasons. A differing panel can prove only a common named branch."""
 
     def reject(reason):
         rejected = checks.setdefault("rejected_panels", {})
         rejected[reason] = rejected.get(reason, 0) + 1
+        if public is None or reason not in {"summary_amounts", "ambiguous_branch"}:
+            return None
+        # An inconclusive gross/net aggregation must never decide a disputed
+        # seat. Require an independent publication of both complete sides and
+        # every reported summary, plus the complete issuer re-query. Never
+        # assign an old claim to a reason, a channel or a repeated branch.
+        named = [
+            broker
+            for broker, claims in base.groupby("broker")
+            if len(claims) == 1
+            and _named_branch(broker)
+            and all(_same(claims, panel.loc[panel.broker.eq(broker)], projection) for panel in panels[1:])
+        ]
+        if named and public.confirm(group, summaries) and _confirm_issuer(fetch, group, checks):
+            checks["public_branch_panels"] = checks.get("public_branch_panels", 0) + 1
+            return base.loc[base.broker.isin(named)]
+        return None
 
     reasons = group.reason.unique()
     if len(reasons) < 2:
@@ -195,6 +212,11 @@ def _reason_panel(group, summaries, checks, fetch):
 
 def _seats(fetch, frame, prior, disputed, checks):
     approved = []
+    public = None
+    if getattr(fetch, "trial_seat_witness", False) is True:
+        from scripts.fulla_seat_witness import PublicSeats
+
+        public = PublicSeats(fetch.source, checks)
     old = prior.groupby(GROUP, sort=False)
     for day, rows in disputed.groupby("date"):
         if not fetch.start <= day <= fetch.end or checks["errors"] >= 3:
@@ -222,7 +244,7 @@ def _seats(fetch, frame, prior, disputed, checks):
             if not is_valid_secucode(symbol):
                 continue
             all_seats = frame.loc[frame.date.eq(day) & frame.symbol.eq(symbol)]
-            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)], checks, fetch)
+            panel = _reason_panel(all_seats, table.loc[table.symbol.eq(symbol)], checks, fetch, public)
             if panel is None:
                 continue
             checks["verified_panels"] += 1
@@ -356,6 +378,8 @@ def verify_event_disclosures(fetch, name, frame, report):
         checks["witness"] = "top_list" if seats else "repurchase.ann_date+issuer"
         if checks.get("common_branch_panels") or checks.get("dual_side_panels"):
             checks["witness"] = "top_list+top_inst.ts_code"
+        if checks.get("public_branch_panels"):
+            checks["witness"] = "top_list+top_inst.ts_code+eastmoney.buy_sell_summary"
         verified = original.loc[sorted(confirmed)]
         checks["evidence"] = _quarantine(source, name, "verified_disclosures", verified)
         remaining = original.drop(index=confirmed)

@@ -313,7 +313,9 @@ def _run(root, output, mode, datasets=None, manifest=None, selected=None, announ
                 announcement_date=announcement_date,
             )
         result = (
-            fulla_supplement.update(source, end, mode, now, datasets=datasets, disclosures=disclosures)
+            fulla_supplement.update(
+                source, end, mode, now, datasets=datasets, disclosures=disclosures, trial_seat_witness=True
+            )
             if datasets
             else {}
         )

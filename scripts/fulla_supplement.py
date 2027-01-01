@@ -1053,6 +1053,7 @@ def update(
     retry_only=False,
     disclosures=None,
     cached_coverage=None,
+    trial_seat_witness=False,
 ):
     from scripts.fulla_market_revisions import MARKET_WITNESSES, verify_market_changes
     from scripts.fulla_requirements import projections
@@ -1089,6 +1090,7 @@ def update(
         refresh = Refresh(source, end, observed, days, shared)
         if live:
             refresh.share_clock = shanghai_now
+            refresh.trial_seat_witness = trial_seat_witness
         return refresh
 
     @cache
