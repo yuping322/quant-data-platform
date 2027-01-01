@@ -305,3 +305,38 @@ def test_snapshot_replay_reports_coverage_separately_and_never_changes_base(tmp_
     assert item["filled_values"] == int(eligible)
     assert item["tables"][0]["remaining_null"]["yield_us_spread_10_2"] == int(not eligible)
     assert not report["publishable"] and sample.fulla_snapshot.inventory(source)[1] == files
+
+
+@pytest.mark.parametrize("fault", ["timeout", "repeat", "forbidden", "bad_page"])
+def test_retry_only_genuine_timeouts_from_first_page_without_reusing_any_old_rows(fault):
+    from types import SimpleNamespace
+
+    import requests
+
+    from scripts.fulla_backfill import TushareBackfillClient
+
+    row = Client().rows["cashflow_vip"][0]
+    calls = []
+
+    def page(**kwargs):
+        limit, offset = kwargs["limit"], kwargs["offset"]
+        calls.append((limit, offset))
+        if limit == 500 and offset == 0:
+            return pd.DataFrame([{**row, "recp_tax_rends": 2}] * 500)
+        if fault == "forbidden":
+            raise requests.Timeout("权限 denied")
+        if fault == "bad_page":
+            raise RuntimeError("unclassified failure")
+        if limit == 500 or fault == "repeat":
+            raise requests.Timeout("read timeout")
+        return pd.DataFrame([row])
+
+    client = TushareBackfillClient(pro=SimpleNamespace(cashflow_vip=page), max_retries=1, min_interval_sec=0)
+    if fault == "timeout":
+        checked = fi._page(client, "cashflow_vip", "20240331")
+        assert checked.recp_tax_rends.tolist() == [1]
+    else:
+        expected = {"repeat": TimeoutError, "forbidden": PermissionError, "bad_page": RuntimeError}
+        with pytest.raises(expected[fault]):
+            fi._page(client, "cashflow_vip", "20240331")
+    assert calls == [(500, 0), (500, 500)] + ([(250, 0)] if fault in {"timeout", "repeat"} else [])

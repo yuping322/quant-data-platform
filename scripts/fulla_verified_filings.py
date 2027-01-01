@@ -66,7 +66,17 @@ def _agree(existing, observed, mapping, minimum=2):
 
 def _page(client, api, period):
     cols = FIELDS[api]
-    raw = client.pages(api, period=period, fields=f"ts_code,ann_date,end_date,{cols}", limit=1000)
+    fields = f"ts_code,ann_date,end_date,{cols}"
+    print(f"Checking {api} period={period}", flush=True)
+    try:
+        raw = client.pages(api, period=period, fields=fields, limit=500 if api == "cashflow_vip" else 1000)
+    except TimeoutError:
+        # Start again at offset zero. Never splice pages from independent responses.
+        print(f"::warning::{api} period={period} timed out. Re-reading the entire quarter.", flush=True)
+        try:
+            raw = client.pages(api, period=period, fields=fields, limit=250)
+        except TimeoutError:
+            raise TimeoutError(f"Failed complete quarter {api} period={period}") from None
     if raw.empty:
         return pd.DataFrame()
     if not {"ts_code", "ann_date", "end_date"} <= set(raw):

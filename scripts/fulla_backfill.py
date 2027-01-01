@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import numpy as np
 import pandas as pd
+import requests
 
 from qdata.api import DataQuery, ResultStatus, open_client
 from qdata.catalog import Catalog
@@ -251,6 +252,10 @@ class TushareBackfillClient:
                 if any(term in msg.lower() for term in _PERMANENT_ERR_TERMS):
                     raise PermissionError(f"{api} permanent error") from None
                 if attempt + 1 == self._max_retries:
+                    if api in {"cashflow_vip", "income_vip", "balancesheet_vip", "fina_indicator_vip"} and (
+                        isinstance(exc, (TimeoutError, requests.Timeout)) or "timed out" in msg.lower()
+                    ):
+                        raise TimeoutError(f"{api} timeout after {self._max_retries} attempts") from None
                     break
                 sleep_s = min(30.0, 1.5 * (2**attempt))
                 print(
