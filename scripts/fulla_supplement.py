@@ -425,6 +425,7 @@ class Refresh:
             # omit delist_date. The security directory needs both exchanges
             # and explicit listing status for disclosure pagination.
             listings = []
+            outside = []
             for status in ("L", "D", "P"):
                 part = self.pages(
                     "stock_basic",
@@ -434,9 +435,28 @@ class Refresh:
                 if status == "L" and len(part) < 4000:
                     raise ValueError("partial listing")
                 if not part.empty:
-                    codes = part.ts_code.astype("string")
-                    if not codes.str.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", na=False).all():
-                        raise ValueError("invalid stock code")
+                    codes = part.ts_code.astype("string").str.strip()
+                    invalid = ~codes.str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", na=False)
+                    if invalid.any():
+                        # Retired listings can include legacy identifiers outside
+                        # the mainland equity contract. Never coerce them to six digits.
+                        print(
+                            f"Directory exception status={status} outside={int(invalid.sum())} "
+                            f"missing={int(codes.fillna('').eq('').sum())} total={len(part)}",
+                            flush=True,
+                        )
+                        if (
+                            status != "D" or invalid.all()
+                            or "list_status" not in part
+                            or not part.list_status.eq(status).fillna(False).all()
+                            or codes.fillna("").eq("").any()
+                            or codes.duplicated().any()
+                        ):
+                            raise ValueError("invalid stock code")
+                        outside.append(part.loc[invalid].copy())
+                        part = part.loc[~invalid].copy()
+                        codes = codes.loc[~invalid]
+                    part = part.assign(ts_code=codes)
                     if (
                         "symbol" in part
                         and not part.symbol.astype("string").eq(codes.str[:6]).fillna(False).all()
@@ -450,7 +470,16 @@ class Refresh:
                 raise ValueError("duplicate stock listing")
             self.active_listings = listings[0][["ts_code"]].rename(columns={"ts_code": "symbol"})
             data = data.drop(columns="symbol", errors="ignore").rename(columns={"ts_code": "symbol"})
-            return data.assign(fetch_date=self.observed), "stock_basic"
+            data = data.assign(fetch_date=self.observed)
+            if outside:
+                from scripts.fulla_coverage import _quarantine
+
+                held = concat(outside)
+                data.attrs["directory_exceptions"] = {
+                    "delisted_outside_contract": len(held),
+                    "evidence": _quarantine(self.source, name, "listing_codes", held),
+                }
+            return data, "stock_basic"
         if name in ("fund_list", "etf_list", "lof_list"):
             market = ["O"] if name == "fund_list" else ["E"]
             funds = concat([self.pages("fund_basic", market=m) for m in market])
@@ -1037,10 +1066,12 @@ def update(
                 # Keep name/industry revisions in review; never use disputed listing identities.
                 info = result["stock_info"]
                 if (
-                    info["state"] == "conflict"
+                    (
+                        (info["state"] == "conflict" and info.get("changed_fields"))
+                        or (info["state"] == "unverified" and info.get("directory_exceptions"))
+                    )
                     and not info.get("held")
-                    and info.get("changed_fields")
-                    and set(info["changed_fields"]) <= {"name", "industry"}
+                    and set(info.get("changed_fields", {})) <= {"name", "industry"}
                     and fetch.active_listings is not None
                 ):
                     missing = []
@@ -1086,6 +1117,10 @@ def update(
                     observation_day=str(frame["_share_receipt_time"].iloc[0])[:10]
                     if "_share_receipt_time" in frame else str(observed),
                 )
+            if name == "stock_info" and frame.attrs.get("directory_exceptions"):
+                report["directory_exceptions"] = frame.attrs["directory_exceptions"]
+                if report["state"] == "ok":
+                    report["state"] = "unverified"
             if frame.attrs.get("missing_org_rows"):
                 report["missing_org_rows"] = int(frame.attrs["missing_org_rows"])
                 report["state"] = "unverified"

@@ -310,3 +310,32 @@ def test_trial_review_measures_units_without_disclosing_records(tmp_path):
     summary = review_counts(tmp_path, source, name, report)
     assert summary["unique_pairs"] == 1 and summary["metrics"]["release_shares"]["10000"] == 1
     assert "600000.SH" not in str(summary) and report["state"] == "conflict"
+
+
+def test_retired_nonstandard_listing_is_archived_and_never_used_for_active_audit(tmp_path):
+    def fetch(api, **kwargs):
+        rows = listings(api, **kwargs)
+        if kwargs.get("list_status") == "D":
+            return pd.concat([rows, rows.assign(ts_code="T00001.SH", symbol="T00001")], ignore_index=True)
+        return rows
+
+    root = tmp_path / "market_data"
+    result = extra.update(root, DAY, "weekly", DAY, fetch, datasets=["audit_opinion"])
+    assert result["stock_info"]["state"] == "unverified"
+    evidence = result["stock_info"]["directory_exceptions"]
+    assert evidence["delisted_outside_contract"] == 1
+    assert pd.read_parquet(tmp_path / evidence["evidence"]).ts_code.tolist() == ["T00001.SH"]
+    assert len(lake.read(root, "stock_info")) == 4001
+    assert result["audit_opinion"]["state"] == "ok"
+    assert result["audit_opinion"]["sample"]["eligible"] == 4000
+
+
+@pytest.mark.parametrize("status,code", [("L", "T00001.SH"), ("D", None), ("D", ""), ("D", "X")])
+def test_active_or_unidentified_directory_response_fails_closed(tmp_path, status, code):
+    def fetch(api, **kwargs):
+        rows = listings(api, **kwargs)
+        return rows.assign(ts_code=code) if kwargs.get("list_status") == status else rows
+
+    result = extra.update(tmp_path, DAY, "weekly", DAY, fetch, datasets=["audit_opinion"])
+    assert result["stock_info"]["state"] == "failed" and result["audit_opinion"]["state"] == "blocked"
+    assert not lake.files_for(tmp_path, "stock_info")
