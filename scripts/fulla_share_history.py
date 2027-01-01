@@ -37,6 +37,29 @@ def dated_shares(client, days):
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
+def split_historical_codes(source, rows, counts, reviews):
+    """Keep legacy nonstandard identifiers out of SH/SZ, without guessing their mapping."""
+    from scripts.fulla_coverage import _quarantine
+
+    if rows.empty:
+        return rows
+    codes = rows.ts_code.astype("string").str.strip()
+    unknown = ~codes.str.fullmatch(r"[0-9]{6}\.(?:SH|SZ|OF)", na=False)
+    if not unknown.any():
+        return rows
+    held = rows.loc[unknown].copy()
+    rejected = codes.loc[unknown]
+    reasons = pd.Series("unrecognized_market", index=held.index)
+    reasons.loc[rejected.str.endswith(".OF")] = "legacy_off_exchange"
+    reasons.loc[rejected.str.endswith((".SH", ".SZ"))] = "invalid_exchange_identifier"
+    for reason, n in reasons.value_counts().items():
+        counts[reason] = counts.get(reason, 0) + int(n)
+    reviews.append(_quarantine(source, "etf_share_flow", "share_identifiers", held.assign(_reason=reasons)))
+    # Publication is limited to exchange codes of the contractual format.
+    # An unidentified row may never supply coverage for an otherwise absent day.
+    return rows.loc[~unknown].copy()
+
+
 def exchange_shares(frame):
     """Check all fund codes before restricting the exchange view to SH/SZ."""
     if frame.empty:

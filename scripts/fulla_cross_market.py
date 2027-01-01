@@ -400,9 +400,10 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
 
         def batches(self, api, field="trade_date", **kwargs):
             if api == "fund_share" and getattr(client, "parallel_pages", False) is True:
-                from scripts.fulla_share_history import dated_shares
+                from scripts.fulla_share_history import dated_shares, split_historical_codes
 
-                return dated_shares(client, self.days)
+                rows = dated_shares(client, self.days)
+                return split_historical_codes(source, rows, share_exceptions, share_reviews)
             if api != "fund_nav":
                 return super().batches(api, field, **kwargs)
             # Both derived views must use the same verified exchange-market
@@ -427,6 +428,8 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
             return self._nav_batches[market].copy()
 
     share_days: set[str] = set()
+    share_exceptions: dict[str, int] = {}
+    share_reviews: list[str] = []
     excluded_off_exchange = 0
     cn = domestic_yields(start, stop) if "bond_yield" in selected else None
     first = start
@@ -514,10 +517,15 @@ def _external_series(source, client, start, stop, observed, selected, confirmed_
             covered = {day for part in chunks[name] for day in part.date.dt.strftime("%Y%m%d").unique()}
             missing_days = sorted(share_days - covered)
             result.update(
+                scope="listed_sh_sz_share_observations",
+                share_identifier_exceptions=share_exceptions,
+                share_identifier_reviews=share_reviews,
                 observed_sessions=len(covered),
                 excluded_off_exchange=excluded_off_exchange,
                 missing_days=missing_days,
-                complete=result["status"] == "ok" and bool(covered) and not missing_days,
+                complete=(
+                    result["status"] == "ok" and bool(covered) and not missing_days and not share_exceptions
+                ),
             )
         if markets:
             excluded = sum(diagnostics[market]["unpriced_held"] for market in markets)

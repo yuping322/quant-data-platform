@@ -139,3 +139,30 @@ def test_unknown_or_duplicate_exchange_identities_stop_shares(code):
 
     with pytest.raises(ValueError):
         exchange_shares(pd.DataFrame({"etf_code": ["159915.SZ", code], "date": "20260930"}))
+
+
+def test_nonstandard_archive_codes_are_held_and_cannot_count_as_a_day(tmp_path):
+    days = ["20150105", "20150106"]
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": pd.to_datetime(days), "is_trading_day": True}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+
+    def pages(api, trade_date, **kwargs):
+        codes = ["1234.OF", "NOT_AN_ID", "12345.SZ"]
+        if trade_date == days[0]:
+            codes.extend(["510300.SH", "100001.OF"])
+        return pd.DataFrame({"ts_code": codes, "trade_date": trade_date, "fd_share": 30.0})
+
+    client = SimpleNamespace(pages=pages, parallel_pages=True, call=lambda *a: pytest.fail(str(a)))
+    (report,) = backfill_external(
+        tmp_path, client, date(2015, 1, 5), date(2015, 1, 6), date(2027, 1, 1), ["etf_share_flow"]
+    )
+    assert report["added_rows"] == 1 and report["missing_days"] == [days[1]]
+    assert report["excluded_off_exchange"] == 1 and not report["complete"]
+    assert report["share_identifier_exceptions"] == {
+        "legacy_off_exchange": 2, "invalid_exchange_identifier": 2, "unrecognized_market": 2,
+    }
+    (path,) = report["share_identifier_reviews"]
+    assert len(pd.read_parquet(tmp_path.parent / path)) == 6
+    assert pd.read_parquet(tmp_path / report["table_path"]).etf_code.tolist() == ["510300.SH"]

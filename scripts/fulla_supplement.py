@@ -203,6 +203,7 @@ class Refresh:
         self.observed = observed
         self.share_clock = None
         self.excluded_off_exchange = 0
+        self.trial_seat_witness = False
         self.period = days
         self.start = end - timedelta(days=days)
         self.call = lru_cache(maxsize=96)(call)

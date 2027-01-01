@@ -1643,6 +1643,20 @@ def run_backfill(
             }
             scopes["daily_basic"] = history
             routine["historical_scopes"] = scopes
+        for item in results:
+            if item.get("scope") != "listed_sh_sz_share_observations":
+                continue
+            scopes = dict(routine.get("historical_scopes") or {})
+            history = dict(scopes.get("etf_share_flow") or {})
+            history[f"{start}/{stop}"] = {
+                "snapshot": new_sid,
+                **{key: item[key] for key in (
+                    "scope", "complete", "observed_sessions", "excluded_off_exchange",
+                    "missing_days", "share_identifier_exceptions", "share_identifier_reviews",
+                )},
+            }
+            scopes["etf_share_flow"] = history
+            routine["historical_scopes"] = scopes
         if confirmed_only:
             scopes = dict(routine.get("historical_scopes") or {})
             for item in results:
