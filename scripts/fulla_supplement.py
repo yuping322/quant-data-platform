@@ -495,10 +495,12 @@ class Refresh:
             data = data.assign(fetch_date=self.observed)
             if outside:
                 from scripts.fulla_coverage import _quarantine
+                from scripts.fulla_event_resolution import confirm_retired_exclusions
 
                 held = concat(outside)
                 data.attrs["directory_exceptions"] = {
                     "delisted_outside_contract": len(held),
+                    "confirmed_retired": confirm_retired_exclusions(self.pages, held, self.observed),
                     "evidence": _quarantine(self.source, name, "listing_codes", held),
                 }
             return data, "stock_basic"
@@ -1184,8 +1186,11 @@ def update(
                     if "_share_receipt_time" in frame else str(observed),
                 )
             if name == "stock_info" and frame.attrs.get("directory_exceptions"):
-                report["directory_exceptions"] = frame.attrs["directory_exceptions"]
-                if report["state"] == "ok":
+                exceptions = frame.attrs["directory_exceptions"]
+                report["directory_exceptions"] = exceptions
+                if report["state"] == "ok" and (
+                    exceptions.get("confirmed_retired", 0) != exceptions["delisted_outside_contract"]
+                ):
                     report["state"] = "unverified"
             if frame.attrs.get("missing_org_rows"):
                 report["missing_org_rows"] = int(frame.attrs["missing_org_rows"])

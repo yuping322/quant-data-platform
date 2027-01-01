@@ -133,3 +133,152 @@ def test_unproven_change_cannot_become_an_observed_version(tmp_path, monkeypatch
     accept(source, name, report)
     assert report["state"] == "conflict" and report["existing_key_changes"] == 1
     assert "observation_version" not in report
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "mixed", "unmatched", "missing", "scope", "future", "unknown", "extra"]
+)
+def test_income_version_requires_a_complete_same_scope_issuer_response(tmp_path, monkeypatch, case):
+    name = "financial_income"
+    source = tmp_path / "market_data"
+    folder = source / "quarterly" / name
+    folder.mkdir(parents=True)
+    old = pd.DataFrame(
+        [
+            {
+                "symbol": "000001.SZ",
+                "report_date": DAY,
+                "pub_date": ANN,
+                "report_type": "1",
+                "operating_revenue": 20.0,
+                "net_profit": 3.0,
+                "net_profit_parent": 2.0,
+                "credit_impairment_loss": -1.0,
+                "_credit_impairment_loss_source": "income_vip.credit_impa_loss",
+                "total_shares": 5000.0,
+                "_total_shares_source": "balancesheet_vip.total_share",
+                "net_profit_cut": 1.0,
+                "_net_profit_cut_source": "fina_indicator_vip.profit_dedt",
+                "_net_profit_source": "income_vip.n_income",
+                "_net_profit_pub_date": ANN,
+            }
+        ]
+    )
+    if case == "unknown":
+        old["_total_shares_source"] = "unknown"
+    path = folder / "initial.parquet"
+    old.to_parquet(path, index=False)
+    original = path.read_bytes()
+    incoming = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "end_date": "20241231",
+                "ann_date": "20250102",
+                "report_type": "1",
+                "update_flag": "1",
+                "revenue": 20.0,
+                "n_income": 4.0,
+                "n_income_attr_p": 3.0,
+                "credit_impa_loss": -1.0,
+            }
+        ]
+    )
+
+    def lookup(**params):
+        assert params["report_type"] == "1" and params["period"] == "20241231"
+        return {
+            "mixed": incoming.assign(n_income_attr_p=2.0),
+            "unmatched": incoming.assign(n_income=5.0),
+            "missing": incoming.drop(columns="credit_impa_loss"),
+            "scope": incoming.assign(report_type="2"),
+            "extra": incoming.assign(operate_profit=9.0),
+        }.get(case, incoming)
+
+    seen = pd.Timestamp("2025-01-01T17:00:00+08:00") if case == "future" else SEEN
+    monkeypatch.setattr(versions, "shanghai_now", lambda: seen)
+    api = SimpleNamespace(income_vip=lambda **kw: incoming, income=lookup)
+    provider = TushareProvider(pro_api=api, max_retries=1)
+    result = fulla_cycle.weekly(source, ANN, 1, provider, datasets=[name])[name]
+    checks = result["existing_filing_checks"]
+    assert path.read_bytes() == original and result["appended"] == 0
+    if case == "valid":
+        assert result["existing_key_changes"] == 0 and result["versioned_key_changes"] == 1
+        version = result["observation_version"]
+        assert versions.read_observation_version(
+            source, name, version, as_of=SEEN - pd.Timedelta(seconds=1)
+        ).empty
+        rows = versions.read_observation_version(source, name, version, as_of=SEEN)
+        assert rows.net_profit.item() == 4 and rows.report_type.item() == "1"
+        assert rows.verification_source.item() == "income"
+        assert rows.total_shares.isna().all() and rows.net_profit_cut.isna().all()
+        assert checks["separate_statement_fields"] == {"total_shares": 1, "net_profit_cut": 1}
+    else:
+        assert result["existing_key_changes"] == 1 and "observation_version" not in result
+        if case == "mixed":
+            assert checks["published_fields"] == {"net_profit_parent": 1}
+            assert checks["incoming_fields"] == {"net_profit": 1}
+        if case == "missing":
+            assert checks["missing_company_fields"] == {"credit_impairment_loss": 1}
+        if case == "unmatched":
+            assert checks["unmatched_fields"] == {"net_profit": 1}
+        if case == "extra":
+            assert checks["unmatched_fields"] == {"operating_profit": 1}
+        if case == "scope":
+            assert checks["unresolved_identity"] == 1
+
+
+@pytest.mark.parametrize("company", [1.0, 2.0, 3.0, None])
+def test_operating_cash_ratio_must_match_despite_its_metadata(tmp_path, monkeypatch, company):
+    from scripts.fulla_field_repair import METHODS
+
+    name = "fina_indicator"
+    source = tmp_path / "market_data"
+    folder = source / "quarterly" / name
+    folder.mkdir(parents=True)
+    old = pd.DataFrame(
+        [
+            {
+                "symbol": "000001.SZ",
+                "report_date": DAY,
+                "pub_date": ANN,
+                "ocf_to_or": 1.0,
+                "_ocf_to_or_source": "fina_indicator_vip.ocf_to_or",
+                "_ocf_to_or_pub_date": ANN,
+                "ap_turnover": 3.0,
+                "_ap_turnover_source": METHODS["ap_turnover"],
+                "_ap_turnover_pub_date": ANN,
+            }
+        ]
+    )
+    old.to_parquet(folder / "orig.parquet", index=False)
+    incoming = pd.DataFrame(
+        [
+            {
+                "ts_code": "000001.SZ",
+                "end_date": "20241231",
+                "ann_date": "20250102",
+                "update_flag": "1",
+                "ocf_to_or": 2.0,
+            }
+        ]
+    )
+    monkeypatch.setattr(versions, "shanghai_now", lambda: SEEN)
+    api = SimpleNamespace(
+        fina_indicator_vip=lambda **kw: incoming,
+        fina_indicator=lambda **kw: incoming.assign(ocf_to_or=company),
+    )
+    provider = TushareProvider(pro_api=api, max_retries=1)
+    result = fulla_cycle.weekly(source, ANN, 1, provider, datasets=[name])[name]
+    checks = result["existing_filing_checks"]
+    assert checks["local_derivations"] == 1
+    category = {
+        1.0: "published_fields",
+        2.0: "incoming_fields",
+        3.0: "unmatched_fields",
+        None: "missing_company_fields",
+    }
+    assert checks[category[company]] == {"ocf_to_or": 1}
+    assert ("observation_version" in result) == (company == 2.0)
+    assert result["existing_key_changes"] == int(company not in (1.0, 2.0))
+    assert fulla_coverage.read(source, name).ocf_to_or.item() == 1.0

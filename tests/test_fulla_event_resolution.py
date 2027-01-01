@@ -339,3 +339,34 @@ def test_active_or_unidentified_directory_response_fails_closed(tmp_path, status
     result = extra.update(tmp_path, DAY, "weekly", DAY, fetch, datasets=["audit_opinion"])
     assert result["stock_info"]["state"] == "failed" and result["audit_opinion"]["state"] == "blocked"
     assert not lake.files_for(tmp_path, "stock_info")
+
+
+@pytest.mark.parametrize("case", ["ok", "date", "code", "missing", "future", "disagree", "request"])
+def test_retired_exclusion_requires_exact_single_code_reply(tmp_path, case):
+    def fetch(api, **kwargs):
+        rows = listings(api, **kwargs)
+        if kwargs.get("list_status") != "D":
+            return rows
+        outside = rows.assign(ts_code="T00001.SH", symbol="T00001")
+        if case == "future":
+            outside["delist_date"] = "20990101"
+        if not kwargs.get("ts_code"):
+            return pd.concat([rows, outside], ignore_index=True)
+        assert kwargs["ts_code"] == "T00001.SH"
+        if case == "date":
+            return outside.assign(delist_date="20250102")
+        if case == "code":
+            return rows
+        if case == "missing":
+            return outside.drop(columns="list_date")
+        if case == "disagree":
+            return outside.assign(name="another")
+        if case == "request":
+            raise TimeoutError
+        return outside
+
+    root = tmp_path / "market_data"
+    result = extra.update(root, DAY, "weekly", DAY, fetch, datasets=["stock_info"])["stock_info"]
+    assert result["state"] == ("ok" if case == "ok" else "unverified")
+    assert result["directory_exceptions"]["confirmed_retired"] == int(case == "ok")
+    assert len(lake.read(root, "stock_info")) == 4001

@@ -33,7 +33,7 @@ _COMPANY = {
 }
 
 
-def _witness(raw, normalize, keys, group):
+def _direct_filing(raw, normalize, keys, group):
     """Require the exact PIT identity and one complete, uncontested company row."""
     if raw.empty or not {"ts_code", "end_date", "update_flag"} <= set(raw):
         return None
@@ -60,6 +60,13 @@ def _witness(raw, normalize, keys, group):
         return None
     direct, pending, _ = resolve_revisions(direct, keys)
     if len(direct) != 1 or not pending.empty:
+        return None
+    return direct
+
+
+def _witness(raw, normalize, keys, group):
+    direct = _direct_filing(raw, normalize, keys, group)
+    if direct is None:
         return None
     metrics = [c for c in group if c not in (*keys, "_source", "_revision_flag") and group[c].notna().any()]
     if not metrics or not set(metrics) <= set(direct) or direct[metrics].isna().any().any():
@@ -143,30 +150,110 @@ def confirm_filings(name, held, keys, pages, through, stats, *, parallel=False):
     return pd.concat(accepted, ignore_index=True), held.drop(index=confirmed)
 
 
-def _provider_pair(name, pair):
-    """Exclude only an identified, PIT-valid local ratio absent from the provider response."""
-    if name != "fina_indicator":
-        return pair
+# Additional fields attached by fulla_verified_filings to a consolidated
+# income statement. They originate in separate same-date statements.
+_INCOME_EXTRAS = {
+    "total_shares": "balancesheet_vip.total_share",
+    "net_profit_cut": "fina_indicator_vip.profit_dedt",
+    "operating_revenue_yoy": "fina_indicator_vip.or_yoy",
+}
+
+
+def _count_field(checks, category, field):
+    counts = checks.setdefault(category, {})
+    counts[field] = counts.get(field, 0) + 1
+
+
+def _provider_pair(name, pair, direct, changed, checks):
+    """Separate archival provenance from actual company measures, never a contested cell."""
     from scripts.fulla_field_repair import METHODS
 
     old, incoming = pair.iloc[0], pair.iloc[1]
-    field = "ap_turnover"
-    provenance, stamp = "_ap_turnover_source", "_ap_turnover_pub_date"
-    columns = [field, provenance, stamp]
-    if (
-        not set(columns) <= set(pair)
-        or incoming[columns].notna().any()
-        or pd.isna(old[provenance])
-        or old[provenance] != METHODS[field]
-        or pd.isna(old[field])
-        or not np.isfinite(old[field])
-        or old[field] < 0
-        or not pd.Timestamp(old.report_date) <= pd.Timestamp(old[stamp]) <= pd.Timestamp(old.pub_date)
-    ):
-        return pair
-    # No provider-supplied measure, including a reported turnover ratio, is
-    # excluded. The local formula and its inputs are audited separately.
-    return pair.drop(columns=columns)
+    skip = []
+    contract = DEFAULT_CONTRACTS.get(name)
+    for field in contract.field_names:
+        origin, stamp = f"_{field}_source", f"_{field}_pub_date"
+        if field in contract.storage_key or origin not in pair or pd.isna(old[origin]):
+            continue
+        if (
+            pd.isna(old.get(field))
+            or not np.isfinite(old[field])
+            or not str(old[origin]).strip()
+            or pd.notna(incoming.get(origin))
+            or pd.notna(incoming.get(stamp))
+        ):
+            continue
+        dated = pd.notna(old.get(stamp))
+        if dated and not pd.Timestamp(old.report_date) <= pd.Timestamp(old[stamp]) <= pd.Timestamp(
+            old.pub_date
+        ):
+            continue
+        # The provenance columns are never company metrics. A value, however,
+        # is still checked unless its exact independent source is recognized.
+        skip.append(origin)
+        if dated:
+            skip.append(stamp)
+        if field in changed or pd.notna(incoming[field]) or pd.notna(direct.iloc[0].get(field)):
+            continue
+        if (
+            name == "fina_indicator"
+            and field == "ap_turnover"
+            and old[origin] == METHODS[field]
+            and dated
+            and old[field] >= 0
+        ):
+            checks["local_derivations"] = checks.get("local_derivations", 0) + 1
+            skip.append(field)
+        elif (
+            name == "financial_income"
+            and old[origin] == _INCOME_EXTRAS.get(field)
+            and str(old.report_type) in {"1", "1.0"}
+            and pd.Timestamp(old.report_date).is_quarter_end
+            and (field != "total_shares" or old[field] > 0)
+        ):
+            _count_field(checks, "separate_statement_fields", field)
+            skip.append(field)
+    return pair.drop(columns=skip) if skip else pair
+
+
+def _existing_witness(name, pair, direct, keys, changed, checks):
+    """Require a single whole matching version and expose only aggregate field diagnostics."""
+    if direct is None:
+        checks["unresolved_identity"] = checks.get("unresolved_identity", 0) + 1
+        return None
+    pair = _provider_pair(name, pair, direct, changed, checks)
+    fields = set(DEFAULT_CONTRACTS.get(name).field_names)
+    metrics = pair.columns.union(direct.columns).difference([*keys, "_source", "_revision_flag"])
+    possible = {0, 1}
+    has_dispute = False
+    candidates = pair.reindex(columns=metrics)
+    observed = direct.iloc[0]
+    for field in metrics:
+        values = candidates[field]
+        actual = observed.get(field)
+        if field in changed and values.notna().all() and values.iloc[0] != values.iloc[1]:
+            has_dispute = True
+        if values.isna().all() and pd.isna(actual):
+            continue
+        label = field if field in fields else "other_archive_column"
+        if pd.isna(actual):
+            _count_field(checks, "missing_company_fields", label)
+            possible.clear()
+            continue
+        if not np.isfinite(actual) or values.isin([np.inf, -np.inf]).any():
+            _count_field(checks, "nonfinite_fields", label)
+            possible.clear()
+            continue
+        matches = values.eq(actual).fillna(False)
+        possible.intersection_update(values.index[matches])
+        if not matches.any():
+            _count_field(checks, "unmatched_fields", label)
+        elif not matches.all():
+            category = "published_fields" if matches.iloc[0] else "incoming_fields"
+            _count_field(checks, category, label)
+    if not has_dispute or len(possible) != 1:
+        return None
+    return pair.loc[list(possible)]
 
 
 def check_existing_changes(source, name, keys, pages, through, stats):
@@ -199,15 +286,22 @@ def check_existing_changes(source, name, keys, pages, through, stats):
         archived = old.loc[[identity]].reset_index(drop=True)
         pair = pd.concat([archived, pd.DataFrame([row])], ignore_index=True)
         try:
-            provider_pair = _provider_pair(name, pair)
-            if provider_pair is not pair:
-                checks["local_derivations"] = checks.get("local_derivations", 0) + 1
-            match = _witness(pages(api, **_filing_params(row)), normalize, keys, provider_pair)
+            raw = pages(api, **_filing_params(row))
             failures = 0
         except Exception:
+            checks["lookup_errors"] = checks.get("lookup_errors", 0) + 1
             failures += 1
             if failures >= 3:
                 break
+            continue
+        try:
+            if name in ("fina_indicator", "financial_income"):
+                direct = _direct_filing(raw, normalize, keys, pair)
+                match = _existing_witness(name, pair, direct, keys, stats.get("changed_fields", {}), checks)
+            else:
+                match = _witness(raw, normalize, keys, pair)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            checks["invalid_filings"] = checks.get("invalid_filings", 0) + 1
             continue
         if match is None:
             continue

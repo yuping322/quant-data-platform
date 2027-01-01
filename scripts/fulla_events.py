@@ -32,9 +32,17 @@ def _request(session, url, params, deadline):
             return response.json()
         except requests.RequestException as exc:
             status = exc.response.status_code if exc.response is not None else None
-            if attempt == 2 or (status is not None and status < 500 and status != 429):
+            if attempt == 2 or (status is not None and status < 500):
                 raise
-            time.sleep(2**attempt)
+            delay = 2**attempt
+            if exc.response is not None and "Retry-After" in exc.response.headers:
+                retry = exc.response.headers["Retry-After"]
+                if not retry.isdigit() or len(retry) > 6:
+                    raise
+                delay = max(delay, int(retry))
+            if time.monotonic() + delay >= deadline:
+                raise TimeoutError("Eastmoney page budget") from exc
+            time.sleep(delay)
 
 
 class _UnstableNotice(ValueError):
@@ -127,7 +135,9 @@ def _pages(name, start, end, *, deadline=None):
 
 def _notices(start, end):
     """Keep the short stable-window fast path. Never stitch pages from different attempts."""
-    deadline = time.monotonic() + 180
+    # A 3-day notice set can use 150 pages and still need a full, by-day
+    # replay when the result set moves. Retain one deadline across attempts.
+    deadline = time.monotonic() + 420
     first = max(start, end - timedelta(days=2))
     try:
         return _pages("stock_announcement", first, end, deadline=deadline)

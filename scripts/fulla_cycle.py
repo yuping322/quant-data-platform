@@ -281,7 +281,7 @@ def weekly(
         report[name].update(appended=len(fresh), conflicting_rows_held=held)
         if resolved:
             report[name]["revisions_resolved"] = resolved
-        if name == "fina_indicator" and report[name].get("confirmed_observations"):
+        if name in ("fina_indicator", "financial_income") and report[name].get("confirmed_observations"):
             from scripts.fulla_confirmed_observations import accept_observation_version
 
             accept_observation_version(root, name, report[name])

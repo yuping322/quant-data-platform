@@ -31,6 +31,39 @@ REPLAY_GROUPS = {
 }
 
 
+def confirm_retired_exclusions(pages, outside, observed):
+    """Verify excluded identifiers individually. Never convert them to an in-scope ticker."""
+    fields = ["ts_code", "symbol", "name", "industry", "list_date", "delist_date", "list_status"]
+    if not set(fields) <= set(outside) or not 0 < len(outside) <= 10 or outside.ts_code.duplicated().any():
+        return 0
+    checked = 0
+    for _, listing in outside[fields].iterrows():
+        raw = listing.astype("string").str.strip()
+        if raw.drop(labels="industry").isna().any() or not raw["name"]:
+            continue
+        if (
+            raw.list_status != "D"
+            or raw.ts_code not in {f"{raw.symbol}.{m}" for m in ("SH", "SZ", "BJ")}
+            or not raw.symbol.isascii()
+            or not raw.symbol.isalnum()
+            or not 5 <= len(raw.symbol) <= 10
+            or raw.symbol.isdigit()
+        ):
+            continue
+        dates = parse_date_series(raw[["list_date", "delist_date"]])
+        if not dates.list_date <= dates.delist_date <= pd.Timestamp(observed):
+            continue
+        try:
+            answer = pages("stock_basic", ts_code=raw.ts_code, list_status="D", fields=",".join(fields))
+        except Exception:
+            break
+        if len(answer) == 1 and set(fields) <= set(answer):
+            second = answer[fields].iloc[0].astype("string").str.strip()
+            if second.equals(raw):
+                checked += 1
+    return checked
+
+
 def qualified_listings(old, data):
     """Compare a legacy six-digit listing only with a unique qualified code."""
     bare = old.symbol.astype("string").str.fullmatch(r"\d{6}", na=False)

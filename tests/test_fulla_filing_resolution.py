@@ -148,7 +148,7 @@ def test_bad_holder_date_requires_exact_complete_group(tmp_path, name):
     ("observed", "resolution", "pending"),
     [
         (20.0, "published", 0),
-        (30.0, "incoming", 1),
+        (30.0, "incoming", 0),
         (25.0, "unconfirmed", 1),
     ],
 )
@@ -177,6 +177,11 @@ def test_weekly_preserves_archive_and_proves_or_holds_existing_key(tmp_path, obs
     report = cycle.weekly(source, DAY, 1, provider, datasets=[name])[name]
     assert report["existing_filing_checks"][resolution] == 1
     assert report["existing_key_changes"] == pending and report["appended"] == 0
+    if resolution == "incoming":
+        assert report["state"] == "checked" and report["versioned_key_changes"] == 1
+        assert report["observation_version"]["availability"] == "observed_at_only"
+    else:
+        assert "observation_version" not in report
     assert pd.read_parquet(tmp_path / report["review_file"]).operating_revenue.item() == 30
     assert read(source, name).operating_revenue.item() == 20
 

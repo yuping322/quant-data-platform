@@ -189,3 +189,20 @@ def test_persistent_notice_overlap_is_not_a_successful_empty_day(monkeypatch):
     with pytest.raises(ValueError, match="overlapping notice pages"):
         events.fetch_event("stock_announcement", START, END, OBSERVED)
     assert len(attempts) == 4
+
+
+@pytest.mark.parametrize("status,retry,exc", [(429, "2", requests.HTTPError), (503, "3600", TimeoutError)])
+def test_notice_does_not_issue_a_second_request_on_denial_or_long_retry(monkeypatch, status, retry, exc):
+    calls = []
+
+    def get(session, url, *, params, timeout):
+        calls.append(url)
+        result = requests.Response()
+        result.status_code = status
+        result.headers["Retry-After"] = retry
+        return result
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    with requests.Session() as client, pytest.raises(exc):
+        events._request(client, events.NOTICE_URL, {}, events.time.monotonic() + 60)
+    assert calls == [events.NOTICE_URL]

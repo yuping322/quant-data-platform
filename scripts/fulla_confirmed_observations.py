@@ -11,7 +11,8 @@ from qdata.contracts import DEFAULT_CONTRACTS
 from qdata.time_utils import parse_date_series, shanghai_now
 from scripts.fulla_coverage import _quarantine, keys_for
 
-_WITNESSES = {"fina_indicator": "fina_indicator", "fund_nav": "fund_nav", "etf_nav_premium": "fund_nav"}
+_FILING_WITNESSES = {"fina_indicator": "fina_indicator", "financial_income": "income"}
+_WITNESSES = {**_FILING_WITNESSES, "fund_nav": "fund_nav", "etf_nav_premium": "fund_nav"}
 
 
 def record_observations(source, name, pairs, witness, stats):
@@ -76,8 +77,15 @@ def read_observation_version(source, name, version, *, as_of):
     contract = DEFAULT_CONTRACTS.get(name)
     keys = list(contract.storage_key)
     fields = [c for c in contract.field_names if c not in (*keys, "_source")]
-    period = parse_date_series(rows[keys[1]], errors="raise")
-    published = parse_date_series(rows[keys[2]], errors="raise")
+    # A statement's report_type precedes pub_date in its storage key.
+    period_col, pub_col = ("report_date", "pub_date") if name in _FILING_WITNESSES else ("date", "ann_date")
+    period = parse_date_series(rows[period_col], errors="raise")
+    published = parse_date_series(rows[pub_col], errors="raise")
+    if (
+        "report_type" in keys
+        and not rows.report_type.astype("string").str.fullmatch(r"[1-9]\d*(?:\.0+)?", na=False).all()
+    ):
+        raise ValueError("Invalid report scope")
     if (
         not len(rows) == version["rows"] > 0
         or rows[keys].isna().any().any()
@@ -96,7 +104,7 @@ def accept_observation_version(source, name, report):
     """Resolve only whole, independently rechecked batches by a verified timed read."""
     info = report.get("confirmed_observations", {})
     count = report.get("existing_key_changes", 0)
-    filing = name == "fina_indicator"
+    filing = name in _FILING_WITNESSES
     checks = report.get("existing_filing_checks" if filing else "nav_checks", {})
     if (
         name not in _WITNESSES
