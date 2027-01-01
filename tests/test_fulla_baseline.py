@@ -78,3 +78,21 @@ def test_option_sessions_check_calendar_and_independent_ratios(tmp_path):
     assert report["missing_bars"] == ["2021-01-07"]
     assert report["invalid_ratios"] == report["volume_mismatch"] == ["2021-01-05"]
     assert report["invalid_ratio_rows"] == 1
+
+
+def test_disclosure_view_after_final_evidence_aggregate(tmp_path):
+    name = "fina_indicator"
+    folder = tmp_path / name
+    folder.mkdir()
+    frame = pd.DataFrame(
+        {
+            "report_date": ["20260930", "20260930"],
+            "pub_date": ["20261030", "20260901"],
+            "ap_turnover": [1.5, 2.0],
+        }
+    )
+    frame.to_parquet(folder / "data.parquet")
+    item = {"fields": list(frame), "partitions": {"all": {"absent": []}}}
+    checks.inspect_keys({"tables": {name: item}}, tmp_path, {name: {"all": {"path": name}}})
+    assert item["evidence"]["rows"] == 2
+    assert item["disclosure"] == {"invalid_report": 0, "invalid_publication": 0, "reversed": 1}

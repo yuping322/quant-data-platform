@@ -36,7 +36,11 @@ class _Table:
 
 def _one(db, sql, *tables):
     cursor = db.execute(sql, [table.paths for table in tables])
-    return dict(zip((item[0] for item in cursor.description), cursor.fetchone(), strict=True))
+    # DuckDB 2 keeps even a single aggregate open after fetchone(). Drain
+    # it before the next disclosure view is created on this connection.
+    columns = [item[0] for item in cursor.description]
+    (row,) = cursor.fetchall()
+    return dict(zip(columns, row, strict=True))
 
 
 def _issues(result, *counts):
