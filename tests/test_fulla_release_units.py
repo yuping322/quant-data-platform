@@ -316,3 +316,14 @@ def test_legacy_provider_label_still_requires_independent_evidence(tmp_path, nam
         assert current._source == "tushare"
         original = units.original_values(name, current)
         assert all(old[key] == value for key, value in original.items())
+
+
+def test_legacy_timestamp_is_preserved_while_extra_measures_block_conversions(tmp_path):
+    original = _release(_source="tushare", _fetched_at="2025-01-01T13:12:00+08:00")
+    path = _file(tmp_path, RELEASE, [original])
+    result = units.run(tmp_path, DAY, DAY, Client())[0]
+    assert result["converted_rows"] == 1
+    assert pd.read_parquet(path).iloc[0]["_fetched_at"] == original["_fetched_at"]
+    _file(tmp_path, RELEASE, [{**original, "custom_measure": 200.0}])
+    result = units.run(tmp_path, DAY, DAY, Client())[0]
+    assert result["converted_rows"] == 0 and result["unmatched_field_counts"] == {"other": 1}

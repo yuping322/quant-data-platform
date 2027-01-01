@@ -30,6 +30,10 @@ from scripts.fulla_snapshot import digest
 TABLES = ("adj_factor", "stk_limit_price")
 KEYS = ["symbol", "date"]
 PRICES = ("open", "high", "low", "close", "pre_close")
+_MEASURES = {
+    "adj_factor": {"adj_factor": "adj_factor"},
+    "stk_limit_price": {"limit_up_price": "up_limit", "limit_down_price": "down_limit"},
+}
 
 
 def _register(db, source):
@@ -49,6 +53,8 @@ def _register(db, source):
                 raise ValueError("Missing raw price evidence")
             data = data.filter("adjust = 'none'")
             fields += [f'"{c}"' for c in (*PRICES, "adj_factor") if c in data.columns]
+        else:
+            fields += [c for c in _MEASURES[name] if c in data.columns]
         data.project(", ".join(fields)).create_view(name)
 
 
@@ -86,7 +92,7 @@ def _gaps(db, first, last, sessions):
     return gaps
 
 
-def _fetch(client, api, keys, sessions, rejected):
+def _fetch(client, api, keys, sessions, rejected, empty):
     if keys.empty:
         return pd.DataFrame(index=keys.index)
     spans = keys.groupby("symbol").date.agg(["min", "max"])
@@ -99,6 +105,7 @@ def _fetch(client, api, keys, sessions, rejected):
     replies = ordered_pages(client, api, queries, limit=1000, max_pages=3)
     for query, raw in zip(queries, replies, strict=True):
         if raw.empty:
+            empty.add(query["ts_code"])
             continue
         code = query["ts_code"]
         if not {"ts_code", "trade_date"} <= set(raw) or not raw.ts_code.eq(code).fillna(False).all():
@@ -168,6 +175,99 @@ def _confirmed_values(name, keys, daily, raw):
     return patch.loc[valid].assign(_source=f"tushare.{APIS[name]}")
 
 
+def _outcomes(keys, raw, rejected, empty, matched, name):
+    """Count security-days, distinguishing absent observations from contradictory evidence."""
+    result = pd.Series("value_conflict", index=keys.index)
+    if name == "adj_factor":
+        invalid = ~_value(raw, "adj_factor").gt(0)
+    elif name == "stk_limit_price":
+        low, high = _value(raw, "down_limit"), _value(raw, "up_limit")
+        invalid = ~(low.gt(0) & high.gt(low))
+    else:
+        invalid = ~_value(raw, "close").gt(0)
+    result.loc[invalid] = "invalid_value"
+    result.loc[raw.reindex(columns=["ts_code"]).ts_code.isna()] = "missing_key"
+    result.loc[keys.symbol.isin(empty)] = "empty_response"
+    result.loc[keys.symbol.isin(rejected)] = "rejected_request"
+    result.loc[matched] = "confirmed"
+    return result
+
+
+def _representative_days(missing):
+    # At most two complete cross-sections per table per year. Select the
+    # busiest date first, then prefer coverage outside the dominant BJ gaps.
+    counts = (
+        missing.assign(sh_sz=missing.symbol.str.endswith((".SH", ".SZ")))
+        .groupby("date")
+        .agg(total=("symbol", "size"), other=("sh_sz", "sum"))
+    )
+    if counts.empty:
+        return []
+    first = counts.sort_values(["total", "other"], ascending=False).index[0]
+    others = counts.drop(first).sort_values(["other", "total"], ascending=False)
+    return [first, *others.index[:1]]
+
+
+def _cross_section(db, name, day, raw):
+    """Validate the date and positive controls before using any target observation."""
+    if raw.empty:
+        return "empty_response"
+    if not {"trade_date", "ts_code", *_MEASURES[name].values()} <= set(raw):
+        return "invalid_schema"
+    if not raw.trade_date.astype("string").eq(day.strftime("%Y%m%d")).fillna(False).all():
+        return "wrong_date"
+    codes = raw.ts_code.astype("string")
+    if (
+        codes.isna().any()
+        or codes.duplicated().any()
+        or codes.str.strip().eq("").any()
+        or not codes.str.strip().str.upper().eq(codes).all()
+    ):
+        return "ambiguous_identity"
+    # A partial page containing just the requested instrument is not an
+    # independent dated panel. Require an existing positive observation and
+    # reject disagreements on any other overlapping non-null source values.
+    known = db.execute(f"SELECT * FROM y_{name} WHERE d = ?", [day.date()]).df().set_index("symbol")
+    known = known.loc[known.index.isin(codes)]
+    if known.empty or not set(_MEASURES[name]) <= set(known):
+        return "no_control"
+    supplied = raw.set_index("ts_code").reindex(known.index)
+    valid = pd.Series(True, index=known.index)
+    for archived, field in _MEASURES[name].items():
+        if not _matches(known, archived, _value(supplied, field)).all():
+            return "control_conflict"
+        valid &= _value(known, archived).gt(0)
+    if name == "stk_limit_price":
+        valid &= _value(known, "limit_up_price").gt(_value(known, "limit_down_price"))
+    return "" if valid.any() else "no_control"
+
+
+def _by_date(db, client, name, missing, daily, report):
+    """Retry absent security observations only. Never override a rejected response."""
+    patches = []
+    selected = _representative_days(missing)
+    omitted = missing.loc[~missing.date.isin(selected)]
+    report["unchecked_dates"].update(omitted.date.dt.strftime("%Y-%m-%d").value_counts().to_dict())
+    for day in selected:
+        candidates = missing.loc[missing.date.eq(day)]
+        raw = client.pages(APIS[name], trade_date=day.strftime("%Y%m%d"), limit=5000, max_pages=3)
+        reason = _cross_section(db, name, day, raw)
+        if reason:
+            counts = {reason: len(candidates)}
+        else:
+            observed = (
+                raw.set_index("ts_code", drop=False).reindex(candidates.symbol).set_axis(candidates.index)
+            )
+            patch = _confirmed_values(name, candidates, daily.loc[candidates.index], observed)
+            outcomes = _outcomes(candidates, observed, {}, set(), patch.index, name)
+            counts = outcomes.value_counts().to_dict()
+            if not patch.empty:
+                patches.append(patch)
+        report["date_checks"].update(counts)
+        report["checked_dates"][day.date().isoformat()] = counts
+    return patches
+
+
 def _stage(work, source, report, year, patch):
     if patch.duplicated(KEYS).any():
         raise ValueError("Duplicate price repair key")
@@ -215,6 +315,11 @@ def run(source: Path, start: date, stop: date, client):
             missing_session_keys=0,
             unconfirmed_bars=0,
             rejected_requests=Counter(),
+            daily_checks=Counter(),
+            code_checks=Counter(),
+            date_checks=Counter(),
+            checked_dates={},
+            unchecked_dates={},
         )
         reports[name] = info
     pending = []
@@ -231,16 +336,25 @@ def run(source: Path, start: date, stop: date, client):
                     gaps.need_stk_limit_price & gaps.session_stk_limit_price
                 )
                 keys = gaps.loc[query]
-                rejected = {}
-                daily = _fetch(client, "daily", keys, expected, rejected)
+                rejected, empty_daily = {}, set()
+                daily = _fetch(client, "daily", keys, expected, rejected, empty_daily)
                 valid = _confirmed_bars(keys, daily)
+                bars = _outcomes(keys, daily, rejected, empty_daily, keys.index[valid], "daily")
                 for name, report in reports.items():
                     needed = gaps.loc[gaps[f"need_{name}"]]
                     eligible = needed.loc[needed[f"session_{name}"]]
                     confirmed = eligible.loc[valid.reindex(eligible.index)]
-                    refusals = {}
-                    raw = _fetch(client, APIS[name], confirmed, expected, refusals)
+                    report["daily_checks"].update(bars.loc[eligible.index].value_counts().to_dict())
+                    refusals, empty = {}, set()
+                    raw = _fetch(client, APIS[name], confirmed, expected, refusals, empty)
                     patch = _confirmed_values(name, confirmed, daily.loc[confirmed.index], raw)
+                    outcomes = _outcomes(confirmed, raw, refusals, empty, patch.index, name)
+                    report["code_checks"].update(outcomes.value_counts().to_dict())
+                    absent = confirmed.loc[outcomes.isin(["missing_key", "empty_response"])]
+                    if not absent.empty:
+                        more = _by_date(db, client, name, absent, daily, report)
+                        if more:
+                            patch = pd.concat([patch, *more]).sort_index()
                     if not patch.empty:
                         pending.append(_stage(Path(tmp), source, report, year, patch))
                     remaining = needed.drop(index=patch.index)
@@ -264,6 +378,14 @@ def run(source: Path, start: date, stop: date, client):
         for info in reports.values():
             info.update(complete=info["unresolved"] == 0, added_rows=info["filled"])
             info["rows_after"] += info["filled"]
+            checks = info["code_checks"]
+            if (
+                sum(checks.values()) != info["daily_checks"]["confirmed"]
+                or checks["confirmed"] + info["date_checks"]["confirmed"] != info["filled"]
+                or checks["missing_key"] + checks["empty_response"]
+                != sum(info["unchecked_dates"].values()) + sum(info["date_checks"].values())
+            ):
+                raise ValueError("Price member evidence count mismatch")
             if info["added_rows"] + info["unresolved"] != info["missing_before"]:
                 raise ValueError("Price member reconciliation failed")
         for staged, target in pending:

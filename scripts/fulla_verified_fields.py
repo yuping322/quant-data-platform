@@ -264,6 +264,8 @@ def run(source, operation, start, stop, client):
                 pending.append((staged, path))
                 report["replaced_files"].append(path.relative_to(source).as_posix())
             report["filled_values"] = sum(report["filled"].values())
+            if not is_filing and engine.diagnostics.get(name):
+                report["market_checks"] = engine.diagnostics[name]
             if report["filled"]:
                 columns = set(report["filled"]) | {f"_{col}_source" for col in report["filled"]}
                 report["physical_counts"] = _counts([staged_paths.get(p, p) for p in paths], columns)

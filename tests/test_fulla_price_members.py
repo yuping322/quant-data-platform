@@ -33,7 +33,10 @@ class Client:
     def __init__(self, days=(DAY,), fault=None):
         self.days, self.fault, self.calls = days, fault, []
 
-    def pages(self, api, ts_code, start_date, end_date, **kwargs):
+    def pages(self, api, ts_code=None, start_date=None, end_date=None, **kwargs):
+        if "trade_date" in kwargs:
+            self.calls.append((api, None, kwargs["trade_date"], kwargs["trade_date"]))
+            return pd.DataFrame()
         self.calls.append((api, ts_code, start_date, end_date))
         assert ts_code == B
         dates = [
@@ -253,3 +256,158 @@ def test_price_replay_uses_disposable_copy_and_reports_unresolved(tmp_path):
     group = result["groups"]["price_members"]
     assert not group["complete"] and group["tables"][0]["unresolved_market"] == {"SZ": 1}
     assert probe.fulla_snapshot.inventory(source)[1] == files
+
+
+class ByDate(Client):
+    """A paged orthogonal query with both archived controls and requested new keys."""
+
+    def __init__(self, days=(DAY,), case=None):
+        super().__init__(days)
+        self.case = case
+        self.sessions = []
+
+    def pages(self, api, **kwargs):
+        if "trade_date" not in kwargs:
+            raw = super().pages(api, **kwargs)
+            if api == "daily":
+                return raw
+            if self.case == "partial":
+                return raw.iloc[:1]
+            if self.case == "contradiction":
+                return raw.assign(close=123.0)
+            if self.case == "wrong_security":
+                return raw.assign(ts_code=A)
+            return raw.iloc[:0]
+        day = kwargs["trade_date"]
+        self.sessions.append((api, day))
+        assert kwargs == {"trade_date": day, "limit": 5000, "max_pages": 3}
+        result = pd.DataFrame({"trade_date": day, "ts_code": [B, A]})
+        if api == "adj_factor":
+            result = result.assign(adj_factor=[1.5, 2.0])
+        else:
+            assert api == "stk_limit"
+            result = result.assign(pre_close=10.2, up_limit=[11.2, 11.0], down_limit=[9.2, 9.0])
+        if self.case == "timeout" and api == "stk_limit":
+            raise TimeoutError
+        if self.case == "wrong_date":
+            return result.assign(trade_date=[day, "20250604"])
+        if self.case == "duplicate":
+            return pd.concat([result, result.iloc[-1:]])
+        if self.case == "control_conflict":
+            field = "adj_factor" if api == "adj_factor" else "up_limit"
+            result.loc[1, field] = 42.0
+        if self.case == "no_control":
+            return result.iloc[:1]
+        if self.case == "invalid_value":
+            field = "adj_factor" if api == "adj_factor" else "down_limit"
+            result.loc[0, field] = 0.0
+        if self.case == "value_conflict":
+            result["close"] = 9.0
+        if self.case == "absent":
+            return result.iloc[1:]
+        return result
+
+
+@pytest.mark.parametrize("case", ["empty", "partial"])
+def test_dated_query_only_restores_absent_security_days(tmp_path, case):
+    days = (DAY, date(2025, 6, 4))
+    sample(tmp_path, days)
+    client = ByDate(days, case)
+    reports = run(tmp_path, days[0], days[-1], client)
+    total = 1 if case == "partial" else 2
+    for report in reports:
+        assert report["daily_checks"] == {"confirmed": 2}
+        assert report["code_checks"] == (
+            {"confirmed": 1, "missing_key": 1} if case == "partial" else {"empty_response": 2}
+        )
+        assert report["date_checks"] == {"confirmed": total}
+        assert not report["unchecked_dates"] and report["complete"]
+        assert report["filled"] == 2
+        data = read(tmp_path, report["table"])
+        assert len(data) == 4 and not data.duplicated(["symbol", "date"]).any()
+    assert len(client.sessions) == total * 2
+    json.dumps(reports, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("wrong_date", "wrong_date"),
+        ("duplicate", "ambiguous_identity"),
+        ("control_conflict", "control_conflict"),
+        ("no_control", "no_control"),
+        ("invalid_value", "invalid_value"),
+        ("value_conflict", "value_conflict"),
+        ("absent", "missing_key"),
+    ],
+)
+def test_date_response_needs_unique_supported_values_and_prior_controls(tmp_path, case, status):
+    sample(tmp_path)
+    before = hashes(tmp_path)
+    client = ByDate(case=case)
+    for report in run(tmp_path, DAY, DAY, client):
+        assert report["date_checks"] == {status: 1}
+        assert report["checked_dates"] == {str(DAY): {status: 1}}
+        assert report["unresolved"] == 1 and not report["complete"]
+    assert hashes(tmp_path) == before
+
+
+@pytest.mark.parametrize("case", ["contradiction", "wrong_security"])
+def test_date_retry_never_overrides_rejected_or_conflicting_claim(tmp_path, case):
+    sample(tmp_path)
+    client = ByDate(case=case)
+    for report in run(tmp_path, DAY, DAY, client):
+        assert report["code_checks"] == {
+            "value_conflict" if case == "contradiction" else "rejected_request": 1
+        }
+        assert report["unresolved"] == 1 and not report["checked_dates"]
+    assert not client.sessions
+
+
+def test_date_response_transport_failure_installs_nothing(tmp_path):
+    sample(tmp_path)
+    before = hashes(tmp_path)
+    with pytest.raises(TimeoutError):
+        run(tmp_path, DAY, DAY, ByDate(case="timeout"))
+    assert hashes(tmp_path) == before
+
+
+def test_date_budget_separates_unprobed_days_and_prioritizes_largest_gaps(tmp_path):
+    days = (DAY, date(2025, 6, 4), date(2025, 6, 5), date(2025, 6, 6))
+    sample(tmp_path, days)
+    bars = read(tmp_path, "stock_daily")
+    extra = bars.loc[bars.symbol.eq(B) & bars.adjust.eq("none") & bars.date.eq(days[2])]
+    save(
+        tmp_path,
+        "stock_daily",
+        pd.concat([bars, extra.assign(symbol="920001.BJ"), extra.assign(symbol="920002.BJ")]),
+    )
+
+    class Mixed(ByDate):
+        def pages(self, api, **kwargs):
+            if kwargs.get("ts_code", "").endswith(".BJ"):
+                if api != "daily":
+                    return pd.DataFrame()
+                return pd.DataFrame(
+                    {
+                        "ts_code": [kwargs["ts_code"]],
+                        "trade_date": "20250605",
+                        "close": 10.0,
+                        "open": 10.1,
+                        "high": 10.3,
+                        "low": 9.7,
+                        "pre_close": 10.2,
+                    }
+                )
+            return super().pages(api, **kwargs)
+
+    client = Mixed(days)
+    for report in run(tmp_path, days[0], days[-1], client):
+        assert report["checked_dates"] == {
+            "2025-06-05": {"confirmed": 1, "missing_key": 2},
+            "2025-06-03": {"confirmed": 1},
+        }
+        assert report["unchecked_dates"] == {"2025-06-04": 1, "2025-06-06": 1}
+        assert report["unresolved"] == 4 and report["filled"] == 2
+        assert report["code_checks"] == {"empty_response": 6}
+    assert len(client.sessions) == 4

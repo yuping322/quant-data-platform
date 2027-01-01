@@ -261,6 +261,14 @@ def original_values(name, row):
     return {field: float(value) for field, value in proof["original"].items()}
 
 
+_METADATA = {"_fetched_at", "_updated_at", "_ingested_at", "_ingest_time", "created_at", "updated_at"}
+
+
+def _extra(name, row):
+    fields = set(DEFAULT_CONTRACTS.get(name).field_names)
+    return {c for c in row.keys() - fields - {_RECEIPT} - _METADATA if pd.notna(row[c])}
+
+
 def _eligible(name, row):
     if not is_valid_secucode(str(row.get("symbol"))):
         raise _Hold("invalid_symbol")
@@ -278,8 +286,7 @@ def _eligible(name, row):
         raise _Hold("missing_source")
     if row["_source"] not in sources:
         raise _Hold("unverified_source")
-    fields = set(DEFAULT_CONTRACTS.get(name).field_names)
-    if any(pd.notna(row[c]) for c in row.keys() - fields - {_RECEIPT}):
+    if _extra(name, row):
         raise _Hold("extra_archive_fields")
     return True
 
@@ -441,7 +448,13 @@ def run(source, start, stop, client):
             # Report fixed provider categories only, never arbitrary source labels.
             known = {"tushare", "tushare_pro", "akshare", "eastmoney", "em"}
             labels = Counter()
+            extras = Counter()
             for pos, reason in results.items():
+                if reason == "extra_archive_fields":
+                    from scripts.fulla_filing_resolution import _DIAGNOSTIC_COLUMNS
+
+                    for col in _extra(name, rows[pos]):
+                        extras[col if col in _DIAGNOSTIC_COLUMNS else "other"] += 1
                 if reason == "unverified_source":
                     label = str(rows[pos]["_source"]).lower()
                     labels[label if label in known else "other"] += 1
@@ -449,6 +462,7 @@ def run(source, start, stop, client):
                 unverified_unit_rows=sum(reasons.values()),
                 unit_unverified_reasons=dict(reasons),
                 unmatched_source_counts=dict(labels),
+                unmatched_field_counts=dict(extras),
                 complete=not reasons,
             )
             if reasons:

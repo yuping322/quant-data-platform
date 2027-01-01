@@ -301,3 +301,176 @@ def test_verified_quotes_writes_new_values_once_with_sources(tmp_path):
     assert saved.hold_amount.tolist() == [1000.0, 987.0]
     assert saved["_hold_amount_source"].notna().tolist() == [True, False]
     assert all(not r["replaced_files"] for r in run(tmp_path, "verified_quotes", DAY, DAY, None))
+
+
+def test_history_needs_matching_announcement_effective_and_end_dates(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "symbol": list("AABCDEFFGH"),
+            "new_name": list("abcdefghij"),
+            "effective_date": ["20261220", "20261230"] + ["20261210"] * 5 + ["20261229"] + ["20261210"] * 2,
+            "ann_date": ["20261225", "20261231", None] + ["20261210"] * 7,
+            "end_date": ["20261229", "20261231", "20261231", "20261230", None] + ["20261231"] * 5,
+        }
+    )
+    save(tmp_path, "name_history", pd.concat([frame, frame.iloc[[8]]]))
+    save(
+        tmp_path,
+        "stock_info",
+        pd.DataFrame({"symbol": ["E", "H"], "name": ["different", "j"], "fetch_date": DAY}),
+    )
+    data = pd.DataFrame(
+        {
+            "symbol": list("AAAAAABCDEFGH"),
+            "date": ["20261219", "20261223", "20261225", "20261229", "20261230"] + ["20261231"] * 8,
+        },
+        index=range(10, 23),
+    )
+    engine = reader(tmp_path)
+    result = engine.candidates("block_trade", data)
+    assert result["name"][0].dropna().to_dict() == {12: "a", 13: "a", 15: "b", 22: "j"}
+
+
+def test_projected_names_require_unique_raw_disclosure_on_exact_local_key(tmp_path):
+    from types import SimpleNamespace
+
+    local = pd.DataFrame({"symbol": list("ABCDE"), "effective_date": "20260101", "new_name": list("abcde")})
+    save(tmp_path, "name_history", local)
+    calls = []
+
+    def pages(api, **kwargs):
+        calls.append(api)
+        return pd.DataFrame(
+            {
+                "ts_code": list("ABCDD"),
+                "name": list("axcdd"),
+                "ann_date": "20251231",
+                "start_date": ["20260101", "20260101", "20260102", "20260101", "20260101"],
+                "end_date": "20261231",
+            }
+        )
+
+    engine = MarketFields(tmp_path, DAY, DAY, SimpleNamespace(pages=pages))
+    data = local[["symbol"]].assign(date=DAY)
+    for name in ["block_trade", "limit_down_pool", "limit_up_pool"]:
+        assert engine.candidates(name, data)["name"][0].dropna().to_dict() == {0: "a"}
+    assert calls == ["namechange"]
+
+
+def test_pool_refresh_requires_correct_board_unique_event_and_turnover(tmp_path):
+    from types import SimpleNamespace
+
+    local = pd.DataFrame(
+        {
+            "symbol": list("ABCDEFGH"),
+            "date": DAY,
+            "limit_type": list("DDDDDDDU"),
+            "turnover_rate": 1.0,
+            "first_time": [None] * 6 + ["093000", None],
+            "last_time": None,
+        }
+    )
+    save(tmp_path, "limit_data", local)
+    calls = []
+
+    def pages(api, **kwargs):
+        calls.append((api, kwargs["trade_date"]))
+        return pd.DataFrame(
+            {
+                "ts_code": list("ABCCDEFGH"),
+                "trade_date": "20261231",
+                "limit": list("DUDDDDDDU"),
+                "name": list("abccdefgh"),
+                "turnover_ratio": [1.0] * 4 + [1.1] + [1.0] * 4,
+                "first_time": ["92500"] * 5 + [None, "150000", "094000", "130001"],
+                "last_time": "140000",
+            }
+        )
+
+    engine = MarketFields(tmp_path, DAY, DAY, SimpleNamespace(pages=pages))
+    data = local[["symbol", "date", "turnover_rate"]]
+    down = engine.candidates("limit_down_pool", data.iloc[:-1])
+    assert down["name"][0].dropna().to_dict() == {0: "a", 4: "e"}
+    assert down["limit_time"][0].dropna().to_dict() == {0: "092500"}
+    up = engine.candidates("limit_up_pool", data.iloc[[-1]])
+    assert up["name"][0].dropna().to_dict() == {7: "h"}
+    assert calls == [("limit_list_d", "20261231")]
+
+
+@pytest.mark.parametrize("failure", [None, "cross", "inactive", "duplicate", "wrong_asset", "adjusted"])
+def test_summary_all_instruments_need_their_own_active_unadjusted_quotes(tmp_path, failure):
+    bars, trades, totals = _block_inputs()
+    trades["symbol"] = ["600000.SH", "510300.SH", "123001.SZ"]
+    fund = pd.DataFrame({"date": [DAY], "etf_code": "510300.SH", "volume": 20, "amount": 200, "close": 10.0})
+    bond = fund.rename(columns={"etf_code": "symbol"}).assign(symbol="123001.SZ")
+    if failure == "cross":
+        bars.loc[1, "symbol"] = "510300.SH"
+    if failure == "inactive":
+        bond["volume"] = 0
+    if failure == "duplicate":
+        fund = pd.concat([fund, fund])
+    if failure == "wrong_asset":
+        trades.loc[1, "symbol"] = "600001.SH"
+        fund["etf_code"] = "600001.SH"
+    if failure == "adjusted":
+        fund["adjust"] = "qfq"
+    for name, frame in [
+        ("stock_daily", bars),
+        ("etf_hist", fund),
+        ("convert_bond_hist", bond),
+        ("block_trade", trades),
+    ]:
+        save(tmp_path, name, frame)
+    engine = reader(tmp_path)
+    props = engine.candidates("block_deal_summary", totals)
+    if failure is None:
+        assert props["discount_amount"][0].loc[8] == 900
+        assert props["premium_amount"][0].loc[8] == 1200
+    else:
+        assert all(values.isna().all() for values, _ in props.values())
+
+
+def test_no_hong_kong_holding_is_valued_as_a_mainland_security(tmp_path):
+    data = pd.DataFrame({"symbol": ["00001.HK", "000001.SZ"], "date": DAY, "holding_shares": 100.0})
+    save(tmp_path, "stock_daily", data.assign(adjust="none", close=10.0))
+    engine = reader(tmp_path)
+    values = engine.candidates("north_holdings", data)["hold_amount"][0]
+    assert values.dropna().to_dict() == {1: 1000.0}
+    assert engine.diagnostics["north_holdings"] == {
+        "hk_codes": 1,
+        "mainland_codes": 1,
+        "valid_holdings": 1,
+        "priced_holdings": 1,
+    }
+
+
+def test_unarchived_change_ends_prior_history_and_cannot_supply_a_name(tmp_path):
+    from types import SimpleNamespace
+
+    archive = pd.DataFrame({"symbol": ["A"], "new_name": ["before"], "effective_date": ["20260101"]})
+    save(tmp_path, "name_history", archive)
+
+    def pages(api, **kwargs):
+        return pd.DataFrame(
+            {
+                "ts_code": "A",
+                "start_date": ["20260101", "20261220"],
+                "name": ["before", "after"],
+                "end_date": "20261231",
+                "ann_date": "20251230",
+            }
+        )
+
+    engine = MarketFields(tmp_path, date(2026, 1, 1), DAY, SimpleNamespace(pages=pages))
+    data = pd.DataFrame({"symbol": "A", "date": ["20261219", "20261220", "20261231"]})
+    assert engine.candidates("block_trade", data)["name"][0].dropna().to_dict() == {0: "before"}
+
+
+def test_pool_does_not_accept_unsolicited_trade_days(tmp_path):
+    from types import SimpleNamespace
+
+    local = pd.DataFrame({"symbol": ["A"], "date": DAY, "limit_type": "D", "turnover_rate": 2.0})
+    save(tmp_path, "limit_data", local)
+    client = SimpleNamespace(pages=lambda *a, **kw: pd.DataFrame({"trade_date": ["20261229"]}))
+    with pytest.raises(ValueError, match="Unexpected date"):
+        MarketFields(tmp_path, DAY, DAY, client).candidates("limit_down_pool", local)
