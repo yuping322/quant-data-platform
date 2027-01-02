@@ -80,48 +80,6 @@ def _date(value):
 
 
 _FORECAST_DETAILS = {"first_ann_date", "last_parent_net", "update_flag", "summary", "change_reason"}
-_RELEASE_LABELS = {
-    "holder_count",
-    "holder_num",
-    "holder_names",
-    "holder_type",
-    "shareholder_count",
-    "holder_no",
-    "release_holder",
-    "release_holders",
-    "float_holder",
-    "float_holder_name",
-    "release_holder_name",
-    "holder_name_raw",
-    "shareholder_names",
-    "holders",
-    "release_type",
-    "float_type",
-    "share_holder",
-    "float_share",
-    "float_ratio",
-    "float_date",
-    "ts_code",
-    "shareholder_num",
-    "shareholder_type",
-    "release_num",
-    "release_count",
-    "release_actual",
-    "ann_date",
-    "update_flag",
-    "holder_name_list",
-    "release_shares_raw",
-    "float_share_raw",
-    "holder_name_count",
-    "float_share_sum",
-    "float_ratio_sum",
-    "actual_release_shares",
-    "stock_name",
-    "stock_code",
-    "_source_file",
-    "_source_api",
-    "_fetch_date",
-}
 
 
 def _forecast_text(row):
@@ -349,7 +307,7 @@ def _extra(name, row):
     return {c for c in set(row.keys()) - fields - {_RECEIPT} - _METADATA if pd.notna(row[c])}
 
 
-_HOLDER_FIELDS = {"holder_name", "shareholder_name", "shareholder", "holder"}
+_HOLDER_FIELDS = {"holder_name", "shareholder_name", "shareholder", "holder", "holder_count"}
 
 
 def _holder_field(name, row):
@@ -366,11 +324,24 @@ def _holder_field(name, row):
 def _holder_digest(row, field):
     if not field:
         return None
-    original = [field, _date(row["announce_date"]), _text(row[field]), _text(row["share_type"])]
+    value = str(int(_num(row[field]))) if field == "holder_count" else _text(row[field])
+    if field == "holder_count" and _num(row[field]) != _num(value):
+        raise _Hold("invalid_holder_count")
+    original = [field, _date(row["announce_date"]), value, _text(row["share_type"])]
     return hashlib.sha256(json.dumps(original, allow_nan=False).encode()).hexdigest()
 
 
 def _verify_holder(row, field, signature):
+    if field == "holder_count":
+        # Do not infer how an archive counted repeated holders or combined share classes.
+        if (
+            len({item[1] for item in signature}) != len(signature)
+            or _num(row[field]) != len(signature)
+            or {_date(row["announce_date"])} != {item[0] for item in signature}
+            or {_text(row["share_type"])} != {item[2] for item in signature}
+        ):
+            raise _Hold("holder_group_conflict")
+        return
     # The contract has one row per issuer/day. A single detailed archive
     # row cannot attest to an aggregate of multiple holders, even on a tie.
     if len(signature) != 1:
@@ -577,7 +548,6 @@ def run(source, start, stop, client):
                         known_fields = (
                             _DIAGNOSTIC_COLUMNS
                             | _HOLDER_FIELDS
-                            | _RELEASE_LABELS
                             | {"first_ann_date", "first_announce_date", "last_parent_net", "last_net_profit"}
                         )
                         extras[col if col in known_fields else "other"] += 1

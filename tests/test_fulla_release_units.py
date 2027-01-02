@@ -422,3 +422,35 @@ def test_forecast_with_archive_disclosures_verifies_both_provider_readings(tmp_p
     current["summary"] = "更正"
     with pytest.raises(ValueError, match="revision"):
         units.original_values(FORECAST, current)
+
+
+@pytest.mark.parametrize("case", ["native", "scaled", "count", "class", "announcement", "issuer", "repeat"])
+def test_counted_release_requires_complete_homogeneous_group(tmp_path, case):
+    client = Client()
+    record = _release(announce_date="20241228", holder_count=2.0, share_type="定增")
+    if case == "native":
+        record["release_shares"] = 150000.0
+    if case == "count":
+        record["holder_count"] = 1
+    if case == "class":
+        client.release.loc[1, "share_type"] = "其他"
+    if case == "announcement":
+        record["announce_date"] = "20241227"
+    if case == "issuer":
+        client.direct = client.release.iloc[:1]
+    if case == "repeat":
+        client.release.loc[1, "holder_name"] = "甲"
+    path = _file(tmp_path, RELEASE, [record])
+    before = path.read_bytes()
+    result = units.run(tmp_path, DAY, DAY, client)[0]
+    assert result["current_rows"] == int(case == "native")
+    assert result["complete"] == (case in ("native", "scaled"))
+    if case != "scaled":
+        assert path.read_bytes() == before
+    else:
+        current = pd.read_parquet(path).iloc[0]
+        assert current.release_shares == 150000.0
+        assert units.original_values(RELEASE, current)["release_shares"] == record["release_shares"]
+        current["holder_count"] = 2.5
+        with pytest.raises(ValueError):
+            units.original_values(RELEASE, current)
