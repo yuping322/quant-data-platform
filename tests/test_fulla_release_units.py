@@ -327,3 +327,57 @@ def test_legacy_timestamp_is_preserved_while_extra_measures_block_conversions(tm
     _file(tmp_path, RELEASE, [{**original, "custom_measure": 200.0}])
     result = units.run(tmp_path, DAY, DAY, Client())[0]
     assert result["converted_rows"] == 0 and result["unmatched_field_counts"] == {"other": 1}
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_detailed_release_requires_exact_issuer_confirmation(tmp_path, native):
+    client = Client()
+    client.release = client.release.iloc[:1]
+    record = _release(
+        announce_date="20241228",
+        holder_name="甲",
+        share_type="定增",
+        release_shares=100000.0 if native else 1000000000.0,
+        release_ratio=1.0,
+    )
+    path = _file(tmp_path, RELEASE, [record])
+    original = path.read_bytes()
+    report = units.run(tmp_path, DAY, DAY, client)[0]
+    assert report["complete"] and report["company_requests"] == 1
+    assert report["current_rows"] == int(native)
+    assert report["converted_rows"] == int(not native)
+    current = pd.read_parquet(path).iloc[0]
+    assert current.holder_name == "甲" and current.release_shares == 100000.0
+    if native:
+        assert path.read_bytes() == original
+    else:
+        assert units.original_values(RELEASE, current)["release_shares"] == record["release_shares"]
+        current["holder_name"] = "乙"
+        with pytest.raises(ValueError, match="Mismatched release"):
+            units.original_values(RELEASE, current)
+
+
+@pytest.mark.parametrize("case", ["multiple", "day", "type", "holder", "company", "extra", "alias"])
+def test_legacy_holder_conflicts_never_change_archive(tmp_path, case):
+    client = Client()
+    if case != "multiple":
+        client.release = client.release.iloc[:1]
+    if case == "company":
+        client.direct = client.release.assign(holder_name="丙")
+    record = _release(announce_date="20241228", holder_name="甲", share_type="定增")
+    if case != "multiple":
+        record.update(release_shares=100000.0, release_ratio=1.0)
+    record.update(
+        {
+            "day": {"announce_date": "20241227"},
+            "type": {"share_type": "其他"},
+            "holder": {"holder_name": "乙"},
+            "extra": {"more": 1},
+            "alias": {"holder": "甲"},
+        }.get(case, {})
+    )
+    path = _file(tmp_path, RELEASE, [record])
+    before = path.read_bytes()
+    result = units.run(tmp_path, DAY, DAY, client)[0]
+    assert result["unverified_unit_rows"] == 1 and not result["complete"]
+    assert not result["converted_rows"] and before == path.read_bytes()

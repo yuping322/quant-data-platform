@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -82,6 +83,7 @@ def _signature(name, records):
     """A complete, order-independent multiset at the raw disclosure grain."""
     rows = []
     identities = set()
+    identity: tuple[str, ...]
     for row in records:
         ann = _date(row.get("ann_date"))
         if name == _FORECAST:
@@ -173,6 +175,8 @@ def _confirm_shares(signature, total, stats):
 
 def _claim(name, row, signature):
     """A forecast is in 万元, whereas share_float already reports individual shares."""
+    wrong: tuple[Any, ...]
+    correct: tuple[Any, ...]
     if name == _FORECAST:
         match = [record for record in signature if record[0] == row["period"]]
         if not match:
@@ -232,6 +236,8 @@ def _receipt(name, row, signature, capital):
     }
     if name == _RELEASE:
         proof.update(total_shares=str(capital), denominator="daily_basic.total_share*10000")
+        if field := _holder_field(name, row):
+            proof["holder_digest"] = _holder_digest(row, field)
     return json.dumps(proof, sort_keys=True, allow_nan=False)
 
 
@@ -243,6 +249,7 @@ def original_values(name, row):
         key.append(_date(row["period"]))
     if (
         proof["version"] != _VERSION
+        or proof.get("holder_digest") != _holder_digest(row, _holder_field(name, row))
         or proof["key"] != key
         or proof["source"] != row["_source"]
         or proof["references"] != [_BULK[name], _DETAIL[name]]
@@ -266,7 +273,38 @@ _METADATA = {"_fetched_at", "_updated_at", "_ingested_at", "_ingest_time", "crea
 
 def _extra(name, row):
     fields = set(DEFAULT_CONTRACTS.get(name).field_names)
-    return {c for c in row.keys() - fields - {_RECEIPT} - _METADATA if pd.notna(row[c])}
+    return {c for c in set(row.keys()) - fields - {_RECEIPT} - _METADATA if pd.notna(row[c])}
+
+
+_HOLDER_FIELDS = {"holder_name", "shareholder_name", "shareholder", "holder"}
+
+
+def _holder_field(name, row):
+    """Recognize a complete legacy identity, never an unknown extra measure."""
+    if name != _RELEASE:
+        return None
+    extra = _extra(name, row)
+    holders = extra & _HOLDER_FIELDS
+    if len(holders) == 1 and extra == {"announce_date", "share_type", *holders}:
+        return next(iter(holders))
+    return None
+
+
+def _holder_digest(row, field):
+    if not field:
+        return None
+    original = [field, _date(row["announce_date"]), _text(row[field]), _text(row["share_type"])]
+    return hashlib.sha256(json.dumps(original, allow_nan=False).encode()).hexdigest()
+
+
+def _verify_holder(row, field, signature):
+    # The contract has one row per issuer/day. A single detailed archive
+    # row cannot attest to an aggregate of multiple holders, even on a tie.
+    if len(signature) != 1:
+        raise _Hold("multiple_release_components")
+    identity = (_date(row["announce_date"]), _text(row[field]), _text(row["share_type"]))
+    if identity != signature[0][:3]:
+        raise _Hold("holder_identity_conflict")
 
 
 def _eligible(name, row):
@@ -286,7 +324,7 @@ def _eligible(name, row):
         raise _Hold("missing_source")
     if row["_source"] not in sources:
         raise _Hold("unverified_source")
-    if _extra(name, row):
+    if _extra(name, row) and not _holder_field(name, row):
         raise _Hold("extra_archive_fields")
     return True
 
@@ -323,16 +361,19 @@ def _month(name, rows, client, stats, blocked):
                 # diagnostic. It can never reach a correction or company lookup.
                 yield pos, blocked[pos], None
                 continue
+            holder = _holder_field(name, row)
+            if holder:
+                _verify_holder(row, holder, signature)
             corrected = _claim(name, row, signature)
         except _Hold as error:
             yield pos, str(error), None
             continue
-        if corrected is None:
+        if corrected is None and not holder:
             yield pos, "current", None
         else:
             pending[key].append((pos, row, signature, corrected, capital))
 
-    # A second request is only warranted for possible unit conversions.
+    # Detailed legacy rows require a second lookup even for unchanged amounts.
     failures = 0
     for (symbol, day), claims in pending.items():
         reason = "lookup_budget"
@@ -354,6 +395,8 @@ def _month(name, rows, client, stats, blocked):
         for pos, row, signature, corrected, capital in claims:
             if reason:
                 yield pos, reason, None
+            elif corrected is None:
+                yield pos, "current", None
             else:
                 yield pos, "converted", {**corrected, _RECEIPT: _receipt(name, row, signature, capital)}
 
@@ -381,7 +424,8 @@ def run(source, start, stop, client):
     """Bound lookups to the requested months and stage verified shards before replacement."""
     if start > stop or stop > shanghai_now().date():
         raise ValueError("Invalid release unit window")
-    reports, pending = [], []
+    reports = []
+    pending: list[tuple[Path, Path, str]] = []
     with TemporaryDirectory(dir=source, prefix=".release-units-") as work:
         for name, day in _DATE.items():
             paths = files_for(source, name)
@@ -408,7 +452,8 @@ def run(source, start, stop, client):
                 for i, row in data.loc[included.to_numpy()].to_dict("index").items():
                     rows[path, i] = row
             counts = Counter(tuple(_identity(name, row)) for row in rows.values())
-            months, edits = defaultdict(list), defaultdict(dict)
+            months = defaultdict(list)
+            edits: defaultdict[Path, dict[int, dict]] = defaultdict(dict)
             results = {}
             for pos, row in rows.items():
                 identity = tuple(_identity(name, row))
@@ -447,14 +492,19 @@ def run(source, start, stop, client):
             )
             # Report fixed provider categories only, never arbitrary source labels.
             known = {"tushare", "tushare_pro", "akshare", "eastmoney", "em"}
-            labels = Counter()
-            extras = Counter()
+            labels: Counter[str] = Counter()
+            extras: Counter[str] = Counter()
             for pos, reason in results.items():
                 if reason == "extra_archive_fields":
                     from scripts.fulla_filing_resolution import _DIAGNOSTIC_COLUMNS
 
                     for col in _extra(name, rows[pos]):
-                        extras[col if col in _DIAGNOSTIC_COLUMNS else "other"] += 1
+                        known_fields = (
+                            _DIAGNOSTIC_COLUMNS
+                            | _HOLDER_FIELDS
+                            | {"first_ann_date", "first_announce_date", "last_parent_net", "last_net_profit"}
+                        )
+                        extras[col if col in known_fields else "other"] += 1
                 if reason == "unverified_source":
                     label = str(rows[pos]["_source"]).lower()
                     labels[label if label in known else "other"] += 1
