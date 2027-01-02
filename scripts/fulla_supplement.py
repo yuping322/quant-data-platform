@@ -1078,7 +1078,10 @@ def update(
         return {}
     _, demand = projections()
     if budget is None:
-        budget = 2100 if mode == "monthly" else 1200
+        # The weekly and monthly plans cover all tables, including rotating
+        # boards and minute bars. Keep the separate daily retry bound and
+        # reserve 55 of the 145 build minutes for non-supplement work in all mode.
+        budget = {"daily": 1200, "weekly": 1800, "monthly": 2400}[mode]
     live = call is None
     if call is None:
         call = TushareProvider(timeout=12, min_interval_sec=0.34, max_retries=2)._call

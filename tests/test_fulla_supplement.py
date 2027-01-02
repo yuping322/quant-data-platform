@@ -330,3 +330,36 @@ def test_revenue_queries_published_semester(tmp_path, day, period):
     f = extra.Refresh(tmp_path, date.fromisoformat(day), date.fromisoformat(day), 10, query)
     data, origin = f.inputs("revenue_composition")
     assert cache.append(tmp_path, "revenue_composition", data, origin)["added"] == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "seconds", "override", "expected"),
+    [
+        ("daily", 1201, None, "deferred"),
+        ("weekly", 1201, None, "ok"),
+        ("weekly", 1801, None, "deferred"),
+        ("monthly", 2101, None, "ok"),
+        ("monthly", 2401, None, "deferred"),
+        ("monthly", 1201, 1200, "deferred"),
+    ],
+)
+def test_supplement_time_reserve_for_wider_plans(tmp_path, monkeypatch, mode, seconds, override, expected):
+    from types import SimpleNamespace
+
+    elapsed = iter([0, seconds])
+    monkeypatch.setattr(extra, "time", SimpleNamespace(monotonic=lambda: next(elapsed, seconds)))
+    day = date(2026, 12, 25)
+    monkeypatch.setattr(extra, "refresh_plan", lambda *args, **kwargs: {"daily_basic": 1})
+    calls = []
+
+    def api(name, **kwargs):
+        calls.append(name)
+        return pd.DataFrame({"trade_date": ["20261225"], "ts_code": ["A"], "turnover_rate": [2.0]})
+
+    (tmp_path / "meta").mkdir()
+    pd.DataFrame({"date": [day], "is_trading_day": True}).to_parquet(
+        tmp_path / "meta/trading_calendar.parquet"
+    )
+    result = extra.update(tmp_path, day, mode, day, api, budget=override)
+    assert result["daily_basic"]["state"] == expected
+    assert bool(calls) == (expected == "ok")
