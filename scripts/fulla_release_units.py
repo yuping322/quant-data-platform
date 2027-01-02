@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -27,6 +28,7 @@ from qdata.providers._free_utils import is_valid_secucode
 from qdata.time_utils import parse_date_series, shanghai_now
 from scripts.fulla_coverage import _quarantine, files_for
 from scripts.fulla_panels import _metadata
+from scripts.fulla_prefetch import ordered_pages
 from scripts.fulla_snapshot import digest
 
 _FORECAST = "performance_forecast"
@@ -375,7 +377,7 @@ def _eligible(name, row):
     return True
 
 
-def _month(name, rows, client, stats, blocked):
+def _month(name, rows, client, stats, blocked, pending):
     first = min(row[_DATE[name]] for _, row in rows)
     last = max(row[_DATE[name]] for _, row in rows)
     stats["batch_requests"] += 1
@@ -389,7 +391,6 @@ def _month(name, rows, client, stats, blocked):
     except _Hold as error:
         yield from ((pos, str(error), None) for pos, _ in rows)
         return
-    pending = defaultdict(list)
 
     @lru_cache(maxsize=31)
     def totals(day):
@@ -419,32 +420,71 @@ def _month(name, rows, client, stats, blocked):
         else:
             pending[key].append((pos, row, signature, corrected, capital))
 
-    # Detailed legacy rows require a second lookup even for unchanged amounts.
+
+def _company_checks(name, pending, client, stats):
+    """Fetch one independently paged history per issuer, then compare each date in full."""
+    dates = defaultdict(list)
+    for symbol, day in pending:
+        dates[symbol].append(day)
+
+    def fetch(api, *, symbol, first, last):
+        params = {_RAW_DATE[name]: first} if first == last else {"start_date": first, "end_date": last}
+        try:
+            return client.pages(api, ts_code=symbol, limit=1000, **params)
+        except Exception:
+            return None
+
+    reader = SimpleNamespace(pages=fetch, parallel_pages=getattr(client, "parallel_pages", False))
+    requests = [{"symbol": symbol, "first": min(days), "last": max(days)} for symbol, days in dates.items()]
+    responses = ordered_pages(reader, _DETAIL[name], requests)
     failures = 0
-    for (symbol, day), claims in pending.items():
-        reason = "lookup_budget"
-        if failures < 3:
-            stats["company_requests"] += 1
-            try:
-                raw = client.pages(_DETAIL[name], ts_code=symbol, **{_RAW_DATE[name]: day}, limit=1000)
-            except Exception:
-                failures += 1
-                reason = "company_error"
+    try:
+        for query in requests:
+            symbol = query["symbol"]
+            error = ""
+            groups = {}
+            if failures >= 3:
+                error = "lookup_budget"
             else:
-                failures = 0
-                try:
-                    records = _groups(raw, name, day, day, symbol).get((symbol, day), [])
-                    direct = _signature(name, records)
-                    reason = "" if direct == claims[0][2] else "component_conflict"
-                except _Hold as error:
-                    reason = str(error)
-        for pos, row, signature, corrected, capital in claims:
-            if reason:
-                yield pos, reason, None
-            elif corrected is None:
-                yield pos, "current", None
-            else:
-                yield pos, "converted", {**corrected, _RECEIPT: _receipt(name, row, signature, capital)}
+                raw = next(responses)
+                stats["company_requests"] += 1
+                if raw is None:
+                    failures += 1
+                    error = "company_error"
+                else:
+                    failures = 0
+                    try:
+                        groups = _groups(raw, name, query["first"], query["last"], symbol)
+                    except _Hold as exc:
+                        error = str(exc)
+            for day in dates[symbol]:
+                key = symbol, day
+                claims = pending[key]
+                reason = error
+                if not reason:
+                    try:
+                        direct = _signature(name, groups.get(key, []))
+                        if direct != claims[0][2]:
+                            reason = "component_conflict"
+                    except _Hold as exc:
+                        reason = str(exc)
+                for pos, row, signature, corrected, capital in claims:
+                    if reason:
+                        yield pos, reason, None
+                    elif corrected is None:
+                        yield pos, "current", None
+                    else:
+                        proof = _receipt(name, row, signature, capital)
+                        yield pos, "converted", {**corrected, _RECEIPT: proof}
+    finally:
+        responses.close()
+
+
+def _checks(name, months, client, stats, blocked):
+    pending: defaultdict[tuple[str, str], list[tuple]] = defaultdict(list)
+    for batch in months.values():
+        yield from _month(name, batch, client, stats, blocked, pending)
+    yield from _company_checks(name, pending, client, stats)
 
 
 def _stage(table, edits):
@@ -466,7 +506,7 @@ def _stage(table, edits):
     return table
 
 
-def run(source, start, stop, client):
+def run(source, start, stop, client, *, forecasts_only=False):
     """Bound lookups to the requested months and stage verified shards before replacement."""
     if start > stop or stop > shanghai_now().date():
         raise ValueError("Invalid release unit window")
@@ -474,11 +514,17 @@ def run(source, start, stop, client):
     pending: list[tuple[Path, Path, str]] = []
     with TemporaryDirectory(dir=source, prefix=".release-units-") as work:
         for name, day in _DATE.items():
+            if forecasts_only and name != _FORECAST:
+                continue
             paths = files_for(source, name)
             if not paths:
                 continue
             stats = _metadata(source, name)
-            stats.update(maintenance="release_units", batch_requests=0, company_requests=0)
+            stats.update(
+                maintenance="forecast_units" if forecasts_only else "release_units",
+                batch_requests=0,
+                company_requests=0,
+            )
             if name == _RELEASE:
                 stats.update(capital_requests=0, share_unit_checks={})
             reports.append(stats)
@@ -522,13 +568,14 @@ def run(source, start, stop, client):
                         }:
                             months[row[day][:6]].append((pos, row))
             blocked = results.copy()
-            for batch in months.values():
-                for pos, reason, update in _month(name, batch, client, stats, blocked):
-                    results[pos] = blocked.get(pos, reason)
-                    if pos in blocked and update:
-                        raise ValueError("Unverified release source")
-                    if update:
-                        edits[pos[0]][pos[1]] = update
+            for pos, reason, update in _checks(name, months, client, stats, blocked):
+                results[pos] = blocked.get(pos, reason)
+                if pos in blocked and update:
+                    raise ValueError("Unverified release source")
+                if update:
+                    edits[pos[0]][pos[1]] = update
+            if results.keys() != rows.keys():
+                raise ValueError("Incomplete issuer coverage")
             reasons = Counter(results.values())
             stats.update(
                 window_rows=len(rows),

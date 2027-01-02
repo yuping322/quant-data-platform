@@ -454,3 +454,56 @@ def test_counted_release_requires_complete_homogeneous_group(tmp_path, case):
         current["holder_count"] = 2.5
         with pytest.raises(ValueError):
             units.original_values(RELEASE, current)
+
+
+@pytest.mark.parametrize("case", ["complete", "missing", "outside", "wrong_issuer", "error"])
+def test_forecast_history_checks_every_day_in_one_company_request(tmp_path, case):
+    from scripts.fulla_maintenance import run_maintenance
+
+    client = Client()
+    client.parallel_pages = True
+    second = DAY + timedelta(days=31)
+    history = pd.concat([client.forecast, client.forecast.assign(ann_date="20250202")])
+    first = _file(tmp_path, FORECAST, [_forecast(), _forecast(announce_date=second)])
+    release = _file(tmp_path, RELEASE, [_release()])
+    original = release.read_bytes()
+
+    def read(api, **params):
+        client.calls.append((api, params))
+        if api == "forecast_vip":
+            return history.loc[history.ann_date.eq(params["start_date"])]
+        assert api == "forecast"
+        if case == "error":
+            raise TimeoutError
+        return {
+            "missing": history.iloc[1:],
+            "outside": history.assign(ann_date="20250302"),
+            "wrong_issuer": history.assign(ts_code="600001.SH"),
+        }.get(case, history)
+
+    client.pages = read
+    results = run_maintenance(tmp_path, "forecast_units", DAY, second, client)
+    assert len(results) == 1 and results[0]["table"] == FORECAST
+    assert results[0]["company_requests"] == 1 and results[0]["batch_requests"] == 2
+    assert client.calls[-1][1] == {
+        "limit": 1000,
+        "ts_code": CODE,
+        "start_date": "20250102",
+        "end_date": "20250202",
+    }
+    assert results[0]["converted_rows"] == {"complete": 2, "missing": 1}.get(case, 0)
+    assert results[0]["complete"] == (case == "complete")
+    assert release.read_bytes() == original
+    if case == "missing":
+        assert pd.read_parquet(first).net_profit_lower.tolist() == [-15.25, -152500]
+
+
+def test_forecasts_only_sample_skips_share_files():
+    from scripts.fulla_backfill_sample import plan
+
+    files = [
+        "base/trading_calendar.parquet",
+        "event/performance_forecast.parquet",
+        "event/restricted_release.parquet",
+    ]
+    assert plan(["forecast_units"], DAY, DAY, files) == {"forecast_units": files[:2]}

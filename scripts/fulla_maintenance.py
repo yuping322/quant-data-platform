@@ -35,6 +35,7 @@ MAINTENANCE = (
     "member_repair",
     "price_members",
     "release_units",
+    "forecast_units",
     "bse_aliases",
     "field_repair",
     "verified_filings",
@@ -149,10 +150,10 @@ def run_maintenance(source: Path, operation: str, start, stop, client=None):
         from scripts.fulla_member_repair import run_aliases
 
         return run_aliases(source, start, stop, client)
-    if operation == "release_units":
+    if operation in {"release_units", "forecast_units"}:
         from scripts.fulla_release_units import run as release_units
 
-        return release_units(source, start, stop, client)
+        return release_units(source, start, stop, client, forecasts_only=operation == "forecast_units")
     if operation == "price_members":
         from scripts.fulla_price_members import run as price_members
 

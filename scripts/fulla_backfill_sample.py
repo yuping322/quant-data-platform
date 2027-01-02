@@ -24,7 +24,11 @@ SUPPORTED = (
     set(bf.ALL_TABLES)
     - (
         set(bf.MAINTENANCE)
-        - (OPTION_EVIDENCE | {"official_indices", "price_members", "release_units"} | set(VERIFIED_FIELDS))
+        - (
+            OPTION_EVIDENCE
+            | {"official_indices", "price_members", "release_units", "forecast_units"}
+            | set(VERIFIED_FIELDS)
+        )
     )
     - {
         "industry",
@@ -55,6 +59,8 @@ def plan(tables, start, stop, files):
             names = VERIFIED_FIELDS[name]
             if name == "verified_quotes":
                 names = names | MARKET_INPUTS
+        if name == "forecast_units":
+            names = {"performance_forecast"}
         if name == "release_units":
             names = {"performance_forecast", "restricted_release"}
         if name == "price_members":
