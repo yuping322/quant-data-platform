@@ -130,7 +130,7 @@ python -m scripts.fulla_baseline "$QDATA_ROOT" --report coverage.json
 
 | 操作 | 检查对象 | 核实与重跑 |
 |---|---|---|
-| [release_units](../scripts/fulla_release_units.py) | 业绩预告上下限与解禁股数 | 按公告日或解禁日选窗，核对全市场与单公司同日明细，保留原值及复核凭证。[预告](https://tushare.pro/document/2?doc_id=45)万元转元。[解禁明细](https://tushare.pro/document/2?doc_id=160)以股为单位，须由当日总股本和逐项百分比证实旧值放大万倍才缩小。带股东明细的旧档要求当日仅一名股东、一项解禁，公告日、股东名称及股份类型须逐项一致。数量无变化也复查单公司明细。换算时用摘要绑定原股东信息。来源不明、重复、数据不符均留审 |
+| [release_units](../scripts/fulla_release_units.py) | 业绩预告上下限与解禁股数 | 按公告日或解禁日选窗，核对全市场与单公司同日明细，保留原值及复核凭证。[预告](https://tushare.pro/document/2?doc_id=45)万元转元。[解禁明细](https://tushare.pro/document/2?doc_id=160)以股为单位，须由当日总股本和逐项百分比证实旧值放大万倍才缩小。带股东明细的旧档要求当日仅一名股东、一项解禁，公告日、股东名称及股份类型须逐项一致。数量无变化也复查单公司明细。换算时用摘要绑定原股东信息。带披露版本的业绩预告还须核对首次公告日、上年同期净利润、更新标志、摘要和变动原因。来源不明、重复、数据不符均留审 |
 | [price_members](../scripts/fulla_price_members.py) | 复权因子及涨跌停价缺失的证券日 | 按交易日历和原始未复权日线定位缺键，按代码重查日线和目标接口。仅追加日期、代码和价格相符的记录。整日缺失另走 H0。按市场和年份查看 `unresolved_market` 与 `unresolved_year`，`complete` 仅在全部缺键补齐时为真 |
 | [member_repair](../scripts/fulla_member_repair.py) | 指标、估值、股票换手率、资金流 | 以不复权股票日线为分母，按证券和缺口窗口重查。核对收盘、市值和已有换手率。按交易所、年份、挂牌前和零成交统计余量，后两种分类可能重叠。保留日线外的源记录 |
 | [bse_aliases](../scripts/fulla_member_repair.py) | 北交所新旧代码 | 根据[新旧代码对照表](https://tushare.pro/document/2?doc_id=375)复核另一侧代码。仅在一一对应、上市日及以后、两侧无重复经济记录且原日线收盘核实时接受。保留原始证券日键，证据另记来源代码和映射摘要。与[北交所公告](https://www.bse.cn/service/code_mapping.html)对照，不能仅凭 920 前缀推断旧代码 |

@@ -79,6 +79,70 @@ def _date(value):
     return day.strftime("%Y%m%d")
 
 
+_FORECAST_DETAILS = {"first_ann_date", "last_parent_net", "update_flag", "summary", "change_reason"}
+_RELEASE_LABELS = {
+    "holder_count",
+    "holder_num",
+    "holder_names",
+    "holder_type",
+    "shareholder_count",
+    "holder_no",
+    "release_holder",
+    "release_holders",
+    "float_holder",
+    "float_holder_name",
+    "release_holder_name",
+    "holder_name_raw",
+    "shareholder_names",
+    "holders",
+    "release_type",
+    "float_type",
+    "share_holder",
+    "float_share",
+    "float_ratio",
+    "float_date",
+    "ts_code",
+    "shareholder_num",
+    "shareholder_type",
+    "release_num",
+    "release_count",
+    "release_actual",
+    "ann_date",
+    "update_flag",
+    "holder_name_list",
+    "release_shares_raw",
+    "float_share_raw",
+    "holder_name_count",
+    "float_share_sum",
+    "float_ratio_sum",
+    "actual_release_shares",
+    "stock_name",
+    "stock_code",
+    "_source_file",
+    "_source_api",
+    "_fetch_date",
+}
+
+
+def _forecast_text(row):
+    values = [
+        None if pd.isna(row.get(field)) else str(row[field]).strip()
+        for field in ("update_flag", "summary", "change_reason")
+    ]
+    return hashlib.sha256(json.dumps(values, allow_nan=False).encode()).hexdigest()
+
+
+def _forecast_details(row):
+    extra = _extra(_FORECAST, row)
+    if not extra:
+        return None
+    if not (_FORECAST_DETAILS - {"change_reason"} <= extra <= _FORECAST_DETAILS):
+        raise _Hold("extra_archive_fields")
+    _text(row["update_flag"])
+    _text(row["summary"])
+    return _date(row["first_ann_date"]), _num(row["last_parent_net"]), _forecast_text(row)
+
+
 def _signature(name, records):
     """A complete, order-independent multiset at the raw disclosure grain."""
     rows = []
@@ -93,6 +157,7 @@ def _signature(name, records):
                 _text(row.get("type")),
                 _date(row["first_ann_date"]) if pd.notna(row.get("first_ann_date")) else None,
                 _num(row["last_parent_net"]) if pd.notna(row.get("last_parent_net")) else None,
+                _forecast_text(row),
                 *(
                     _num(row.get(c))
                     for c in ("net_profit_min", "net_profit_max", "p_change_min", "p_change_max")
@@ -181,7 +246,10 @@ def _claim(name, row, signature):
         match = [record for record in signature if record[0] == row["period"]]
         if not match:
             raise _Hold("missing_period")
-        _, kind, first, _, low, high, lower, upper = match[0]
+        _, kind, first, prior, text_digest, low, high, lower, upper = match[0]
+        details = _forecast_details(row)
+        if details and details != (first, prior, text_digest):
+            raise _Hold("forecast_revision_conflict")
         if first and first > row["announce_date"]:
             raise _Hold("late_first_announcement")
         if kind != _text(row.get("forecast_type")):
@@ -238,6 +306,8 @@ def _receipt(name, row, signature, capital):
         proof.update(total_shares=str(capital), denominator="daily_basic.total_share*10000")
         if field := _holder_field(name, row):
             proof["holder_digest"] = _holder_digest(row, field)
+    elif details := _forecast_details(row):
+        proof["forecast_detail"] = list(map(str, details))
     return json.dumps(proof, sort_keys=True, allow_nan=False)
 
 
@@ -247,6 +317,9 @@ def original_values(name, row):
     key = [str(row["symbol"]), _date(row[_DATE[name]])]
     if name == _FORECAST:
         key.append(_date(row["period"]))
+        details = _forecast_details(row)
+        if proof.get("forecast_detail") != (list(map(str, details)) if details else None):
+            raise ValueError("Mismatched forecast revision evidence")
     if (
         proof["version"] != _VERSION
         or proof.get("holder_digest") != _holder_digest(row, _holder_field(name, row))
@@ -324,7 +397,9 @@ def _eligible(name, row):
         raise _Hold("missing_source")
     if row["_source"] not in sources:
         raise _Hold("unverified_source")
-    if _extra(name, row) and not _holder_field(name, row):
+    if name == _FORECAST:
+        _forecast_details(row)
+    elif _extra(name, row) and not _holder_field(name, row):
         raise _Hold("extra_archive_fields")
     return True
 
@@ -368,7 +443,7 @@ def _month(name, rows, client, stats, blocked):
         except _Hold as error:
             yield pos, str(error), None
             continue
-        if corrected is None and not holder:
+        if corrected is None and not holder and not _extra(name, row):
             yield pos, "current", None
         else:
             pending[key].append((pos, row, signature, corrected, capital))
@@ -502,6 +577,7 @@ def run(source, start, stop, client):
                         known_fields = (
                             _DIAGNOSTIC_COLUMNS
                             | _HOLDER_FIELDS
+                            | _RELEASE_LABELS
                             | {"first_ann_date", "first_announce_date", "last_parent_net", "last_net_profit"}
                         )
                         extras[col if col in known_fields else "other"] += 1

@@ -381,3 +381,44 @@ def test_legacy_holder_conflicts_never_change_archive(tmp_path, case):
     result = units.run(tmp_path, DAY, DAY, client)[0]
     assert result["unverified_unit_rows"] == 1 and not result["complete"]
     assert not result["converted_rows"] and before == path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case", ["match", "direct", "version", "first", "prior", "summary", "reason", "partial", "extra"]
+)
+def test_forecast_with_archive_disclosures_verifies_both_provider_readings(tmp_path, case):
+    metadata = {
+        "first_ann_date": "20250101",
+        "last_parent_net": 12.0,
+        "update_flag": "1",
+        "summary": "业绩预告",
+        "change_reason": "收入减少",
+    }
+    client = Client()
+    client.forecast = client.forecast.assign(**metadata)
+    if case == "direct":
+        client.direct = client.forecast.assign(update_flag="0")
+    metadata.update(
+        {
+            "version": {"update_flag": "0"},
+            "first": {"first_ann_date": "20241231"},
+            "prior": {"last_parent_net": 120000},
+            "summary": {"summary": "另一版本"},
+            "reason": {"change_reason": None},
+            "partial": {"update_flag": None},
+            "extra": {"unknown_field": 1},
+        }.get(case, {})
+    )
+    path = _file(tmp_path, FORECAST, [_forecast(**metadata)])
+    before = path.read_bytes()
+    result = units.run(tmp_path, DAY, DAY, client)[0]
+    assert result["complete"] == (case == "match")
+    if case != "match":
+        assert before == path.read_bytes()
+        return
+    current = pd.read_parquet(path).iloc[0]
+    assert current.net_profit_lower == -152500
+    assert units.original_values(FORECAST, current)["net_profit_lower"] == -15.25
+    current["summary"] = "更正"
+    with pytest.raises(ValueError, match="revision"):
+        units.original_values(FORECAST, current)
